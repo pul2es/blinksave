@@ -9,6 +9,7 @@ pub mod controls;
 mod days;
 pub mod dialog;
 mod downloads;
+mod drag_out;
 mod empty;
 mod field;
 mod files;
@@ -74,6 +75,7 @@ use crate::{
 };
 use dialog::OpenQuestion;
 use downloads::Downloads;
+use drag_out::Held;
 use history::HistoryPage;
 use keys::ZoomNote;
 use licences::Licences;
@@ -118,6 +120,8 @@ pub struct Shell {
 
     downloads: Downloads,
     pictures: Pictures,
+    /// Files that the mouse has taken, to drag them into another program.
+    held: Option<Held>,
 
     menu: Fading<OpenMenu>,
     menu_shut: menu::Shut,
@@ -226,6 +230,7 @@ impl Shell {
             ringed: false,
             downloads: Downloads::new(cx.focus_handle()),
             pictures: Pictures::new(cx),
+            held: None,
             menu: Fading::default(),
             menu_shut: None,
             menu_at: Spot::default(),
@@ -551,6 +556,7 @@ impl Render for Shell {
         self.blend_colours(window, cx);
         self.tab_at.set(None);
         self.pictures.sweep(window, cx);
+        self.look_for_held();
         if self.settings.tab == Tab::History {
             self.prepare_history(window, cx);
         }
@@ -576,6 +582,7 @@ impl Render for Shell {
                 }
             }))
             .child(self.wheel(cx))
+            .children(self.files_in_hand(cx))
             .when(!covered, |d| self.keys(d, cx))
             .child(self.ground())
             .child(self.top_row(window, cx))

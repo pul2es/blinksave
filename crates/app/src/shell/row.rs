@@ -20,6 +20,7 @@ use super::{
     calm::SOON,
     carry::OPEN_HAND,
     controls::{Ticked, checkbox, none_button, ring, row_button, small_button},
+    drag_out::Files,
     line::{Line, begun, title},
     look::LEARNS,
     look::Look,
@@ -341,6 +342,14 @@ impl Shell {
                     }),
                 )
             })
+            .when_some(self.file_to_drag(job), |d, held| {
+                d.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.hold_files(held.clone(), e.position, cx);
+                    }),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -350,6 +359,28 @@ impl Shell {
                     .child(buttons),
             )
             .children(low)
+    }
+
+    /// What a drag of this row takes along: the file of a saved video.
+    fn file_to_drag(&self, job: &Job) -> Option<Files> {
+        let State::Saved(file) = &job.state else {
+            return None;
+        };
+        let there = !self.is_playlist(job.id) && !self.downloads.missing.contains(&job.id);
+        there.then(|| Files {
+            paths: vec![file.path.clone()],
+            picture: job.thumb.clone(),
+            sign: sign(job),
+            corner: self.row_frame().corner,
+        })
+    }
+
+    fn row_frame(&self) -> Frame {
+        if self.tiny() {
+            Frame::SMALL
+        } else {
+            Frame::LARGE
+        }
     }
 
     fn title_line(
@@ -464,10 +495,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let (p, tiny) = (&self.palette, self.tiny());
-        let frame = if tiny { Frame::SMALL } else { Frame::LARGE };
-        let audio = job.choice.kind == Kind::Audio;
-        let sign = if audio { "music-note" } else { "film-strip" };
-        let picture = self.picture(job.thumb.as_deref(), sign, frame, window, cx);
+        let picture = self.picture(
+            job.thumb.as_deref(),
+            sign(job),
+            self.row_frame(),
+            window,
+            cx,
+        );
         let seconds = job.media.as_ref().and_then(|media| media.seconds);
         let label = seconds.filter(|_| !playlist);
         // Two more pictures look out from behind that of a playlist.
@@ -483,6 +517,10 @@ impl Shell {
         };
         picture
             .children(label.map(|seconds| length_label(length(seconds), tiny)))
+            .children(match &job.state {
+                State::Saved(file) => self.held_spot(&file.path),
+                _ => None,
+            })
             .when(playlist, |d| {
                 d.child(slip(6., 4., 0.24)).child(slip(12., 8., 0.14))
             })
@@ -829,6 +867,14 @@ impl Shell {
                     .children(bar),
             )
             .children(retry)
+    }
+}
+
+/// Stands in for a picture that is not there.
+fn sign(job: &Job) -> &'static str {
+    match job.choice.kind {
+        Kind::Audio => "music-note",
+        Kind::Video => "film-strip",
     }
 }
 
