@@ -54,7 +54,7 @@ pub struct Carry {
     /// Where it is now, and where it would land: its place among the rows,
     /// and the top of that.
     pub top: f32,
-    to: usize,
+    to: Option<usize>,
     pub home: f32,
     pub height: f32,
     last: Instant,
@@ -144,7 +144,7 @@ impl Shell {
             grab,
             lag: top - under,
             top,
-            to: 0,
+            to: None,
             home: top,
             height: 0.,
             last: cx.background_executor().now(),
@@ -159,8 +159,8 @@ impl Shell {
             Hold::Pressed { .. } => return cx.notify(),
             Hold::Carried(carry) => carry,
         };
-        if lands {
-            self.move_row(carry.id, carry.to, cx);
+        if let Some(to) = carry.to.filter(|_| lands) {
+            self.move_row(carry.id, to, cx);
         }
         self.downloads.moved = true;
         self.downloads.landing = Some(Landing {
@@ -216,7 +216,7 @@ impl Shell {
             return self.let_go(false, cx);
         };
         let row = rows.remove(from);
-        let end = stack(rows);
+        stack(rows);
         let still = cx.reduce_motion();
         let mouse = self.downloads.in_list(window.mouse_position()).y;
         let (above, below) = self.downloads.beyond_edges(window.mouse_position(), EDGE);
@@ -236,10 +236,11 @@ impl Shell {
         let fixed = rows.iter().filter(|row| row.slot.key == Key::Tools).count();
         let before = |row: &&Row| carry.top > row.slot.top + row.whole() / 2.;
         let at = rows.iter().take_while(before).count().max(fixed);
-        carry.to = at - fixed;
-        carry.home = rows.get(at).map_or(end, |row| row.slot.top);
-        let (lag, top) = (carry.lag, carry.top);
+        carry.to = Some(at - fixed);
         rows.insert(at, row);
+        stack(rows);
+        carry.home = rows[at].slot.top;
+        let (lag, top) = (carry.lag, carry.top);
         let scrolls = (below - above) / EDGE * FASTEST * dt;
         let scrolled = scrolls != 0. && self.downloads.scroll_by(scrolls);
         let moves = self.downloads.places.chase(rows, dt, still);

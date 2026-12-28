@@ -156,7 +156,7 @@ impl Shell {
 
     fn add(&mut self, links: Vec<String>, cx: &mut Context<Self>) {
         self.downloads.refused = None;
-        self.downloads.expects_new = true;
+        self.downloads.expected += links.len();
         self.send(Command::Add(links));
         cx.notify();
     }
@@ -168,6 +168,7 @@ impl Shell {
 
     /// The engine could do nothing with a link either.
     pub(super) fn not_a_link(&mut self, cx: &mut Context<Self>) {
+        self.downloads.expected = 0;
         self.refuse(NO_LINK, cx);
     }
 }
@@ -186,7 +187,7 @@ fn links_in(text: &str) -> Option<Vec<String>> {
 pub(super) fn trial_clipboard() -> Option<ClipboardItem> {
     std::env::var("BLINKSAVE_CLIPBOARD")
         .ok()
-        .map(|text| ClipboardItem::new_string(text.replace("\\n", "\n")))
+        .map(ClipboardItem::new_string)
 }
 
 fn clipboard(cx: &Context<Shell>) -> Option<ClipboardItem> {

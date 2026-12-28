@@ -12,8 +12,8 @@ use blinksave_engine::{
 };
 use gpui::{
     AnyElement, Bounds, Context, Div, ElementId, FocusHandle, InteractiveElement as _,
-    IntoElement as _, MouseMoveEvent, ParentElement as _, Pixels, Point, Role, ScrollHandle,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, point,
+    IntoElement as _, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Role,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Task, Window, div, point,
     prelude::FluentBuilder as _, rgb, size,
 };
 use gpui_component::input;
@@ -77,8 +77,8 @@ pub struct Downloads {
     hovered: Option<Key>,
     pub glide: Glide<Key>,
 
-    /// Links were added, and their rows have not come yet.
-    pub expects_new: bool,
+    /// So many links were added, and their rows have not come yet.
+    pub expected: usize,
     /// To be brought into sight.
     wanted: Option<Key>,
     flash: Option<(Key, Instant)>,
@@ -117,7 +117,7 @@ impl Downloads {
             inside: false,
             hovered: None,
             glide: Glide::default(),
-            expects_new: false,
+            expected: 0,
             wanted: None,
             flash: None,
             refused: None,
@@ -361,12 +361,13 @@ impl Shell {
 
     pub(super) fn order_told(&mut self, order: Vec<JobId>, cx: &mut Context<Self>) {
         let is_row = |id: &&JobId| self.jobs.get(id).is_some_and(|job| job.group.is_none());
-        if self.downloads.expects_new {
-            let last = order.iter().rfind(is_row).copied();
-            if let Some(new) = last.filter(|new| !self.order.contains(new)) {
-                self.downloads.wanted = Some(Key::Job(new));
-                self.downloads.expects_new = false;
+        if self.downloads.expected > 0 {
+            let new = order.iter().filter(is_row);
+            let new: Vec<_> = new.filter(|id| !self.order.contains(id)).collect();
+            if let Some(last) = new.last() {
+                self.downloads.wanted = Some(Key::Job(**last));
             }
+            self.downloads.expected = self.downloads.expected.saturating_sub(new.len());
         }
         for id in &order {
             let Some(group) = self.jobs.get(id).and_then(|job| job.group) else {
@@ -391,7 +392,7 @@ impl Shell {
 
     /// The link is on the list already.
     pub(super) fn show_job(&mut self, id: JobId, window: &mut Window, cx: &mut Context<Self>) {
-        self.downloads.expects_new = false;
+        self.downloads.expected = self.downloads.expected.saturating_sub(1);
         self.show_tab(Tab::Downloads, false, window, cx);
         let group = self.jobs.get(&id).and_then(|job| job.group);
         let shut = group.filter(|group| !self.downloads.is_open(*group));
@@ -683,7 +684,15 @@ impl Shell {
         let field = field.capture_action(cx.listener(|this, _: &input::Paste, window, cx| {
             this.paste_of_trial(window, cx);
         }));
-        let sheet = div().child(field);
+        let sheet = div()
+            // Before a field can take it.
+            .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && this.carried().is_some() {
+                    this.let_go(false, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(field);
         let list = &self.downloads;
         if !list.known {
             return sheet;
