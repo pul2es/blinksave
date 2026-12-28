@@ -12,21 +12,23 @@ use blinksave_engine::{
 };
 use gpui::{
     AnyElement, Bounds, Context, Div, ElementId, FocusHandle, InteractiveElement as _,
-    IntoElement as _, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, Role,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Task, Window, div, point,
-    prelude::FluentBuilder as _, rgb, size,
+    IntoElement as _, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement as _, Pixels, Point, Role, ScrollHandle, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div, point, prelude::FluentBuilder as _, rgb, size,
 };
 use gpui_component::input;
 
 use super::{
     Shell,
+    calm::Calm,
     carry::{Hold, Landing},
     first_start::FirstStart,
+    lead::Lead,
     line::{Around, line, video_line},
     look::{Look, TOLD_AFTER},
     parts::{Way, bar_beside},
     places::{Fold, Key, Leaving, Places, Row, Slot, part, stack},
-    row::Shown,
+    row::{Act, Shown},
 };
 use crate::{fading::Stage, gliding::Glide, scale::ui_scale, theme::over, zoom::px};
 
@@ -43,11 +45,16 @@ pub struct Downloads {
     pub at: Option<Key>,
     /// Its place, for when it goes.
     at_ix: usize,
+    pub lead: Lead,
 
     looks: HashMap<JobId, Look>,
     pub folds: HashMap<JobId, Fold>,
     /// Videos of a playlist that the user does not want.
     pub unticked: HashSet<JobId>,
+    /// It was removed and can come back, with its choices.
+    pub removed: Option<JobId>,
+    /// The button that was clicked last.
+    pub clicked: Option<(JobId, Act)>,
     pub first_start: FirstStart,
 
     /// Saved files that are not there any more.
@@ -79,8 +86,10 @@ pub struct Downloads {
 
     /// So many links were added, and their rows have not come yet.
     pub expected: usize,
-    /// To be brought into sight.
+    /// To be brought into sight as soon as it is there.
     wanted: Option<Key>,
+    /// The keyboard goes to this line then.
+    wanted_at: Option<Key>,
     flash: Option<(Key, Instant)>,
 
     pub refused: Option<&'static str>,
@@ -88,18 +97,22 @@ pub struct Downloads {
     pub clearable: Way,
     /// Something will look otherwise then, without any news.
     wake: Option<(Instant, Task<()>)>,
+    pub calm: Calm,
 }
 
 impl Downloads {
     pub fn new(focus: FocusHandle) -> Self {
         Self {
             scroll: ScrollHandle::new(),
-            focus,
+            focus: focus.tab_index(0).tab_stop(true),
             at: None,
             at_ix: 0,
+            lead: Lead::default(),
             looks: HashMap::new(),
             folds: HashMap::new(),
             unticked: HashSet::new(),
+            removed: None,
+            clicked: None,
             first_start: FirstStart::default(),
             missing: HashSet::new(),
             unsure: false,
@@ -119,11 +132,13 @@ impl Downloads {
             glide: Glide::default(),
             expected: 0,
             wanted: None,
+            wanted_at: None,
             flash: None,
             refused: None,
             filled: Way::default(),
             clearable: Way::default(),
             wake: None,
+            calm: Calm::default(),
         }
     }
 
@@ -251,6 +266,7 @@ impl Downloads {
         self.emptied = None;
         self.inside = false;
         self.wake = None;
+        self.calm.begin();
         // Files can go while nobody looks.
         self.unsure = true;
     }
@@ -284,19 +300,50 @@ impl Downloads {
                 self.gone.insert(id, job);
             } else {
                 self.looks.remove(&id);
-                self.folds.remove(&id);
-                self.unticked.remove(&id);
                 self.missing.remove(&id);
+                if self
+                    .removed
+                    .is_none_or(|kept| kept != id && job.group != Some(kept))
+                {
+                    self.folds.remove(&id);
+                    self.unticked.remove(&id);
+                }
             }
         }
     }
 
+    /// A row is about to go, and can come back.
+    pub fn keep_choices(&mut self, id: JobId) {
+        self.removed = Some(id);
+        self.wanted = None;
+    }
+
+    /// It cannot come back any more.
+    pub fn forget_choices(&mut self, jobs: &HashMap<JobId, Job>) {
+        self.removed = None;
+        self.folds.retain(|id, _| jobs.contains_key(id));
+        self.unticked.retain(|id| jobs.contains_key(id));
+    }
+
+    /// The row comes back: it is shown, and the keyboard goes to `at` again.
+    pub fn expect_back(&mut self, id: JobId, at: Option<Key>) {
+        (self.wanted, self.wanted_at) = (Some(Key::Job(id)), at);
+    }
+
     /// If the line of the keyboard is gone, the one in its place has it.
-    fn follow_keyboard(&mut self) {
+    fn follow_keyboard(&mut self, focused: bool) {
+        let lines = self.lines();
+        // Tab has brought the keyboard here.
+        if self.at.is_none() && focused {
+            let seen = |key: &&Key| {
+                let line = self.line_at(**key);
+                line.is_some_and(|(top, _)| top >= self.scrolled() - 0.5)
+            };
+            self.at = lines.iter().find(seen).or(lines.first()).copied();
+        }
         let Some(at) = self.at else {
             return;
         };
-        let lines = self.lines();
         match lines.iter().position(|key| *key == at) {
             Some(ix) => self.at_ix = ix,
             None => {
@@ -332,7 +379,13 @@ impl Shell {
     // ---- News from the engine ----
 
     /// `old` is the job as it was before.
-    pub(super) fn job_told(&mut self, id: JobId, old: Option<&Job>, cx: &mut Context<Self>) {
+    pub(super) fn job_told(
+        &mut self,
+        id: JobId,
+        old: Option<&Job>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let now = cx.background_executor().now();
         let Some(job) = self.jobs.get(&id) else {
             return;
@@ -357,6 +410,7 @@ impl Shell {
         {
             self.fold(id, Some(false), cx);
         }
+        self.menu_of_row_told(id, old, window, cx);
     }
 
     pub(super) fn order_told(&mut self, order: Vec<JobId>, cx: &mut Context<Self>) {
@@ -526,8 +580,10 @@ impl Shell {
         // Before the first frame it has no height.
         if list.view() > 0. {
             list.scroll_to(from);
-            if let Some(key) = list.wanted.take() {
+            if let Some(key) = list.wanted.filter(|key| list.line_at(*key).is_some()) {
                 list.reveal(key);
+                list.wanted = None;
+                list.at = list.wanted_at.take().or(list.at);
             }
         }
         if !carried {
@@ -545,10 +601,8 @@ impl Shell {
             list.emptied = Some(now);
         }
         list.forget_gone();
-        list.follow_keyboard();
-        let mouse = window.mouse_position();
-        let free = list.inside && matches!(list.hold, Hold::None);
-        list.hovered = free.then(|| list.line_under(mouse)).flatten();
+        list.follow_keyboard(list.focus.is_focused(window));
+        self.follow_pointer(window.mouse_position(), window, cx);
 
         let finished = self.rows().any(|job| matches!(job.state, State::Saved(_)));
         self.downloads.clearable.turn(finished, cx);
@@ -556,10 +610,32 @@ impl Shell {
         self.look_for_missing(cx);
     }
 
+    /// Finds the line under the mouse, which is the one for the keys too.
+    fn follow_pointer(
+        &mut self,
+        mouse: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let list = &mut self.downloads;
+        let free = list.inside && !matches!(list.hold, Hold::Carried(_));
+        list.hovered = free.then(|| list.line_under(mouse)).flatten();
+        let (lit, focus) = (list.hovered, list.focus.clone());
+        if list.lead.follow(lit.is_some(), &focus, window, cx) && lit != list.at {
+            list.at = lit;
+            // A button of the other row may have had it.
+            focus.focus(window, cx);
+        }
+    }
+
     /// Moves the bars and writes the words of what is in sight.
     fn update_looks(&mut self, now: Instant, window: &mut Window, cx: &mut Context<Self>) {
-        let (tiny, still) = (self.tiny(), cx.reduce_motion());
-        let track = self.track_width();
+        let (tiny, slim, still) = (self.tiny(), self.slim(), cx.reduce_motion());
+        let track = self.track_width() * ui_scale() * window.scale_factor();
+        // Nobody follows them then.
+        let jumps = still || !window.is_window_active();
+        self.downloads.calm.begin();
+        let calm = self.downloads.calm.clone();
         let seen = self.downloads.in_sight();
         let no_tools = self.no_tools();
         let mut looks = std::mem::take(&mut self.downloads.looks);
@@ -572,20 +648,22 @@ impl Shell {
                 look.bar.jump();
                 continue;
             };
-            if still {
+            if jumps {
                 look.bar.jump();
-            } else if look.bar.step(track, now) {
-                window.request_animation_frame();
+            } else if let Some(wait) = look.bar.step(track, now) {
+                calm.draw_at(now + wait, window, cx);
             }
             let missing = self.downloads.missing.contains(id);
             if job.group.is_some() {
-                look.tell(tiny, now, || video_line(job, tiny, missing));
+                look.tell(tiny, now, || Some(video_line(job, tiny, missing)));
                 continue;
             }
             let around = Around {
                 videos: self.together(*id),
                 speed: look.speed(),
                 tiny,
+                slim,
+                hidden: self.hidden_choices(job, window),
                 slow: look.slow(now),
                 missing,
                 no_tools,
@@ -609,10 +687,10 @@ impl Shell {
         }
         self.downloads.looks = looks;
         let tools = &mut self.downloads.first_start;
-        if still {
+        if jumps {
             tools.bar.jump();
-        } else if tools.bar.step(track, now) {
-            window.request_animation_frame();
+        } else if let Some(wait) = tools.bar.step(track, now) {
+            calm.draw_at(now + wait, window, cx);
         }
         if let Some(stays) = tools.stays(now) {
             sooner(stays);
@@ -623,12 +701,21 @@ impl Shell {
         }
     }
 
+    /// How wide the rows are.
+    pub(super) fn column_width(&self) -> f32 {
+        // Next to the sheet the window has 8 on each side.
+        (self.width - 16. - 2. * self.side()).clamp(1., 860.)
+    }
+
     /// How wide the bar of a row is.
     fn track_width(&self) -> f32 {
-        let column = self.downloads.scroll.bounds().size.width.as_f32() / ui_scale();
-        let column = (column - 2. * self.side()).min(860.);
-        let rest = if self.tiny() { 80. + 24. } else { 114. + 28. };
-        (column - rest - 55.).max(1.)
+        let rest = match (self.slim(), self.tiny()) {
+            (true, _) if self.stacks() => 8. + 23.,
+            (true, _) => 8. + 55.,
+            (_, true) => 80. + 24. + 55.,
+            _ => 114. + 28. + 55.,
+        };
+        (self.column_width() - rest).max(1.)
     }
 
     /// Looks for the saved files on a thread, as a drive can take its time.
@@ -738,18 +825,28 @@ impl Shell {
                     .overflow_y_scroll()
                     .track_scroll(&list.scroll)
                     .track_focus(&list.focus)
-                    .tab_index(0)
                     .on_key_down(cx.listener(Self::list_key))
-                    .on_hover(cx.listener(|this, inside, _, cx| {
+                    .on_hover(cx.listener(|this, inside, window, cx| {
                         this.downloads.inside = *inside;
+                        this.follow_pointer(window.mouse_position(), window, cx);
                         cx.notify();
                     }))
-                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                        let under = this.downloads.line_under(e.position);
-                        if under != this.downloads.hovered {
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                        let before = this.downloads.hovered;
+                        this.downloads.inside = true;
+                        this.follow_pointer(e.position, window, cx);
+                        if before != this.downloads.hovered {
                             cx.notify();
                         }
                     }))
+                    // The keys go on from the line that was pressed.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, e: &MouseDownEvent, _, _| {
+                            let under = this.downloads.line_under(e.position);
+                            this.downloads.at = under.or(this.downloads.at);
+                        }),
+                    )
                     .child(self.column().child(content)),
             )
             .child(self.hands(cx))

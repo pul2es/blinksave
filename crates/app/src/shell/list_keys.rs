@@ -4,13 +4,7 @@
 use blinksave_engine::queue::State;
 use gpui::{Context, KeyDownEvent, Window};
 
-use super::{
-    Shell,
-    menu::{Entry, Menu},
-    pickers::{ROW_MENU, in_row, whole_menu},
-    places::Key,
-    row::Act,
-};
+use super::{Shell, places::Key};
 
 impl Shell {
     pub(super) fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -44,7 +38,9 @@ impl Shell {
         let on_row = self.downloads.focus.is_focused(window);
         let keys = e.keystroke.modifiers;
         let bare = !keys.modified();
+        let shows = self.downloads.lead.shows();
         match e.keystroke.key.as_str() {
+            "delete" | "space" | "enter" | "f10" if on_row && !shows => self.go_to(at, cx),
             way @ ("up" | "down") if keys.alt => {
                 let waits = job.filter(|job| job.state == State::Waiting && job.group.is_none());
                 let Some(id) = waits.map(|job| job.id) else {
@@ -71,7 +67,7 @@ impl Shell {
             "home" if bare => self.go_to(lines[0], cx),
             "end" if bare => self.go_to(lines[lines.len() - 1], cx),
             "escape" if bare => self.give_back(None, window, cx),
-            "f10" if keys.shift => self.row_menu(at, window, cx),
+            "f10" if keys.shift => self.open_row_menu(at, window, cx),
             "delete" if bare && !e.is_held => {
                 if let Some(job) = job {
                     self.remove(&job, cx);
@@ -120,48 +116,5 @@ impl Shell {
         }
         window.prevent_default();
         cx.stop_propagation();
-    }
-
-    /// The menu of a row, for the keyboard: its choices, or what can be done
-    /// with it.
-    fn row_menu(&mut self, at: Key, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(job) = at.job().and_then(|id| self.jobs.get(&id)) else {
-            return;
-        };
-        let (id, ready) = (job.id, job.state == State::Ready && job.group.is_none());
-        // The row has the exact place for it.
-        let Some(place) = self.downloads.bounds_of(at) else {
-            return;
-        };
-        let (key, menu) = match ready {
-            true => (in_row(ROW_MENU, id), whole_menu(id)),
-            false => {
-                let menu = Menu::new(
-                    "Download",
-                    216.,
-                    move |shell| {
-                        let Some(job) = shell.jobs.get(&id) else {
-                            return Vec::new();
-                        };
-                        let main = shell
-                            .main_act(job)
-                            .map(|act| Entry::new(Some(act), act.label()).icon(act.icon()).item());
-                        let remove = Entry::new(None, "Remove").icon("x").remark("Delete");
-                        main.into_iter().chain([remove.item()]).collect()
-                    },
-                    move |shell, act: Option<Act>, _, cx| {
-                        let Some(job) = shell.jobs.get(&id).cloned() else {
-                            return;
-                        };
-                        match act {
-                            Some(act) => shell.act(id, act, cx),
-                            None => shell.remove(&job, cx),
-                        }
-                    },
-                );
-                (in_row(ROW_MENU, id), menu)
-            }
-        };
-        self.open_menu(key, place, menu, true, window, cx);
     }
 }

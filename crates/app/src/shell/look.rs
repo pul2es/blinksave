@@ -6,7 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blinksave_engine::queue::{Job, State};
+use blinksave_engine::{
+    queue::{Job, State},
+    ytdlp::Problem,
+};
 use gpui::App;
 
 use super::{
@@ -22,6 +25,14 @@ pub const TOLD_AFTER: Duration = Duration::from_millis(300);
 /// The speed is that of about so many seconds.
 const SPEED_OVER: f64 = 3.;
 
+struct Told {
+    line: Line,
+    at: Instant,
+    tiny: bool,
+    /// Of the state before. They stay until there are others.
+    old: bool,
+}
+
 pub struct Look {
     state: Discriminant<State>,
     /// It was saved. A playlist can begin again after that.
@@ -32,7 +43,7 @@ pub struct Look {
     pub rest: Way,
     speed: Option<(f64, Instant)>,
     /// The words that stand there, since when, and whether for little room.
-    told: Option<(Line, Instant, bool)>,
+    told: Option<Told>,
     /// When it was saved before the eyes of the user, and what it said until
     /// then.
     pub saved: Option<(Instant, Line)>,
@@ -59,12 +70,21 @@ impl Look {
     pub fn hear(&mut self, job: &Job, now: Instant, cx: &App) {
         let state = discriminant(&job.state);
         if state != self.state {
+            // The choices stood in the place of the words, and an error is over
+            // when it is tried again.
+            let fits = [&State::Ready, &State::Failed(Problem::Network)];
+            if fits.map(discriminant).contains(&self.state) {
+                self.told = None;
+            }
             if self.done {
                 self.bar.restart();
             }
             self.done = matches!(job.state, State::Saved(_));
             (self.state, self.since) = (state, now);
-            let told = self.told.take().map(|(line, ..)| line);
+            let told = self.told.as_mut().map(|told| {
+                told.old = true;
+                told.line.clone()
+            });
             self.saved = matches!(job.state, State::Saved(_))
                 .then_some(told)
                 .flatten()
@@ -99,23 +119,30 @@ impl Look {
         now.saturating_duration_since(self.since) >= TOLD_AFTER
     }
 
-    /// Takes new words, unless the present ones are too young.
-    pub fn tell(&mut self, tiny: bool, now: Instant, words: impl FnOnce() -> Line) {
-        let stays = self.told.as_ref().is_some_and(|(line, at, was_tiny)| {
-            let young = now.saturating_duration_since(*at) < WORDS_STAY;
-            line.figures && young && *was_tiny == tiny
+    /// Takes new words, unless the present ones are too young. None: there is
+    /// nothing to tell yet.
+    pub fn tell(&mut self, tiny: bool, now: Instant, words: impl FnOnce() -> Option<Line>) {
+        let stays = self.told.as_ref().is_some_and(|told| {
+            let young = now.saturating_duration_since(told.at) < WORDS_STAY;
+            told.line.figures && young && told.tiny == tiny && !told.old
         });
         if stays {
             return;
         }
-        let line = words();
-        if self.told.as_ref().is_none_or(|(old, ..)| *old != line) {
-            self.told = Some((line, now, tiny));
+        let Some(line) = words() else { return };
+        let same = |told: &Told| told.line == line && !told.old && told.tiny == tiny;
+        if !self.told.as_ref().is_some_and(same) {
+            self.told = Some(Told {
+                line,
+                at: now,
+                tiny,
+                old: false,
+            });
         }
     }
 
     pub fn line(&self) -> Line {
-        let told = self.told.as_ref().map(|(line, ..)| line.clone());
+        let told = self.told.as_ref().map(|told| told.line.clone());
         told.unwrap_or_default()
     }
 }

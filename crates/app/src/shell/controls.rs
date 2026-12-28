@@ -117,6 +117,24 @@ pub fn row_button(
     button(id, label, main, p).h(px(30.)).px(px(11.))
 }
 
+/// The main one of a row when there is nothing to do it with. It keeps its
+/// place, and the keyboard if it had it.
+pub fn none_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    p: &Palette,
+) -> Stateful<Div> {
+    control(id, Role::Button, ring(true, p))
+        .h(px(30.))
+        .px(px(11.))
+        .rounded(px(8.))
+        .bg(rgb(p.accent))
+        .text_color(rgb(p.on_accent))
+        .opacity(0.4)
+        .cursor_default()
+        .child(label.into())
+}
+
 fn ring(main: bool, p: &Palette) -> gpui::Rgba {
     if main {
         rgb(mix(p.on_accent, p.accent, 0.7))

@@ -3,13 +3,13 @@
 
 use blinksave_engine::{
     api::Command,
-    queue::{Job, JobId},
+    queue::{Job, JobId, State},
     settings::Settings,
     ytdlp::{Choice, Container, Kind, SubChoice},
 };
 use gpui::{
-    AnyElement, Context, ElementId, IntoElement as _, StatefulInteractiveElement as _, Styled as _,
-    prelude::FluentBuilder as _,
+    AnyElement, Context, ElementId, FontWeight, IntoElement as _, StatefulInteractiveElement as _,
+    Styled as _, Window, prelude::FluentBuilder as _,
 };
 
 use super::{
@@ -17,9 +17,10 @@ use super::{
     controls::{Size, list_button, segmented},
     line::height,
     menu::{Entry, Item, Menu},
-    words::{container, language, quality, size, subtitles, what},
+    parts::text_width,
+    words::{DOT, container, language, quality, size, subtitles, what},
 };
-use crate::zoom::Layout;
+use crate::{scale::ui_scale, zoom::Layout};
 
 const VIDEO: [(Container, &str); 3] = [
     (Container::Mp4, "Plays everywhere"),
@@ -43,7 +44,7 @@ const LANGUAGES: [&str; 14] = [
 
 /// One change of the choices.
 #[derive(Clone)]
-enum Pick {
+pub(super) enum Pick {
     Kind(Kind),
     /// None: the best.
     Height(Option<u32>),
@@ -72,8 +73,15 @@ impl Pick {
     }
 }
 
-/// The menu of a whole row, which no button opens.
-pub const ROW_MENU: &str = "row-menu";
+/// Which of the choices have a button beside `Download`.
+#[derive(Clone, Copy, PartialEq)]
+enum Room {
+    All,
+    /// All but the subtitles, which are in the menu of the other one then.
+    One,
+    /// None. The menu of the row has them.
+    Nothing,
+}
 
 /// The id of a button in a row, which is also the key of its menu.
 pub fn in_row(name: &'static str, id: JobId) -> ElementId {
@@ -81,8 +89,56 @@ pub fn in_row(name: &'static str, id: JobId) -> ElementId {
 }
 
 impl Shell {
-    pub(super) fn picks(&self, job: &Job, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (id, choice) = (job.id, &job.choice);
+    /// What fits into the line of the buttons of a small window.
+    fn room(&self, job: &Job, window: &Window) -> Room {
+        if !self.tiny() {
+            return Room::All;
+        }
+        let wide = |text: String, weight| {
+            let width = text_width(&text.into(), 13., weight, window);
+            width.as_f32() / ui_scale()
+        };
+        // The numbers are what stands around the words.
+        let chip = |text| wide(text, FontWeight::MEDIUM) + 38. + 6.;
+        let count = self.is_playlist(job.id).then(|| self.picked(job.id).len());
+        let count =
+            count.map(|count| 6.5 + wide(count.to_string(), FontWeight::MEDIUM) * 14. / 13.);
+        let main = wide("Download".into(), FontWeight::MEDIUM) * 14. / 13. + 26.;
+        let left = self.column_width() - main - count.unwrap_or(0.);
+        let left = left - chip(what(&job.choice, height(job)));
+        if left < 0. {
+            return Room::Nothing;
+        }
+        let subs = has_subs(job).then(|| chip(subtitles(&job.choice.subs)));
+        match subs {
+            Some(subs) if left < subs => Room::One,
+            _ => Room::All,
+        }
+    }
+
+    /// What no button says, for the words of the row.
+    pub(super) fn hidden_choices(&self, job: &Job, window: &Window) -> Option<String> {
+        let room = self.room(job, window);
+        if job.state != State::Ready || room == Room::All {
+            return None;
+        }
+        let what = (room == Room::Nothing).then(|| what(&job.choice, height(job)));
+        let some = has_subs(job) && !job.choice.subs.is_empty();
+        let subs = some.then(|| subtitles(&job.choice.subs));
+        let parts: Vec<_> = [what, subs].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(DOT))
+    }
+
+    pub(super) fn picks(
+        &self,
+        job: &Job,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (id, choice, room) = (job.id, &job.choice, self.room(job, window));
+        if room == Room::Nothing {
+            return Vec::new();
+        }
         let video = choice.kind == Kind::Video;
         let height = height(job);
         let mut picks = Vec::new();
@@ -110,11 +166,15 @@ impl Shell {
                 "Quality and format",
                 id,
                 what(choice, height),
-                whole_menu,
+                if room == Room::All {
+                    whole_menu
+                } else {
+                    fullest_menu
+                },
                 cx,
             ));
         }
-        if video && !offered_subs(job).is_empty() {
+        if room == Room::All && has_subs(job) {
             let subs = subtitles(&choice.subs);
             picks.push(self.chip("subtitles", "Subtitles", id, subs, subtitle_menu, cx));
         }
@@ -139,7 +199,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn pick(&mut self, id: JobId, pick: Pick, cx: &mut Context<Self>) {
+    pub(super) fn pick(&mut self, id: JobId, pick: Pick, cx: &mut Context<Self>) {
         let Some(job) = self.jobs.get_mut(&id) else {
             return;
         };
@@ -175,23 +235,37 @@ fn subtitle_menu(id: JobId) -> Menu {
 }
 
 /// Everything but the subtitles.
-pub(super) fn whole_menu(id: JobId) -> Menu {
+fn whole_menu(id: JobId) -> Menu {
+    menu_of("Quality and format", id, 248., whole).stays()
+}
+
+/// And with them.
+fn fullest_menu(id: JobId) -> Menu {
     let items = |job: &Job| {
-        let chosen = usize::from(job.choice.kind == Kind::Audio);
-        let kinds = vec![
-            (Pick::Kind(Kind::Video), "Video"),
-            (Pick::Kind(Kind::Audio), "Audio"),
-        ];
-        let mut items = vec![Item::Choices(kinds, chosen)];
-        if job.choice.kind == Kind::Video {
-            items.push(Item::Heading("Quality"));
-            items.extend(qualities(job));
-            items.push(Item::Heading("Format"));
+        let mut items = whole(job);
+        if has_subs(job) {
+            items.push(Item::Heading("Subtitles"));
+            items.extend(languages(job));
         }
-        items.extend(formats(job));
         items
     };
-    menu_of("Quality and format", id, 248., items).stays()
+    menu_of("Quality, format and subtitles", id, 248., items).stays()
+}
+
+pub(super) fn whole(job: &Job) -> Vec<Item<Pick>> {
+    let chosen = usize::from(job.choice.kind == Kind::Audio);
+    let kinds = vec![
+        (Pick::Kind(Kind::Video), "Video"),
+        (Pick::Kind(Kind::Audio), "Audio"),
+    ];
+    let mut items = vec![Item::Choices(kinds, chosen)];
+    if job.choice.kind == Kind::Video {
+        items.push(Item::Heading("Quality"));
+        items.extend(qualities(job));
+        items.push(Item::Heading("Format"));
+    }
+    items.extend(formats(job));
+    items
 }
 
 fn qualities(job: &Job) -> Vec<Item<Pick>> {
@@ -235,6 +309,10 @@ fn formats(job: &Job) -> Vec<Item<Pick>> {
     all.iter().map(entry).collect()
 }
 
+pub(super) fn has_subs(job: &Job) -> bool {
+    job.choice.kind == Kind::Video && !offered_subs(job).is_empty()
+}
+
 /// Those made by people come first.
 fn offered_subs(job: &Job) -> Vec<SubChoice> {
     let Some(media) = &job.media else {
@@ -252,7 +330,7 @@ fn offered_subs(job: &Job) -> Vec<SubChoice> {
     subs
 }
 
-fn languages(job: &Job) -> Vec<Item<Pick>> {
+pub(super) fn languages(job: &Job) -> Vec<Item<Pick>> {
     let entry = |sub: SubChoice| {
         let ticked = job.choice.subs.contains(&sub);
         let remark = if sub.auto { "automatic" } else { "" };

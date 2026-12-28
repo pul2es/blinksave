@@ -3,6 +3,7 @@
 mod acts;
 mod app_update;
 mod bar;
+mod calm;
 mod carry;
 pub mod controls;
 mod days;
@@ -15,6 +16,7 @@ mod first_start;
 mod history;
 mod history_lines;
 mod keys;
+mod lead;
 mod licences;
 mod line;
 mod link_field;
@@ -29,6 +31,7 @@ pub mod picture;
 mod places;
 mod restart;
 mod row;
+mod row_menu;
 mod settings;
 mod tabs;
 mod telling;
@@ -285,7 +288,7 @@ impl Shell {
                 if now && old.as_ref().is_some_and(|old| !saved(old)) {
                     self.history_popped = Some(cx.background_executor().now());
                 }
-                self.job_told(id, old.as_ref(), cx);
+                self.job_told(id, old.as_ref(), window, cx);
             }
             Update::Order(order) => {
                 if order != self.order {

@@ -328,12 +328,26 @@ pub fn trapped(
 struct Tip {
     text: SharedString,
     keys: &'static str,
+    /// It is a text of several lines.
+    long: bool,
     palette: Palette,
 }
 
 impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        if self.long {
+            return floating(p)
+                .mt(px(4.))
+                .max_w(px(360.).min(window.viewport_size().width - gpui::px(16.)))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .font_family(FONT)
+                .child(self.text.clone());
+        }
         floating(p)
             .mt(px(4.))
             .h(px(28.))
@@ -363,6 +377,25 @@ pub fn tip(
         cx.new(|_| Tip {
             text,
             keys,
+            long: false,
+            palette,
+        })
+        .into()
+    }
+}
+
+/// The same for a text that has no room where it stands.
+pub fn long_tip(
+    p: &Palette,
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let (palette, text) = (*p, text.into());
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tip {
+            text,
+            keys: "",
+            long: true,
             palette,
         })
         .into()

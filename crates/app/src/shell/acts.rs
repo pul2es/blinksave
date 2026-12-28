@@ -3,8 +3,9 @@
 use blinksave_engine::{
     api::{Command, HistoryCommand},
     queue::{Job, JobId, State},
+    settings::Tab,
 };
-use gpui::{Context, PathPromptOptions};
+use gpui::{ClickEvent, Context, PathPromptOptions};
 
 use super::{
     Shell,
@@ -14,6 +15,27 @@ use super::{
 };
 
 impl Shell {
+    /// A click on the main button. The second click of two must not do what
+    /// the first one has put there: `Download` turns into `Pause`. To pause
+    /// and to go on at once is meant.
+    pub(super) fn clicked(&mut self, id: JobId, act: Act, e: &ClickEvent, cx: &mut Context<Self>) {
+        let turns = |act| matches!(act, Act::Pause | Act::Resume);
+        let before = self.downloads.clicked.replace((id, act));
+        let meant = before.is_some_and(|(old, before)| old == id && turns(before) && turns(act));
+        if e.click_count() == 1 || meant {
+            self.act(id, act, cx);
+        }
+    }
+
+    /// A click on the x. After a double click the next row is under the mouse.
+    pub(super) fn remove_clicked(&mut self, id: JobId, e: &ClickEvent, cx: &mut Context<Self>) {
+        if e.click_count() == 1
+            && let Some(job) = self.jobs.get(&id).cloned()
+        {
+            self.remove(&job, cx);
+        }
+    }
+
     pub(super) fn act(&mut self, id: JobId, act: Act, cx: &mut Context<Self>) {
         let Some(job) = self.jobs.get(&id).cloned() else {
             return;
@@ -98,8 +120,16 @@ impl Shell {
     pub(super) fn remove(&mut self, job: &Job, cx: &mut Context<Self>) {
         let id = job.id;
         self.send(Command::Remove(id));
-        let undo = Action::undo(move |this, _, _| this.send(Command::UndoRemove(id)))
-            .or_else(move |this, _| this.send(Command::Forget(id)));
+        let at = self.downloads.at;
+        let undo = Action::undo(move |this, window, cx| {
+            this.send(Command::UndoRemove(id));
+            this.show_tab(Tab::Downloads, false, window, cx);
+            this.downloads.expect_back(id, at);
+        })
+        .or_else(move |this, _| {
+            this.send(Command::Forget(id));
+            this.downloads.forget_choices(&this.jobs);
+        });
         let title = title(job);
         let mut short: String = title.chars().take(32).collect();
         if short.len() < title.len() {
@@ -107,6 +137,8 @@ impl Shell {
             short.push('…');
         }
         self.show_toast(format!("“{short}” removed"), Some(undo), cx);
+        // After the toast before it has let go of its own.
+        self.downloads.keep_choices(id);
     }
 
     /// How far the videos of a playlist are. None if it is not one.
