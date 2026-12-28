@@ -1,15 +1,14 @@
 //! The new program takes the place of the running one, or everything goes back.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     CreateEventW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
@@ -18,21 +17,16 @@ use windows::core::HSTRING;
 use zip::ZipArchive;
 use zip::result::ZipError;
 
+use super::way_back::{Unconfirmed, is_locked};
 use super::{AppUpdater, Manifest, UpdateError, lock};
-use crate::settings::Settings;
-use crate::store::{while_held, write_atomic};
+use crate::store::while_held;
 
 /// Its name in the archive.
 const PROGRAM: &str = "blinksave.exe";
 const AFTER_UPDATE: &str = "--after-update";
-const UPDATE_FAILED: &str = "--update-failed";
+pub(super) const UPDATE_FAILED: &str = "--update-failed";
 /// Behind `UPDATE_FAILED`, when it was the new version that failed.
-const NO_START: &str = "start";
-/// Held open for as long as a swap lasts.
-const LOCK: &str = "swap.lock";
-const BACKUP: &str = "backup";
-/// What a new version could write before it turns out to be no good.
-const STATE: [&str; 3] = ["settings.json", "queue.json", "history.jsonl"];
+pub(super) const NO_START: &str = "start";
 
 /// What the arguments of the program say about its start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +59,8 @@ pub fn how_started(args: impl IntoIterator<Item = OsString>) -> Started {
     }
 }
 
-/// Tells the version before that this one works. To be called after the first frame.
-pub fn started_well(token: &str) {
+/// Tells the version before that this one works.
+fn started_well(token: &str) {
     // Without the event nobody waits any more.
     // SAFETY: the new handle has no other owner.
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &event_name(token)) };
@@ -87,22 +81,43 @@ pub(super) struct Prepared {
     _lock: File,
 }
 
-struct Files {
-    exe: PathBuf,
-    new: PathBuf,
-    old: PathBuf,
-    bad: PathBuf,
+/// The names that one program can have.
+pub(super) struct Files {
+    pub exe: PathBuf,
+    pub new: PathBuf,
+    pub old: PathBuf,
+    pub bad: PathBuf,
+    /// The running program is the one named `old`, since it could not be put back.
+    pub is_spare: bool,
 }
 
 impl Files {
-    fn of(exe: &Path) -> Files {
+    /// `running` is the path of the running program.
+    pub fn of(running: &Path) -> Files {
+        let name = running.file_name().unwrap_or_default().to_string_lossy();
+        let before = name
+            .to_ascii_lowercase()
+            .strip_suffix(".old.exe")
+            .map(str::len);
+        let exe = match before {
+            Some(length) => running.with_file_name(format!("{}.exe", &name[..length])),
+            None => running.into(),
+        };
         Files {
-            exe: exe.into(),
             new: exe.with_extension("new.exe"),
             old: exe.with_extension("old.exe"),
             bad: exe.with_extension("bad.exe"),
+            is_spare: before.is_some(),
+            exe,
         }
     }
+}
+
+/// Starts the app again, since the swap did not work.
+struct Restart {
+    program: PathBuf,
+    args: &'static [&'static str],
+    error: UpdateError,
 }
 
 impl AppUpdater {
@@ -113,11 +128,11 @@ impl AppUpdater {
         if prepared.is_some() {
             return Err(UpdateError::Busy);
         }
-        fs::create_dir_all(&self.dir)?;
-        let mut options = OpenOptions::new();
-        options.create(true).write(true).truncate(false);
-        options.share_mode(0);
-        let lock = options.open(self.dir.join(LOCK)).map_err(|error| {
+        let files = Files::of(exe);
+        if files.is_spare {
+            return Err(UpdateError::NotInPlace);
+        }
+        let lock = self.home.lock().map_err(|error| {
             if is_locked(&error) {
                 UpdateError::Busy
             } else {
@@ -129,10 +144,9 @@ impl AppUpdater {
         let archive = self.open_checked(&manifest).inspect_err(|error| {
             if let UpdateError::Mismatch = error {
                 // The next check fetches it again.
-                self.forget(None);
+                self.home.forget(None);
             }
         })?;
-        let files = Files::of(exe);
         if let Err(error) = self.unpack(archive, &files.new) {
             let _ = fs::remove_file(&files.new);
             return Err(error);
@@ -158,12 +172,6 @@ impl AppUpdater {
         Ok(file.sync_all()?)
     }
 
-    /// Another process is putting in an update, so this one has to leave without a word.
-    pub fn is_swapping(&self) -> bool {
-        let lock = File::open(self.dir.join(LOCK));
-        lock.is_err_and(|error| is_locked(&error))
-    }
-
     /// Replaces the program that `prepare` was called with and starts the new one. Before it,
     /// everything that writes state must have ended and the single-instance name must be free.
     ///
@@ -173,124 +181,108 @@ impl AppUpdater {
         let Some(prepared) = lock(&self.prepared).take() else {
             return UpdateError::NothingReady;
         };
-        let (error, program) = match self.swap(&prepared) {
-            Ok(()) => std::process::exit(0),
-            Err(failed) => failed,
-        };
-        let why = match error {
-            UpdateError::DidNotStart => NO_START,
-            _ => "files",
+        let Err(restart) = self.swap(&prepared) else {
+            std::process::exit(0);
         };
         // The lock goes first, or the program started now would leave at once.
         drop(prepared);
-        match self.start(&program, &[UPDATE_FAILED, why]) {
+        match start(&restart.program, restart.args, self.setup.held) {
             Ok(_) => std::process::exit(0),
-            Err(_) => error,
+            Err(_) => restart.error,
         }
     }
 
-    /// The error comes with the program that has to be started instead.
-    fn swap(&self, prepared: &Prepared) -> Result<(), (UpdateError, PathBuf)> {
+    fn swap(&self, prepared: &Prepared) -> Result<(), Restart> {
         let files = &prepared.files;
         let held = self.setup.held;
-        let unchanged = |error: io::Error| {
+        let failed = |program: &Path, error: io::Error| {
             let _ = fs::remove_file(&files.new);
-            // Gone only if the renaming broke off and could not be undone.
-            let program = if files.exe.exists() {
-                &files.exe
-            } else {
-                &files.old
-            };
-            (UpdateError::File(error), program.clone())
+            Restart {
+                program: program.into(),
+                args: &[UPDATE_FAILED, "files"],
+                error: error.into(),
+            }
+        };
+        let unchanged = |error| failed(&files.exe, error);
+        let swap = Unconfirmed {
+            version: prepared.manifest.version.clone(),
+            exe: files.exe.clone(),
+            failed: false,
         };
         let token = token();
         let signal = Signal::new(&token).map_err(unchanged)?;
-        self.back_up().map_err(unchanged)?;
-        replace(&files.exe, &files.new, &files.old, held).map_err(unchanged)?;
+        self.home.back_up(held).map_err(unchanged)?;
+        self.home.note(&swap).map_err(unchanged)?;
+        if let Err(error) = replace(&files.exe, &files.new, &files.old, held) {
+            if files.exe.exists() {
+                self.home.confirm();
+                return Err(unchanged(error));
+            }
+            // The renaming broke off half way. The spare copy puts itself back.
+            return Err(failed(&files.old, error));
+        }
 
-        if let Ok(mut new) = self.start(&files.exe, &[AFTER_UPDATE, &token]) {
+        if let Ok(mut new) = start(&files.exe, &[AFTER_UPDATE, &token], held) {
             if signal.comes_from(&new, self.setup.start) {
+                self.home.confirm();
                 return Ok(());
             }
             let _ = new.kill();
             let _ = new.wait();
             // Its signal came in the last moment, so it works after all.
-            if signal.is_set() && self.start(&files.exe, &[]).is_ok() {
-                return Ok(());
+            if signal.is_set() {
+                self.home.confirm();
+                return Err(Restart {
+                    program: files.exe.clone(),
+                    args: &[],
+                    error: UpdateError::DidNotStart,
+                });
             }
         }
 
-        let back = replace(&files.exe, &files.old, &files.bad, held);
-        self.restore();
-        let (mut settings, _) = Settings::open(&self.roaming);
-        settings.bad_app_version = Some(prepared.manifest.version.clone());
-        let _ = settings.save(&self.roaming);
-        self.forget(None);
         // The old program works under its other name too.
-        let program = if back.is_ok() { &files.exe } else { &files.old };
-        Err((UpdateError::DidNotStart, program.clone()))
+        let is_back = self.home.go_back(swap, files, held);
+        let program = if is_back { &files.exe } else { &files.old };
+        Err(Restart {
+            program: program.clone(),
+            args: &[UPDATE_FAILED, NO_START],
+            error: UpdateError::DidNotStart,
+        })
     }
 
-    /// Outside of a job object, since it has to outlive this process.
-    fn start(&self, program: &Path, args: &[&str]) -> io::Result<Child> {
-        let mut command = Command::new(program);
-        command.args(args);
-        command.stdin(Stdio::null());
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-        while_held(self.setup.held, || command.spawn())
-    }
-
-    fn back_up(&self) -> io::Result<()> {
-        let backup = self.dir.join(BACKUP);
-        if backup.exists() {
-            fs::remove_dir_all(&backup)?;
-        }
-        fs::create_dir_all(&backup)?;
-        for name in STATE {
-            let from = self.roaming.join(name);
-            match while_held(self.setup.held, || fs::copy(&from, backup.join(name))) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    /// A file that stays as the new version wrote it is no harm: an older one can read it.
-    fn restore(&self) {
-        for name in STATE {
-            if let Ok(bytes) = fs::read(self.dir.join(BACKUP).join(name)) {
-                let _ = write_atomic(&self.roaming.join(name), &bytes);
-            }
-        }
-    }
-
-    /// Removes what earlier updates left beside `exe` and among the updates. Not to be called by
-    /// a program that was started `AfterUpdate`: the version before may still be needed.
-    pub fn clean_up(&self, exe: &Path) {
-        if self.is_swapping() {
+    /// To be called at every start, after the first drawn frame and not before: from then on this
+    /// version counts as one that works. Tells that to the version before, or removes what earlier
+    /// updates left.
+    pub fn first_frame(&self, exe: &Path, started: &Started) {
+        if let Started::AfterUpdate(token) = started {
+            // Here too, since the version before may have been ended meanwhile.
+            self.home.confirm();
+            started_well(token);
             return;
         }
-        let files = Files::of(exe);
-        for file in [files.new, files.old, files.bad] {
-            let _ = fs::remove_file(file);
-        }
-        let _ = fs::remove_dir_all(self.dir.join(BACKUP));
+        self.home.clean_up(&Files::of(exe));
         // The staged update is the present version by now.
         if matches!(self.staged(), Err(UpdateError::NotNewer)) {
-            self.forget(None);
+            self.home.forget(None);
         }
     }
 }
 
-/// Only this error counts. A folder without rights must not look like a swap that never ends.
-fn is_locked(error: &io::Error) -> bool {
-    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0.cast_signed())
+/// Outside of a job object, since it has to outlive this process.
+pub(super) fn start(program: &Path, args: &[&str], held: Duration) -> io::Result<Child> {
+    let mut command = Command::new(program);
+    command.args(args);
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    while_held(held, || command.spawn())
 }
 
 /// Puts `with` in the place of the running `exe`, which goes on as `keep`. After an error `exe`
 /// is what it was.
-fn replace(exe: &Path, with: &Path, keep: &Path, held: Duration) -> io::Result<()> {
+pub(super) fn replace(exe: &Path, with: &Path, keep: &Path, held: Duration) -> io::Result<()> {
+    if !exe.exists() {
+        return while_held(held, || fs::rename(with, exe));
+    }
     if keep.exists() {
         while_held(held, || fs::remove_file(keep))?;
     }

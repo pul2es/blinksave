@@ -1,14 +1,17 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::net::TcpListener;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blinksave_engine::app_update::{AppUpdate, AppUpdater, Setup, UpdateError, verify};
+use blinksave_engine::app_update::{
+    AppUpdate, AppUpdateState, AppUpdater, Next, Setup, Started, UpdateError, settle, verify,
+};
 use blinksave_engine::net::Net;
 use blinksave_engine::paths::Paths;
 use blinksave_engine::settings::Settings;
@@ -119,7 +122,7 @@ impl Trial {
         fs::write(&exe, program("present")).unwrap();
         fs::write(paths.roaming.join("queue.json"), "the queue").unwrap();
         let signer = Signer::new();
-        fs::write(dir.join("key.pub"), signer.key()).unwrap();
+        fs::write(paths.local.join("key.pub"), signer.key()).unwrap();
         let pages = Pages::default();
         let setup = Setup {
             releases: site(pages.clone()),
@@ -158,13 +161,35 @@ impl Trial {
         let zip = zip(&program(version));
         self.release(zip.clone(), &zip);
         assert_eq!(self.updater().check().unwrap(), Some(update()));
-        Command::new(&self.exe)
-            .arg("swap")
-            .arg(self.dir.join("key.pub"))
-            .arg(limit.as_millis().to_string())
-            .env("BLINKSAVE_DATA", self.dir.join("data"))
-            .spawn()
-            .unwrap()
+        self.start(&self.exe, &["swap", &limit.as_millis().to_string()])
+    }
+
+    fn start(&self, program: &Path, args: &[&str]) -> Child {
+        let mut command = Command::new(program);
+        command
+            .args(args)
+            .env("BLINKSAVE_DATA", self.dir.join("data"));
+        command.spawn().unwrap()
+    }
+
+    /// Starts a program and returns what it and those that it starts say, up to the one that
+    /// works.
+    fn click(&self, program: &Path) -> Vec<String> {
+        let before = self.log().len();
+        self.start(program, &[]).wait().unwrap();
+        let said = || self.log().split_off(before);
+        let works = || said().last().is_some_and(|last| last.ends_with(": works"));
+        assert!(until(works), "{:?}", said());
+        said()
+    }
+
+    fn queue(&self) -> String {
+        fs::read_to_string(self.paths.roaming.join("queue.json")).unwrap()
+    }
+
+    fn wait_for(&self, line: &str) {
+        let said = || self.log().iter().any(|said| said == line);
+        assert!(until(said), "{:?}", self.log());
     }
 
     fn log(&self) -> Vec<String> {
@@ -258,7 +283,6 @@ fn a_download_is_ready_only_if_it_is_the_right_one() {
         updater.prepare(&trial.exe),
         Err(UpdateError::File(_))
     ));
-    assert!(!updater.is_swapping());
 }
 
 #[test]
@@ -266,19 +290,20 @@ fn a_new_version_that_signals_stays() {
     let trial = Trial::new("good");
     let mut old = trial.swap("good", Duration::from_secs(30));
     assert_eq!(old.wait().unwrap().code(), Some(0));
-    assert_eq!(trial.log(), ["present: swaps", "good: after update"]);
+    trial.wait_for("good: works");
+    assert_eq!(
+        trial.log(),
+        ["present: swaps", "good: after update", "good: works"]
+    );
     assert!(is_version(&trial.exe, "good"));
     assert!(is_version(&trial.beside("old.exe"), "present"));
     assert!(!trial.beside("new.exe").exists());
 
-    // A later start of the new version.
+    assert_eq!(trial.click(&trial.exe), ["good: started", "good: works"]);
+    assert!(!trial.beside("old.exe").exists());
     let mut setup = trial.setup.clone();
     setup.present = "0.1.1".into();
     let new = AppUpdater::with(&trial.paths, Arc::new(Net::new()), setup);
-    assert!(until(|| {
-        new.clean_up(&trial.exe);
-        !trial.beside("old.exe").exists()
-    }));
     assert_eq!(new.ready(), None);
     assert_eq!(new.check().unwrap(), None);
 }
@@ -288,45 +313,137 @@ fn a_new_version_that_quits_is_taken_back() {
     let trial = Trial::new("quits");
     let mut old = trial.swap("quits", Duration::from_secs(30));
     assert_eq!(old.wait().unwrap().code(), Some(0));
-    assert_taken_back(&trial, "quits");
+    trial.wait_for("present: works");
+    assert_taken_back(&trial);
 }
 
 #[test]
 fn a_new_version_that_hangs_is_taken_back() {
     let trial = Trial::new("hangs");
-    let mut old = trial.swap("hangs", Duration::from_secs(3));
+    let mut old = trial.swap("hangs", Duration::from_secs(2));
     // Meanwhile a second click, or a second start of the app, finds out that it has to leave.
-    assert!(until(|| trial
-        .log()
-        .contains(&"hangs: after update".into())));
-    assert!(trial.updater().is_swapping());
+    trial.wait_for("hangs: hangs");
+    let second = settle(&trial.paths, &trial.exe, &Started::Normally, &trial.setup);
+    assert_eq!(second, Next::Leave);
     assert!(matches!(
         trial.updater().prepare(&trial.exe),
         Err(UpdateError::Busy)
     ));
     assert_eq!(old.wait().unwrap().code(), Some(0));
-    assert_taken_back(&trial, "hangs");
+    trial.wait_for("present: works");
+    assert_taken_back(&trial);
 }
 
-fn assert_taken_back(trial: &Trial, version: &str) {
-    assert!(until(|| trial.log().len() == 3), "{:?}", trial.log());
+#[test]
+fn a_swap_that_was_cut_off_is_taken_back_at_the_next_start() {
+    let trial = Trial::new("cut");
+    let mut old = trial.swap("hangs", Duration::from_secs(60));
+    trial.wait_for("hangs: hangs");
+    old.kill().unwrap();
+    old.wait().unwrap();
+    let hangs = fs::read_to_string(trial.paths.local.join("hangs.txt")).unwrap();
+    let ended = Command::new("taskkill")
+        .args(["/F", "/PID", &hangs])
+        .output();
+    assert!(ended.unwrap().status.success());
+    assert!(is_version(&trial.exe, "hangs"));
+
     assert_eq!(
-        trial.log(),
-        [
-            "present: swaps".to_owned(),
-            format!("{version}: after update"),
-            "present: update failed".to_owned()
-        ]
+        trial.click(&trial.exe),
+        ["hangs: started", "present: update failed", "present: works"]
     );
+    assert_taken_back(&trial);
+}
+
+#[test]
+fn a_program_that_could_not_be_renamed_back_is_put_back_later() {
+    // By the shortcut, which leads to the bad version, and by the spare copy itself.
+    for by_spare in [false, true] {
+        let trial = Trial::new(&format!("held-{by_spare}"));
+        let spare = trial.beside("old.exe");
+        let queue = trial.paths.roaming.join("queue.json");
+        let mut old = trial.swap("hangs", Duration::from_secs(1));
+        trial.wait_for("hangs: hangs");
+        let holder = hold(&trial.exe, 1);
+        assert_eq!(old.wait().unwrap().code(), Some(0));
+        // The old version works all the same, and keeps what it needs.
+        trial.wait_for("present: works");
+        assert!(is_version(&trial.exe, "hangs"));
+        assert!(is_version(&spare, "present"));
+        assert_eq!(trial.queue(), "the queue");
+        fs::write(&queue, "a later queue").unwrap();
+
+        drop(holder);
+        let (program, first) = if by_spare {
+            (&spare, "present: started")
+        } else {
+            (&trial.exe, "hangs: started")
+        };
+        assert_eq!(
+            trial.click(program),
+            [first, "present: update failed", "present: works"]
+        );
+        assert_eq!(trial.queue(), "a later queue");
+        fs::write(&queue, "the queue").unwrap();
+        assert_taken_back(&trial);
+    }
+}
+
+#[test]
+fn a_state_file_that_was_held_comes_back_at_the_next_start() {
+    let trial = Trial::new("state");
+    let mut old = trial.swap("hangs", Duration::from_secs(1));
+    trial.wait_for("hangs: hangs");
+    let holder = hold(&trial.paths.roaming.join("queue.json"), 0);
+    assert_eq!(old.wait().unwrap().code(), Some(0));
+    trial.wait_for("present: works");
+    drop(holder);
+    assert_eq!(trial.queue(), "nonsense");
+    assert_eq!(
+        trial.click(&trial.exe),
+        ["present: started", "present: works"]
+    );
+    assert_taken_back(&trial);
+}
+
+/// As an antivirus does. `share` is what others may do meanwhile: 0 nothing, 1 read.
+fn hold(file: &Path, share: u32) -> File {
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(share).open(file).unwrap()
+}
+
+fn assert_taken_back(trial: &Trial) {
     assert!(is_version(&trial.exe, "present"));
-    assert!(is_version(&trial.beside("bad.exe"), version));
-    let queue = fs::read_to_string(trial.paths.roaming.join("queue.json"));
-    assert_eq!(queue.unwrap(), "the queue");
+    assert_eq!(trial.queue(), "the queue");
     let (settings, _) = Settings::open(&trial.paths.roaming);
     assert_eq!(settings.bad_app_version.as_deref(), Some("0.1.1"));
 
-    let updater = trial.updater();
-    assert!(!updater.is_swapping());
+    // It is over: from now on the app starts as ever.
+    assert_eq!(
+        trial.click(&trial.exe),
+        ["present: started", "present: works"]
+    );
+    for ending in ["old.exe", "new.exe", "bad.exe"] {
+        assert!(!trial.beside(ending).exists(), "{ending} is left");
+    }
+
+    // Only the user can bring the bad version back.
+    let updater = Arc::new(trial.updater());
     assert_eq!(updater.ready(), None);
-    assert!(matches!(updater.check(), Err(UpdateError::Bad(_))));
+    assert_eq!(updater.check().unwrap(), None);
+    let (tell, told) = mpsc::channel();
+    let tell = move |state| {
+        // Nobody listens any more after the end.
+        let _ = tell.send(state);
+    };
+    updater.keep_current(true, tell).unwrap();
+    let next = || told.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(next(), AppUpdateState::Same);
+    updater.ask();
+    let mut state = next();
+    while let AppUpdateState::Downloading { .. } = state {
+        state = next();
+    }
+    assert_eq!(state, AppUpdateState::Ready(update()));
+    updater.close();
 }

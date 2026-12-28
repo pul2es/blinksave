@@ -36,6 +36,13 @@ struct Last {
     failures: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Due,
+    /// The user wants it.
+    Asked,
+}
+
 impl Last {
     fn left(self, now: SystemTime) -> Duration {
         let wait = match self.failures {
@@ -56,17 +63,19 @@ impl Watch {
         self.changed.notify_all();
     }
 
-    /// Returns when it is time for a check. False: the app closes.
-    fn wait(&self, last: Option<Last>) -> bool {
+    /// Returns when it is time for a check, or None when the app closes.
+    fn wait(&self, last: Option<Last>) -> Option<Check> {
         let mut wishes = self.wishes.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if wishes.closed {
-                return false;
+                return None;
             }
             let left = last.map_or(Duration::ZERO, |last| last.left(SystemTime::now()));
-            if wishes.asked || (wishes.automatic && left.is_zero()) {
-                wishes.asked = false;
-                return true;
+            if std::mem::take(&mut wishes.asked) {
+                return Some(Check::Asked);
+            }
+            if wishes.automatic && left.is_zero() {
+                return Some(Check::Due);
             }
             let limit = if wishes.automatic { left } else { LONGEST };
             let waited = self.changed.wait_timeout(wishes, limit.min(LONGEST));
@@ -96,7 +105,8 @@ impl AppUpdater {
         self.watch.wish(|wishes| wishes.automatic = on);
     }
 
-    /// Checks at once, also when automatic updates are off.
+    /// Checks at once, also when automatic updates are off, and takes a version too that did not
+    /// start before.
     pub fn ask(&self) {
         self.watch.wish(|wishes| wishes.asked = true);
     }
@@ -113,9 +123,9 @@ impl AppUpdater {
             tell(AppUpdateState::Ready(update));
         }
         let mut last: Option<Last> = None;
-        while self.watch.wait(last) {
+        while let Some(check) = self.watch.wait(last) {
             let mut told: Option<Instant> = None;
-            let result = self.check_and_tell(|done, total| {
+            let result = self.check_and_tell(check == Check::Asked, |done, total| {
                 if told.is_none_or(|told| told.elapsed() >= PROGRESS) {
                     told = Some(Instant::now());
                     tell(AppUpdateState::Downloading { done, total });

@@ -52,6 +52,12 @@ Name: "{autodesktop}\{#Name}"; Filename: "{app}\blinksave.exe"; AppUserModelID: 
 [Run]
 Filename: "{app}\blinksave.exe"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
 
+[InstallDelete]
+; What an update that was cut off left behind. The version installed now is the one that counts.
+Type: files; Name: "{app}\blinksave.old.exe"
+Type: files; Name: "{app}\blinksave.new.exe"
+Type: files; Name: "{app}\blinksave.bad.exe"
+
 [UninstallDelete]
 ; What the app's own updates leave behind.
 Type: files; Name: "{app}\blinksave.old.exe"
@@ -68,10 +74,10 @@ begin
   { Tools, pictures, updates and unfinished downloads: nothing that the user made. }
   DelTree(ExpandConstant('{localappdata}\{#Name}'), True, True, True);
   Data := ExpandConstant('{userappdata}\{#Name}');
-  { A silent uninstall keeps them. }
-  if DirExists(Data) and (SuppressibleMsgBox(
+  { A silent uninstall asks nothing and keeps them. }
+  if DirExists(Data) and not UninstallSilent and (MsgBox(
       'Keep your settings and history?' + #13#10#13#10 +
       'The videos you saved stay in any case.',
-      mbConfirmation, MB_YESNO, IDYES) = IDNO) then
+      mbConfirmation, MB_YESNO) = IDNO) then
     DelTree(Data, True, True, True);
 end;

@@ -7,6 +7,7 @@
 mod manifest;
 mod swap;
 mod watch;
+mod way_back;
 
 use std::error::Error;
 use std::fmt;
@@ -28,9 +29,11 @@ use crate::settings::Settings;
 use crate::store::{while_held, write_atomic};
 use swap::Prepared;
 use watch::Watch;
+use way_back::Home;
 
 pub use manifest::{Manifest, verify};
-pub use swap::{Started, how_started, started_well};
+pub use swap::{Started, how_started};
+pub use way_back::{Next, settle};
 
 const RELEASES: &str = "https://github.com/pul2es/blinksave/releases";
 const KEY: &str = include_str!("../keys/update.pub");
@@ -66,9 +69,9 @@ pub enum UpdateError {
     /// The size or the checksum is wrong.
     Mismatch,
     Archive,
-    /// This version was put in before and did not start.
-    Bad(String),
     NothingReady,
+    /// This program is the spare copy of the version before.
+    NotInPlace,
     /// The update is being put in already, here or by another copy of the app.
     Busy,
     /// The new version did not start, and the present one was put back.
@@ -87,10 +90,10 @@ impl fmt::Display for UpdateError {
             UpdateError::NotNewer => f.write_str("there is no newer version"),
             UpdateError::Mismatch => f.write_str("the download does not match its checksum"),
             UpdateError::Archive => f.write_str("its archive cannot be read"),
-            UpdateError::Bad(version) => {
-                write!(f, "version {version} did not start on this computer")
-            }
             UpdateError::NothingReady => f.write_str("no update is ready"),
+            UpdateError::NotInPlace => f.write_str(
+                "the last update is not undone yet, so close Blinksave and open it again",
+            ),
             UpdateError::Busy => f.write_str("it is being updated already"),
             UpdateError::DidNotStart => f.write_str("the new version did not start"),
             UpdateError::Net(error) => error.fmt(f),
@@ -122,7 +125,7 @@ pub struct Setup {
     pub key: String,
     /// The version that is running.
     pub present: String,
-    /// How long a new version may take to its first frame.
+    /// How long a new version may take to its first frame, as long as it runs.
     pub start: Duration,
     /// How long another program, such as an antivirus, may hold a file.
     pub held: Duration,
@@ -135,7 +138,8 @@ impl Default for Setup {
             releases: RELEASES.into(),
             key: KEY.into(),
             present: env!("CARGO_PKG_VERSION").into(),
-            start: Duration::from_secs(30),
+            // An antivirus looks through the new program at its first start.
+            start: Duration::from_secs(90),
             held: Duration::from_secs(15),
         };
         // Never in a released program: whoever sets the environment could bring in another key.
@@ -155,11 +159,8 @@ impl Default for Setup {
 pub struct AppUpdater {
     net: Arc<Net>,
     setup: Setup,
-    /// The folder of the updates.
-    dir: PathBuf,
-    /// The folder of the settings, the queue and the history.
-    roaming: PathBuf,
-    /// A version that did not start before.
+    home: Home,
+    /// A version that did not start before. It comes again only if the user asks.
     bad: Option<String>,
     /// Held during a check, so that there is one at a time.
     checking: Mutex<()>,
@@ -183,8 +184,7 @@ impl AppUpdater {
         AppUpdater {
             net,
             setup,
-            dir: paths.local.join("updates"),
-            roaming: paths.roaming.clone(),
+            home: Home::of(paths),
             bad: Settings::open(&paths.roaming).0.bad_app_version,
             checking: Mutex::default(),
             prepared: Mutex::default(),
@@ -193,14 +193,17 @@ impl AppUpdater {
         }
     }
 
-    /// Looks for a newer version and downloads it. It blocks, also while another check runs.
+    /// Looks for a newer version and downloads it, unless it did not start before. It blocks, also
+    /// while another check runs.
     pub fn check(&self) -> Result<Option<AppUpdate>, UpdateError> {
-        self.check_and_tell(|_, _| {})
+        self.check_and_tell(false, |_, _| {})
     }
 
-    /// `seen` gets the bytes so far and all of them.
+    /// `asked`: the user wants it, also a version that did not start before. `seen` gets the
+    /// bytes so far and all of them.
     fn check_and_tell(
         &self,
+        asked: bool,
         mut seen: impl FnMut(u64, u64),
     ) -> Result<Option<AppUpdate>, UpdateError> {
         let _one = lock(&self.checking);
@@ -214,11 +217,14 @@ impl AppUpdater {
         let found = match self.verify(&manifest, &signature) {
             Err(UpdateError::NotNewer) => {
                 // An update that waits here was withdrawn, or it is the present version by now.
-                self.forget(None);
+                self.home.forget(None);
                 return Ok(None);
             }
             found => found?,
         };
+        if !asked && self.bad.as_ref() == Some(&found.version) {
+            return Ok(self.ready());
+        }
 
         let zip = self.zip(&found);
         if self.open_checked(&found).is_err() {
@@ -246,8 +252,8 @@ impl AppUpdater {
             signature,
         };
         let staged = serde_json::to_vec(&staged).map_err(io::Error::from)?;
-        write_atomic(&self.dir.join(STAGED), &staged)?;
-        self.forget(Some(&found));
+        write_atomic(&self.home.updates.join(STAGED), &staged)?;
+        self.home.forget(Some(&found));
         Ok(Some(found.into()))
     }
 
@@ -259,7 +265,8 @@ impl AppUpdater {
     }
 
     fn staged(&self) -> Result<Manifest, UpdateError> {
-        let staged = fs::read(self.dir.join(STAGED)).map_err(|_| UpdateError::NothingReady)?;
+        let staged =
+            fs::read(self.home.updates.join(STAGED)).map_err(|_| UpdateError::NothingReady)?;
         let staged: Staged =
             serde_json::from_slice(&staged).map_err(|_| UpdateError::NothingReady)?;
         self.verify(&staged.manifest, &staged.signature)
@@ -267,16 +274,12 @@ impl AppUpdater {
 
     fn verify(&self, manifest: &str, signature: &str) -> Result<Manifest, UpdateError> {
         let setup = &self.setup;
-        let found = verify(manifest.as_bytes(), signature, &setup.key, &setup.present)?;
-        if self.bad.as_ref() == Some(&found.version) {
-            return Err(UpdateError::Bad(found.version));
-        }
-        Ok(found)
+        verify(manifest.as_bytes(), signature, &setup.key, &setup.present)
     }
 
     /// Named by its checksum, so a download never goes on from a part of another file.
     fn zip(&self, found: &Manifest) -> PathBuf {
-        self.dir.join(format!("{}.zip", found.sha256))
+        self.home.updates.join(format!("{}.zip", found.sha256))
     }
 
     /// The downloaded file, if it is the one the manifest names. Nobody can change it while it is
@@ -290,21 +293,6 @@ impl AppUpdater {
         }
         file.rewind()?;
         Ok(file)
-    }
-
-    /// Removes the downloads, except that of `keep`.
-    fn forget(&self, keep: Option<&Manifest>) {
-        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let goes = match keep {
-                Some(found) => name.contains(".zip") && !name.starts_with(&found.sha256),
-                None => name.contains(".zip") || name.starts_with(STAGED),
-            };
-            if goes {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
     }
 
     fn is_closed(&self) -> bool {
