@@ -13,7 +13,7 @@ pub(super) const NUMBER: usize = 4;
 pub(crate) enum Naming<'a> {
     /// "My film [id]", then "My film [id] (2)".
     Full { title: &'a str, id: &'a str },
-    /// "My-film", then "My-film-2". Editing programs stumble over other signs.
+    /// "My-film", then "My-film-2". Simple names are safest for other programs.
     Simple { title: &'a str },
 }
 

@@ -21,6 +21,10 @@ const SETTLING: Duration = Duration::from_secs(3);
 /// put the index first, and tells nothing meanwhile.
 const SLOW: u64 = 10_000_000;
 
+/// Kept free beside the usual reserve. A download at the same time needs the room more, and without
+/// this it could be the one that fails.
+const FOR_OTHERS: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Why there is no prepared file.
 pub(super) enum Halt {
     Stopped,
@@ -193,7 +197,7 @@ impl Run<'_> {
                     bytes = now;
                     last_sign = Instant::now();
                 }
-                if self.is_full(dir, 0) {
+                if self.is_full(dir, FOR_OTHERS) {
                     return Some(Exit::DiskFull);
                 }
             }

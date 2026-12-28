@@ -544,6 +544,21 @@ fn a_connection_that_was_back_for_a_moment_is_waited_for() {
 }
 
 #[test]
+fn a_retry_in_a_playlist_tries_the_account_again() {
+    let mut trial = Trial::new("vain", true, json!({}));
+    trial.add("http://site.test/listodd/1");
+    trial.until(|trial| trial.order.len() == 2);
+    let video = trial.order[1];
+    let link = "http://site.test/odd/1";
+    trial.until_failed(video);
+    trial.send(Command::Retry(video));
+    trial.until(|trial| trial.runs("end", link).len() == 4);
+    let runs = trial.runs("start", link);
+    let accounts: Vec<bool> = runs.iter().map(with_account).collect();
+    assert_eq!(accounts, [false, true, false, true]);
+}
+
+#[test]
 fn a_video_that_turns_out_to_be_live_is_recorded() {
     let mut trial = Trial::new("hidden", true, json!({"firefox": "Always"}));
     let list = trial.add("http://site.test/listhidden/1");

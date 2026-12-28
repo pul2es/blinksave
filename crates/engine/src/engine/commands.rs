@@ -247,8 +247,11 @@ impl Core {
                 }
                 continue;
             }
-            if let Some(attempt) = self.attempts.get_mut(&id) {
-                attempt.renew();
+            // That of a playlist can say that the account does not help.
+            for touched in [Some(id), job.group].into_iter().flatten() {
+                if let Some(attempt) = self.attempts.get_mut(&touched) {
+                    attempt.renew();
+                }
             }
             self.change(id, |job| job.state = goes_on(job));
         }
