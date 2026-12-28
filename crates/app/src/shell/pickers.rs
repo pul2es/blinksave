@@ -7,7 +7,10 @@ use blinksave_engine::{
     settings::Settings,
     ytdlp::{Choice, Container, Kind, SubChoice},
 };
-use gpui::{AnyElement, Context, ElementId, IntoElement as _, StatefulInteractiveElement as _};
+use gpui::{
+    AnyElement, Context, ElementId, IntoElement as _, StatefulInteractiveElement as _, Styled as _,
+    prelude::FluentBuilder as _,
+};
 
 use super::{
     Shell,
@@ -130,7 +133,9 @@ impl Shell {
         let key = in_row(name, id);
         let open = self.menu_open(&key);
         let button = list_button(key.clone(), spoken, label, Size::Row, open, &self.palette);
+        // A long name of a language gives way to the button beside it.
         self.opens_menu(button, key, move || menu(id), cx)
+            .when(name == "subtitles", |d| d.flex_shrink(1.).min_w_0())
             .into_any_element()
     }
 

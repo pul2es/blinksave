@@ -271,8 +271,7 @@ impl Shell {
                     .gap(px(6.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(self.picks(job, cx))
-                    .child(div().flex_1())
-                    .children(main),
+                    .children(main.map(|main| div().flex_none().ml_auto().child(main))),
             );
         } else {
             buttons = buttons.children(main);

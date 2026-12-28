@@ -147,8 +147,8 @@ pub fn list_button(
         Size::Settings => button.h(px(34.)).pl(px(12.)).pr(px(10.)).gap(px(8.)),
     };
     button
-        .child(value)
-        .child(icon("caret-down", p.on_page(0.6)).size(px(12.)))
+        .child(div().min_w_0().truncate().child(value))
+        .child(icon("caret-down", p.on_page(0.6)).size(px(12.)).flex_none())
 }
 
 /// Some choices side by side, of which one holds. `pick` gets its number.
