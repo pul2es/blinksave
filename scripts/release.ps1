@@ -61,6 +61,11 @@ if (-not $Exe) {
     $present = $found[0].Matches[0].Groups[1].Value
     if ($present -ne $Version) { throw "Cargo.toml says version $present." }
 
+    # The program shows the licences of what is inside of it.
+    & (Join-Path $PSScriptRoot 'licences.ps1')
+    git -C $root diff --quiet HEAD -- crates/app/assets/THIRD-PARTY.txt
+    if ($LASTEXITCODE -ne 0) { throw 'THIRD-PARTY.txt was out of date and is new now. Commit it and run this again.' }
+
     $Exe = Join-Path $dist 'release\blinksave.exe'
     $cargo = Find-Program (Join-Path $cargoHome 'bin\cargo.exe') 'cargo is missing: https://rustup.rs'
     # The last matching rule wins, so the general one comes first.

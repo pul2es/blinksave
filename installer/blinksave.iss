@@ -49,6 +49,10 @@ Source: "{#Assets}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#Name}"; Filename: "{app}\blinksave.exe"; AppUserModelID: "{#Name}"
 Name: "{autodesktop}\{#Name}"; Filename: "{app}\blinksave.exe"; AppUserModelID: "{#Name}"; Tasks: desktopicon
 
+[Registry]
+; The app names itself there when it shows its first notification.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#Name}"; Flags: dontcreatekey uninsdeletekey
+
 [Run]
 Filename: "{app}\blinksave.exe"; Description: "{cm:LaunchProgram,{#Name}}"; Flags: nowait postinstall skipifsilent
 
