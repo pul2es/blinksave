@@ -8,12 +8,12 @@ use std::{
 };
 
 use gpui::{
-    AccessibleAction, AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, Context, Div,
-    Element, ElementId, EmptyView, FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Role, SharedString, Size,
-    Stateful, StatefulInteractiveElement, Styled, Svg, TextRun, Window, WindowControlArea, black,
-    canvas, div, ease_out_quint, font, point, prelude::FluentBuilder as _, relative, rgb, size,
-    svg,
+    AccessibleAction, Anchor, AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow,
+    Context, Div, Element, ElementId, EmptyView, FocusHandle, Font, FontFeatures, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Role,
+    SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Svg, TextRun, Window,
+    WindowControlArea, anchored, black, canvas, div, ease_out_quint, font, point,
+    prelude::FluentBuilder as _, relative, rgb, size, svg,
 };
 use gpui_component::{
     FocusTrapElement as _,
@@ -340,17 +340,7 @@ impl Render for Tip {
         // away from it, whether it has room below the mouse or goes above it.
         let away = div().py(px(26.));
         if self.long {
-            return away.child(
-                floating(p)
-                    .max_w(px(360.).min(window.viewport_size().width - gpui::px(16.)))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .text_size(px(12.5))
-                    .line_height(px(18.))
-                    .font_family(FONT)
-                    .child(self.text.clone()),
-            );
+            return away.child(long_card(self.text.clone(), p, window));
         }
         away.child(
             floating(p)
@@ -407,17 +397,55 @@ pub fn long_tip(
     }
 }
 
-/// Text of one line in `element`, which gets `.truncate()` and says the whole of
-/// it in a tooltip if it is cut.
-pub fn cut_text(
+/// A title in `element`. If it is cut, a tooltip above it says the whole, so that
+/// what lies below stays free.
+pub fn cut_title(
     element: Stateful<Div>,
-    text: SharedString,
-    size: f32,
+    title: SharedString,
     weight: FontWeight,
     p: &Palette,
 ) -> Stateful<Div> {
-    let at = Spot::default();
-    let whole = long_tip(p, text.clone());
+    let whole = title.clone();
+    cut_text(
+        element,
+        title,
+        (14., weight),
+        Anchor::BottomLeft,
+        move |cut| cut.then(|| whole.clone()),
+        p,
+    )
+}
+
+/// The small line under a title. Its tooltip is below it, and there is one also
+/// if it has more to say than fits here: the `whole`.
+pub fn cut_line(
+    element: Stateful<Div>,
+    text: SharedString,
+    whole: Option<SharedString>,
+    p: &Palette,
+) -> Stateful<Div> {
+    let shown = text.clone();
+    cut_text(
+        element,
+        text,
+        (12.5, FontWeight::NORMAL),
+        Anchor::TopLeft,
+        move |cut| whole.clone().or_else(|| cut.then(|| shown.clone())),
+        p,
+    )
+}
+
+/// `anchor` is the corner of the tooltip that touches the text. `says` gets
+/// whether the text is cut.
+fn cut_text(
+    element: Stateful<Div>,
+    text: SharedString,
+    (size, weight): (f32, FontWeight),
+    anchor: Anchor,
+    says: impl Fn(bool) -> Option<SharedString> + 'static,
+    p: &Palette,
+) -> Stateful<Div> {
+    let (at, palette) = (Spot::default(), *p);
     element
         .min_w_0()
         .truncate()
@@ -426,11 +454,60 @@ pub fn cut_text(
         .child(spot(&at))
         .tooltip(move |window, cx| {
             let wide = text_width(&text, size, weight, window);
-            match at.get() {
-                Some(at) if wide > at.size.width + gpui::px(1.) => whole(window, cx),
-                _ => cx.new(|_| EmptyView).into(),
+            let said = at
+                .get()
+                .and_then(|at| says(wide > at.size.width + gpui::px(1.)).map(|text| (at, text)));
+            match said {
+                Some((at, text)) => cx
+                    .new(|_| WholeTip {
+                        text,
+                        at,
+                        anchor,
+                        palette,
+                    })
+                    .into(),
+                None => cx.new(|_| EmptyView).into(),
             }
         })
+}
+
+/// What a text says that has no room where it stands.
+struct WholeTip {
+    text: SharedString,
+    /// Of the text that it belongs to.
+    at: Bounds<Pixels>,
+    anchor: Anchor,
+    palette: Palette,
+}
+
+impl Render for WholeTip {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let gap = px(6.);
+        let (corner, up) = match self.anchor {
+            Anchor::BottomLeft => (self.at.origin, -gap),
+            _ => (self.at.bottom_left(), gap),
+        };
+        // It has no size of its own, so the window does not move it to the mouse.
+        div().size_0().child(
+            anchored()
+                .anchor(self.anchor)
+                .position(corner + point(px(0.), up))
+                .snap_to_window_with_margin(gpui::px(8.))
+                .child(long_card(self.text.clone(), &self.palette, window)),
+        )
+    }
+}
+
+fn long_card(text: SharedString, p: &Palette, window: &Window) -> Div {
+    floating(p)
+        .max_w(px(360.).min(window.viewport_size().width - gpui::px(16.)))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .text_size(px(12.5))
+        .line_height(px(18.))
+        .font_family(FONT)
+        .child(text)
 }
 
 /// The surface of what floats over the page. It has no line around it: two

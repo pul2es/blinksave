@@ -71,8 +71,7 @@ behind.
 ## Limits
 
 - Windows loads four DLLs from the folder of the program before the app can prevent it, see above.
-- Deno keeps a small cache of its own in `%LOCALAPPDATA%\deno`, which other programs may use too.
-  Uninstalling does not remove it.
+- Deno keeps its cache in Blinksave's own folder, and uninstalling removes it.
 
 ## Not tried
 

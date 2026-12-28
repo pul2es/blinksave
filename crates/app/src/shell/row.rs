@@ -22,7 +22,7 @@ use super::{
     controls::{Ticked, checkbox, none_button, ring, row_button, small_button},
     line::{Line, begun, title},
     look::Look,
-    parts::{cut_text, icon, long_tip, small_line, tabular, tip},
+    parts::{cut_line, cut_title, icon, small_line, tabular, tip},
     pickers::in_row,
     picture::{Frame, length_label},
     places::{Fold, Key, part},
@@ -421,10 +421,9 @@ impl Shell {
             .flex()
             .items_center()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(cut_text(
+            .child(cut_title(
                 div().id(in_row("title", id)),
                 name,
-                14.,
                 FontWeight::SEMIBOLD,
                 p,
             ))
@@ -713,10 +712,9 @@ impl Shell {
                     .flex()
                     .font_weight(FontWeight::MEDIUM)
                     .when(!on, |d| d.text_color(rgb(p.row_small())))
-                    .child(cut_text(
+                    .child(cut_title(
                         div().id(in_row("title", id)),
                         name,
-                        14.,
                         FontWeight::MEDIUM,
                         p,
                     )),
@@ -830,14 +828,8 @@ impl Shell {
 
 /// The words of a line, and all that there is to say in a tooltip.
 fn told(words: Stateful<Div>, line: &Line, p: &Palette) -> Stateful<Div> {
-    match &line.whole {
-        Some(whole) => words
-            .min_w_0()
-            .truncate()
-            .child(line.text.clone())
-            .tooltip(long_tip(p, whole.clone())),
-        None => cut_text(words, line.text.clone().into(), 12.5, FontWeight::NORMAL, p),
-    }
+    let whole = line.whole.clone().map(Into::into);
+    cut_line(words, line.text.clone().into(), whole, p)
 }
 
 /// How many, beside the word of a button.

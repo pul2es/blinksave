@@ -219,6 +219,7 @@ pub fn video_line(job: &Job, tiny: bool, missing: bool) -> Line {
         State::Finishing(_) => Line::plain("Finishing"),
         State::Offline { .. } => Line::plain("No connection"),
         State::Saved(_) if missing => Line::plain(MISSING),
+        State::Saved(file) if file.without_subs && !tiny => Line::plain("Saved without subtitles"),
         State::Saved(_) => Line::plain("Saved"),
         State::Failed(problem) => {
             let (_, short) = reason(job, problem);

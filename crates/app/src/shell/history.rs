@@ -24,7 +24,7 @@ use super::{
     line::MISSING,
     looking::Looking,
     menu::{Entry, Menu},
-    parts::{bar_beside, cut_text, heading, tip},
+    parts::{bar_beside, cut_line, cut_title, heading, tip},
     picture::Frame,
     settings::change,
     toast::Action,
@@ -708,10 +708,9 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        cut_text(
+                        cut_title(
                             div().id("title"),
                             entry.title.clone().into(),
-                            14.,
                             FontWeight::SEMIBOLD,
                             p,
                         )
@@ -719,7 +718,7 @@ impl Shell {
                         .when(missing, |d| d.text_color(rgb(p.row_small()))),
                     )
                     .child(
-                        cut_text(div().id("about"), about.into(), 12.5, FontWeight::NORMAL, p)
+                        cut_line(div().id("about"), about.into(), None, p)
                             .mt(px(3.))
                             .text_size(px(12.5))
                             .line_height(px(18.))
