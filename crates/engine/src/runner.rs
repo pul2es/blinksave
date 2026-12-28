@@ -2,7 +2,7 @@
 //! decides nothing about the job.
 
 mod weigh;
-mod work_dir;
+pub(crate) mod work_dir;
 
 use std::ffi::OsString;
 use std::io;
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::place::place_unless;
+use crate::place::{NOT_MEDIA, is_media_ending, place_unless};
 use crate::process::{Child, Line};
 use crate::queue::{SavedFile, Step};
 use crate::store::is_held;
@@ -34,6 +34,8 @@ const LOOK: Duration = Duration::from_secs(1);
 const PROGRESS: Duration = Duration::from_millis(100);
 /// Lines of the error pipe that are kept to find the cause of a failure.
 const KEPT_LINES: usize = 400;
+/// How long an antivirus may hold a temporary file. After that the engine tries again.
+const HELD: Duration = Duration::from_millis(500);
 
 /// How long things may take. Tests take short times.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub(crate) enum Work {
         url: String,
         sign_in: SignIn,
         playlist: bool,
+        work_dir: PathBuf,
     },
     Download {
         spec: DownloadSpec,
@@ -105,7 +108,7 @@ pub(crate) enum News {
         speed: Option<f64>,
     },
     Step(Step),
-    /// It turned out to be on air, so it is begun anew as a recording.
+    /// It turned out to be on air, so it is begun anew as a recording, without the sign-in.
     Live,
     /// Always the last one.
     Ended(End),
@@ -174,7 +177,8 @@ pub(crate) fn start(
                 url,
                 sign_in,
                 playlist,
-            } => run.probe(&url, &sign_in, playlist),
+                work_dir,
+            } => run.probe(&url, &sign_in, playlist, &work_dir),
             Work::Download {
                 spec,
                 target,
@@ -241,12 +245,18 @@ struct Heard {
 }
 
 impl Run<'_> {
-    fn probe(&self, url: &str, sign_in: &SignIn, playlist: bool) -> Result<End, Problem> {
+    fn probe(
+        &self,
+        url: &str,
+        sign_in: &SignIn,
+        playlist: bool,
+        dir: &Path,
+    ) -> Result<End, Problem> {
         let args = probe_args(&self.lease, url, sign_in, playlist);
         let mut answer = String::new();
         let mut errors = Vec::new();
         let started = Instant::now();
-        let exit = self.watch(&self.lease.ytdlp, &args, |line| {
+        let exit = self.watch(&self.lease.ytdlp, &args, dir, |line| {
             match line {
                 Some(Line::Out(text)) => answer.push_str(&text),
                 Some(Line::Err(text)) => keep(&mut errors, text),
@@ -255,9 +265,7 @@ impl Run<'_> {
             (started.elapsed() > self.limits.reading).then_some(Exit::Silent)
         })?;
         match exit {
-            Exit::Code(0) => Media::read(answer)
-                .map(|media| End::Read(Box::new(media)))
-                .ok_or_else(|| Problem::Other("the answer of yt-dlp cannot be read".into())),
+            Exit::Code(0) => Media::open(answer).map(|media| End::Read(Box::new(media))),
             Exit::Code(_) => verdict(&errors),
             Exit::Stopped => Ok(End::Stopped),
             Exit::Silent | Exit::Live => Err(Problem::Stuck),
@@ -322,6 +330,8 @@ impl Run<'_> {
                 Exit::Live => {
                     (self.tell)(News::Live);
                     spec.live = true;
+                    spec.sign_in = SignIn::None;
+                    spec.gentle = false;
                     // What is there was not made to be cut off.
                     work_dir::prepare(&dir, true).map_err(problem)?;
                     heard.weigher = Weigher::new(0, None);
@@ -337,6 +347,9 @@ impl Run<'_> {
                             Err(Problem::Other(nothing))
                         };
                     };
+                    if !is_media_ending(Path::new(&name)) {
+                        return Err(Problem::Other(NOT_MEDIA.into()));
+                    }
                     if spec.live && choice.kind == Kind::Audio {
                         // A recording is one stream, so the picture is still in it.
                         return Ok(End::Cut);
@@ -377,7 +390,7 @@ impl Run<'_> {
         let mut last_sign = Instant::now();
         let mut looked = Instant::now();
         let mut bytes = work_dir::bytes(dir);
-        self.watch(&self.lease.ytdlp, &args, |line| {
+        self.watch(&self.lease.ytdlp, &args, dir, |line| {
             if let Some(line) = line {
                 last_sign = Instant::now();
                 self.hear(line, spec, heard);
@@ -423,13 +436,12 @@ impl Run<'_> {
             keep(&mut heard.errors, text);
         }
         match event {
-            Some(Event::Formats { live: true, .. }) if !spec.live => heard.live = true,
+            Some(Event::Live(true)) if !spec.live => heard.live = true,
             Some(Event::Formats {
                 id,
                 title,
                 format_id,
                 parts,
-                ..
             }) => {
                 let joins = parts.len() > 1;
                 heard.weigher.expect(parts);
@@ -514,7 +526,7 @@ impl Run<'_> {
         let mut looked = Instant::now();
         let mut bytes = 0;
         let ffmpeg = self.lease.ffmpeg_dir.join("ffmpeg.exe");
-        let exit = self.watch(&ffmpeg, &args, |line| {
+        let exit = self.watch(&ffmpeg, &args, dir, |line| {
             if let Some(Line::Err(text)) = line {
                 keep(&mut errors, text);
             }
@@ -600,15 +612,18 @@ impl Run<'_> {
     }
 
     /// Runs a program to its end. `step` gets each line, and a None now and then; what it returns
-    /// ends the program.
+    /// ends the program. Its temporary files lie in the work folder and are deleted in the end.
     fn watch(
         &self,
         exe: &Path,
         args: &[OsString],
+        dir: &Path,
         mut step: impl FnMut(Option<Line>) -> Option<Exit>,
     ) -> Result<Exit, Problem> {
         let (send, lines) = mpsc::channel();
-        let child = Child::start(exe, args, move |line| {
+        let temp = work_dir::make_temp(dir).map_err(problem)?;
+        let _temp = Temp(dir);
+        let child = Child::start(exe, args, Some(&temp), move |line| {
             // Fails only when the run is over.
             let _ = send.send(line);
         });
@@ -643,6 +658,8 @@ impl Run<'_> {
                 break early.unwrap_or(Exit::Code(code));
             }
         };
+        // What it left running would hold the temporary files.
+        child.stop();
         *self.stop.child() = None;
         Ok(exit)
     }
@@ -651,6 +668,18 @@ impl Run<'_> {
     fn is_full(&self, dir: &Path, bytes: u64) -> bool {
         let needed = bytes.saturating_add(self.limits.least_free);
         work_dir::free_space(dir).is_some_and(|free| free < needed)
+    }
+}
+
+/// Deletes the temporary files of a program at the end of its run, however that ends.
+struct Temp<'a>(&'a Path);
+
+impl Drop for Temp<'_> {
+    fn drop(&mut self) {
+        let started = Instant::now();
+        while work_dir::drop_temp(self.0).is_err() && started.elapsed() < HELD {
+            thread::sleep(TICK);
+        }
     }
 }
 

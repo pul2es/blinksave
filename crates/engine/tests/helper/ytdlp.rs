@@ -69,6 +69,7 @@ impl Run {
     fn log(&self, what: &str) {
         let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
         let files: Vec<String> = files
+            .filter(|file| file.path().is_file())
             .map(|file| file.file_name().to_string_lossy().into_owned())
             .collect();
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -142,9 +143,7 @@ impl Run {
     }
 
     fn formats(&self, id: &str, parts: &[u64]) {
-        let live = ["live", "hidden"].contains(&self.script.as_str());
-        let video = json!({"id": "x1", "title": "One title", "format_id": id,
-            "is_live": live});
+        let video = json!({"id": "x1", "title": "One title", "format_id": id});
         let parts: Vec<Value> = parts.iter().map(|n| json!({"filesize": n})).collect();
         println!("@@META {}", json!([video, parts]));
     }
@@ -198,6 +197,11 @@ impl Run {
             }
             "network" => self.fail("Unable to download webpage: getaddrinfo failed"),
             "nofile" => {}
+            "picture" => {
+                self.formats("0", &[4]);
+                let file = self.write("media.0.svg", "<svg>");
+                self.done(&file);
+            }
             "after" => {
                 self.formats("22", &[4]);
                 let file = self.write("media.22.mp4", "film");
@@ -206,8 +210,8 @@ impl Run {
             }
             "convert" => self.convert(),
             // Live, but its playlist does not say so.
-            "hidden" if !self.has("b[protocol^=m3u8]/b") => {
-                self.formats("22", &[]);
+            "hidden" if !self.has("b[protocol^=m3u8]/b[protocol!^=rtmp]") => {
+                println!("@@LIVE true");
                 self.write("media.22.mp4.part", "not to be cut");
                 self.hang();
             }

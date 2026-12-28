@@ -157,15 +157,16 @@ impl Place<'_> {
     pub fn starts(&self, folder: &Path) -> Result<(), Trouble> {
         for program in self.tool.programs() {
             let args: Vec<_> = self.tool.version_switch().iter().map(Into::into).collect();
-            let child = Child::start(&folder.join(program), &args, |_| {}).map_err(|error| {
-                if may_start_later(&error) {
-                    Trouble::Later(format!(
-                        "Windows or an antivirus blocked {program} ({error})"
-                    ))
-                } else {
-                    Trouble::Bad(format!("{program} does not start ({error})"))
-                }
-            })?;
+            let child =
+                Child::start(&folder.join(program), &args, None, |_| {}).map_err(|error| {
+                    if may_start_later(&error) {
+                        Trouble::Later(format!(
+                            "Windows or an antivirus blocked {program} ({error})"
+                        ))
+                    } else {
+                        Trouble::Bad(format!("{program} does not start ({error})"))
+                    }
+                })?;
             let started = Instant::now();
             let code = loop {
                 if let Some(code) = child.wait(Duration::from_millis(200)) {

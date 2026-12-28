@@ -85,6 +85,11 @@ impl Core {
             };
             let sign_in = match kind {
                 RunKind::Finish => SignIn::None,
+                // A recording gives ffmpeg the cookies on its command line, where every program can
+                // read them. So they are used only if the site has asked just now.
+                RunKind::Download if job.is_live() && !attempt.is_some_and(|a| a.firefox) => {
+                    SignIn::None
+                }
                 RunKind::Probe | RunKind::Download => self.sign_in_for(job),
             };
             let gentle = sign_in != SignIn::None && is_youtube(&job.url);
@@ -115,6 +120,7 @@ impl Core {
                 url: job.url.clone(),
                 sign_in: sign_in.clone(),
                 playlist: self.attempts.get(&job.id).is_some_and(|a| a.whole),
+                work_dir,
             },
             RunKind::Download => Work::Download {
                 spec: DownloadSpec {

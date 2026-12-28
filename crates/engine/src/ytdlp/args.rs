@@ -3,8 +3,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use super::output::{DONE, META, POST, PROGRESS};
-use super::{Choice, Container, Kind, SignIn, SubChoice, ToolSet};
+use super::output::{DONE, LIVE, META, POST, PROGRESS};
+use super::{Choice, Container, Kind, LONGEST_TEXT, SignIn, SubChoice, ToolSet};
 
 /// One run of yt-dlp that saves a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,11 +49,20 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
     let mut args = base(tools);
     // Every video of a playlist is a job of its own, whatever else its address names.
     args.add(["--no-playlist"]);
+    let mut filters = Vec::new();
     if let Some(item) = job.item {
         args.add(["--playlist-items", &item.to_string()]);
         // Without this, a page that now gives one video, or a list in another shape, would save
         // that instead. With it nothing is saved, and the job fails.
-        args.add(["--match-filters", &format!("playlist_index={item}")]);
+        filters.push(format!("playlist_index={item}"));
+    }
+    if !job.live {
+        // Told by `LIVE`, and then begun anew as a recording. A recording that starts here would
+        // give ffmpeg the cookies on its command line, where every program can read them.
+        filters.push("!is_live".into());
+    }
+    if !filters.is_empty() {
+        args.add(["--match-filters", &filters.join(" & ")]);
     }
     args.sign_in(&job.sign_in);
     if job.gentle {
@@ -65,7 +74,7 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
     args.output(&job.work_dir);
     if job.live {
         // One stream, so that a recording cut short is still a file that plays.
-        args.add(["-f", "b[protocol^=m3u8]/b"]);
+        args.add(["-f", &format!("b[protocol^=m3u8]/{BOTH}")]);
         args.add(["-S", &resolution(job.choice.height)]);
     } else {
         match job.choice.kind {
@@ -76,6 +85,11 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
     }
     args.finish(&job.url)
 }
+
+/// Picture and sound in one. An rtmp stream needs a program that Blinksave does not have.
+const BOTH: &str = "b[protocol!^=rtmp]";
+/// The same for each alone, then for both.
+const PAIR: &str = "bv*[protocol!^=rtmp]+ba[protocol!^=rtmp]/b[protocol!^=rtmp]";
 
 struct Args(Vec<OsString>);
 
@@ -128,10 +142,11 @@ impl Args {
             "--progress-template",
             &format!("postprocess:{POST} %(progress.{{status,postprocessor}})j"),
         ]);
+        self.add(["--print", &format!("pre_process:{LIVE} %(is_live)j")]);
         self.add([
             "--print",
             &format!(
-                "before_dl:{META} [%(.{{id,title,format_id,filesize,filesize_approx,is_live}})j,\
+                "before_dl:{META} [%(.{{id,title,format_id,filesize,filesize_approx}})j,\
                  %(requested_formats.:.{{format_id,filesize,filesize_approx}}|[])j]"
             ),
         ]);
@@ -149,24 +164,24 @@ impl Args {
 
     fn video(&mut self, choice: &Choice, format_id: Option<&str>) {
         let res = resolution(choice.height);
-        let (formats, sort, merge) = match choice.container {
+        let (formats, sort, merge): (String, _, _) = match choice.container {
             Container::Mp4 => (
-                "bv*+ba/b",
+                PAIR.into(),
                 format!("{res},vcodec:h264,acodec:aac"),
                 Some("mp4/mkv"),
             ),
-            Container::Mkv => ("bv*+ba/b", format!("{res},fps"), Some("mkv")),
+            Container::Mkv => (PAIR.into(), format!("{res},fps"), Some("mkv")),
             Container::Webm => (
-                "bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/bv*+ba/b",
+                format!("bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/{PAIR}"),
                 format!("{res},fps"),
                 Some("webm/mkv"),
             ),
             // The sound containers belong to `Kind::Audio`; here they ask for nothing special.
             Container::M4a | Container::Mp3 | Container::Opus | Container::Original => {
-                ("bv*+ba/b", format!("{res},fps"), None)
+                (PAIR.into(), format!("{res},fps"), None)
             }
         };
-        self.add(["-f", &resuming(format_id, formats)]);
+        self.add(["-f", &resuming(format_id, &formats)]);
         self.add(["-S", &sort]);
         if let Some(merge) = merge {
             self.add(["--merge-output-format", merge]);
@@ -180,9 +195,16 @@ impl Args {
             Container::Opus => "opus",
             Container::Original | Container::Mp4 | Container::Mkv | Container::Webm => "best",
         };
-        self.add(["-f", &resuming(format_id, "ba/b"), "-x"]);
+        self.add([
+            "-f",
+            &resuming(format_id, &format!("ba[protocol!^=rtmp]/{BOTH}")),
+            "-x",
+        ]);
         self.add(["--audio-format", format, "--audio-quality", "0"]);
         self.add(["--embed-metadata", "--embed-thumbnail"]);
+        // Both would hold the full address of the page, which can be signed.
+        self.add(["--parse-metadata", ":(?P<meta_purl>)"]);
+        self.add(["--parse-metadata", ":(?P<meta_comment>)"]);
     }
 
     fn subtitles(&mut self, subs: &[SubChoice]) {
@@ -219,6 +241,7 @@ fn resolution(height: Option<u32>) -> String {
 fn resuming(format_id: Option<&str>, formats: &str) -> String {
     let plain = |id: &&str| {
         !id.is_empty()
+            && id.len() <= LONGEST_TEXT
             && id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "+-_.".contains(c))

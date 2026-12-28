@@ -15,7 +15,7 @@ use blinksave_engine::app_update::{AppUpdateState, AppUpdater, Setup};
 use blinksave_engine::engine::{Engine, Limits, Options};
 use blinksave_engine::net::Net;
 use blinksave_engine::paths::Paths;
-use blinksave_engine::place::place;
+use blinksave_engine::place::{is_media_ending, place};
 use blinksave_engine::queue::{Job, JobId, SavedFile, State, Step};
 use blinksave_engine::tools::Sources;
 use blinksave_engine::ytdlp::{Choice, Container, Kind, Problem, SubChoice};
@@ -304,6 +304,9 @@ fn nothing_is_saved_without_a_file_and_a_good_end() {
         let job = trial.add(link);
         trial.until_failed(job);
     }
+    let job = trial.add("http://site.test/picture/a");
+    let reason = "the site gave a file that is neither video nor sound";
+    assert_eq!(trial.until_failed(job), Problem::Other(reason.into()));
     assert_eq!(trial.saved_files(), [""; 0]);
     assert_eq!(trial.history, 0);
     // A failure is the matter of one job: only the reading of this one has ended.
@@ -319,6 +322,29 @@ fn nothing_is_saved_without_a_file_and_a_good_end() {
             assert!(left <= Duration::from_secs(10) && left > Duration::from_secs(5));
         }
         _ => unreachable!(),
+    }
+}
+
+#[test]
+fn only_media_is_placed() {
+    let folder = format!("blinksave-not-made-{}", std::process::id());
+    let folder = std::env::temp_dir().join(folder);
+    for name in ["a.mp4", "A.MKV", "a.b.opus", "a.en.srt"] {
+        assert!(is_media_ending(Path::new(name)), "{name}");
+    }
+    for name in [
+        "a",
+        "mp4",
+        "a.svg",
+        "a.mhtml",
+        "a.m3u",
+        "a.asx",
+        "a.mp4.exe",
+        "a.mp4 ",
+    ] {
+        assert!(!is_media_ending(Path::new(name)), "{name}");
+        assert!(place(Path::new(name), &[], &folder, "Cat", "x1").is_err());
+        assert!(!folder.exists());
     }
 }
 
@@ -358,7 +384,7 @@ fn a_file_in_its_place_is_not_fetched_again() {
 
 #[test]
 fn a_video_that_turns_out_to_be_live_is_recorded() {
-    let mut trial = Trial::new("hidden", false, json!({}));
+    let mut trial = Trial::new("hidden", true, json!({"firefox": "Always"}));
     let list = trial.add("http://site.test/listhidden/1");
     trial.until(|trial| trial.order.len() == 2);
     let video = trial.order[1];
@@ -367,6 +393,11 @@ fn a_video_that_turns_out_to_be_live_is_recorded() {
     let runs = trial.runs("start", "http://site.test/hidden/1");
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[1]["files"], json!([]));
+    // ffmpeg would show the cookies on its command line, so it gets none unless it must.
+    assert_eq!(
+        [with_account(&runs[0]), with_account(&runs[1])],
+        [true, false]
+    );
     let recording = (trial.dir.join("local/jobs")).join(video.0.to_string());
     trial.until(|_| recording.join("media.91.mp4.part").exists());
     trial.send(Command::StopAndKeep(video));

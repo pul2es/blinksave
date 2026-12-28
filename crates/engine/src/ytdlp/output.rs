@@ -6,10 +6,13 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use super::problem::scrub;
+use super::shorten;
 use crate::process::Line;
 
 pub(super) const PROGRESS: &str = "@@DL";
 pub(super) const POST: &str = "@@PP";
+/// Told of every video before anything is fetched.
+pub(super) const LIVE: &str = "@@LIVE";
 pub(super) const META: &str = "@@META";
 pub(super) const DONE: &str = "@@DONE";
 
@@ -21,9 +24,9 @@ pub enum Event {
         title: String,
         format_id: String,
         parts: Vec<Option<u64>>,
-        /// On air, which is not known before of a video in a playlist.
-        live: bool,
     },
+    /// Whether it is on air, which is not known before of a video in a playlist.
+    Live(bool),
     Progress(Progress),
     /// A step after the download, such as joining picture and sound.
     Post {
@@ -69,6 +72,8 @@ pub fn read_line(line: &Line) -> Option<Event> {
     match marker {
         PROGRESS => progress(json(rest)?),
         POST => post(json(rest)?),
+        // "NA" if the site does not say.
+        LIVE => Some(Event::Live(json(rest) == Some(true))),
         META => Some(formats(json(rest)?)),
         _ => Some(Event::Done(json(rest)?)),
     }
@@ -78,7 +83,7 @@ pub fn read_line(line: &Line) -> Option<Event> {
 pub(super) fn marked(text: &str) -> Option<(&str, &str)> {
     text.match_indices("@@").find_map(|(at, _)| {
         let (marker, rest) = text[at..].split_once(' ')?;
-        [PROGRESS, POST, META, DONE]
+        [PROGRESS, POST, LIVE, META, DONE]
             .contains(&marker)
             .then_some((marker, rest))
     })
@@ -166,7 +171,6 @@ struct RawVideo {
     id: Option<String>,
     title: Option<String>,
     format_id: Option<String>,
-    is_live: Option<bool>,
     #[serde(flatten)]
     size: Size,
 }
@@ -190,14 +194,13 @@ impl Size {
 
 fn formats((video, parts): (RawVideo, Vec<Size>)) -> Event {
     Event::Formats {
-        id: video.id.unwrap_or_default(),
-        title: video.title.unwrap_or_default(),
+        id: shorten(video.id.unwrap_or_default()),
+        title: shorten(video.title.unwrap_or_default()),
         format_id: video.format_id.unwrap_or_default(),
         parts: if parts.is_empty() {
             vec![video.size.bytes()]
         } else {
             parts.into_iter().map(Size::bytes).collect()
         },
-        live: video.is_live == Some(true),
     }
 }

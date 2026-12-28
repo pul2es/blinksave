@@ -17,7 +17,7 @@ const LONG: Duration = Duration::from_secs(20);
 fn helper(what: &str) -> (Child, mpsc::Receiver<String>) {
     let (send, lines) = mpsc::channel();
     let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
-    let child = Child::start(exe, &[OsString::from(what)], move |line| {
+    let child = Child::start(exe, &[OsString::from(what)], None, move |line| {
         if let Line::Out(text) = line {
             let _ = send.send(text);
         }
@@ -137,19 +137,19 @@ fn markers_are_read_on_both_pipes() {
             title: "Cat 😺 @@DONE x".into(),
             format_id: "137+140".into(),
             parts: vec![Some(20000), None],
-            live: false,
         })
     );
+    assert_eq!(both("@@LIVE true"), Some(Event::Live(true)));
+    assert_eq!(both("@@LIVE NA"), Some(Event::Live(false)));
     assert_eq!(
         both(
-            r#"@@META [{"id": "abc", "title": "Cat", "format_id": "18", "filesize_approx": 7.9, "is_live": true},[]]"#
+            r#"@@META [{"id": "abc", "title": "Cat", "format_id": "18", "filesize_approx": 7.9},[]]"#
         ),
         Some(Event::Formats {
             id: "abc".into(),
             title: "Cat".into(),
             format_id: "18".into(),
             parts: vec![Some(7)],
-            live: true,
         })
     );
     assert_eq!(

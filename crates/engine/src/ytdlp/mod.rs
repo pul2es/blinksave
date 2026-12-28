@@ -15,6 +15,17 @@ pub use output::{Event, Progress, read_line};
 pub(crate) use problem::{Barrier, barrier};
 pub use problem::{Problem, classify, scrub};
 
+/// The words of a site have no limit of their own, and a title goes with every update.
+const LONGEST_TEXT: usize = 500;
+
+fn shorten(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(LONGEST_TEXT) {
+        text.truncate(end);
+        text.shrink_to_fit();
+    }
+    text
+}
+
 /// The programs of one job. They stay the same from its start to its end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolSet {

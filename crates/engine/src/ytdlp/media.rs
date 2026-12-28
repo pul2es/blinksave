@@ -7,7 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::output::Size;
-use super::{SubChoice, is_web_address};
+use super::{LONGEST_TEXT, Problem, SubChoice, is_web_address, shorten};
 
 /// A video, or a playlist when `entries` is not empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,9 +50,23 @@ impl Media {
     /// Reads the line that `-J` prints. It takes the text and drops it, because it holds cookies
     /// and signed addresses. The reason for a None is not told for the same cause.
     pub fn read(json: String) -> Option<Media> {
-        let raw: Raw = serde_json::from_str(&json).ok()?;
+        Media::open(json).ok()
+    }
+
+    /// `read` that also tells when there is nothing Blinksave could fetch.
+    pub(crate) fn open(json: String) -> Result<Media, Problem> {
+        let raw = serde_json::from_str::<Raw>(&json);
         drop(json);
-        Some(raw.into())
+        let raw = raw.map_err(|_| Problem::Other("the answer of yt-dlp cannot be read".into()))?;
+        let formats = raw.formats.as_deref().unwrap_or_default();
+        let is_rtmp = |format: &RawFormat| {
+            let protocol = format.protocol.as_deref();
+            protocol.is_some_and(|protocol| protocol.starts_with("rtmp"))
+        };
+        if !formats.is_empty() && formats.iter().all(is_rtmp) {
+            return Err(Problem::Unsupported);
+        }
+        Ok(raw.into())
     }
 }
 
@@ -99,6 +113,8 @@ struct RawFormat {
     vcodec: Option<String>,
     acodec: Option<String>,
     #[serde(default, deserialize_with = "loose")]
+    protocol: Option<String>,
+    #[serde(default, deserialize_with = "loose")]
     width: Option<f64>,
     #[serde(default, deserialize_with = "loose")]
     height: Option<f64>,
@@ -125,12 +141,13 @@ impl From<Raw> for Media {
             &mut found,
         );
         Media {
-            title: raw
-                .title
-                .or_else(|| raw.id.clone())
-                .unwrap_or_else(|| page.clone()),
-            id: raw.id.unwrap_or_default(),
-            site: raw.webpage_url_domain.unwrap_or_default(),
+            title: shorten(
+                raw.title
+                    .or_else(|| raw.id.clone())
+                    .unwrap_or_else(|| page.clone()),
+            ),
+            id: shorten(raw.id.unwrap_or_default()),
+            site: site(&raw.webpage_url_domain.unwrap_or_default()),
             seconds: seconds(raw.duration),
             live: raw.is_live == Some(true),
             thumbnail: picture(raw.thumbnail, raw.thumbnails),
@@ -236,7 +253,7 @@ fn entries(found: Vec<Found>) -> Vec<Entry> {
             (None, _) => return None,
         };
         Some(Entry {
-            title: raw.title.or(raw.id).unwrap_or_else(|| page.clone()),
+            title: shorten(raw.title.or(raw.id).unwrap_or_else(|| page.clone())),
             seconds: seconds(raw.duration),
             thumbnail: picture(raw.thumbnail, raw.thumbnails),
             page,
@@ -244,6 +261,12 @@ fn entries(found: Vec<Found>) -> Vec<Entry> {
         })
     };
     found.into_iter().filter_map(settle).collect()
+}
+
+/// The host without a name and a password before it: "me:secret@host".
+fn site(host: &str) -> String {
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    shorten(host.into())
 }
 
 fn seconds(duration: Option<f64>) -> Option<u64> {
@@ -267,7 +290,7 @@ fn subs(
             .unwrap_or_default()
             .into_keys()
             // Listed among the subtitles, but it is a file of messages.
-            .filter(|lang| lang != "live_chat")
+            .filter(|lang| lang != "live_chat" && lang.len() <= LONGEST_TEXT)
             .map(move |lang| SubChoice { lang, auto })
     };
     list(normal, false).chain(list(auto, true)).collect()
