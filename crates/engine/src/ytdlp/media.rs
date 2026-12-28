@@ -1,6 +1,6 @@
 //! What a link holds, read from the answer to `-J`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -36,6 +36,9 @@ pub struct Media {
 #[serde(default)]
 pub struct Entry {
     pub page: String,
+    /// Set when `page` holds several videos: the place of this one, counted from 1, for
+    /// `--playlist-items`.
+    pub item: Option<u32>,
     pub title: String,
     pub seconds: Option<u64>,
     /// Not written to disk, because the address can be signed.
@@ -58,6 +61,8 @@ impl Media {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Raw {
+    #[serde(rename = "_type", deserialize_with = "loose")]
+    kind: Option<String>,
     #[serde(deserialize_with = "loose")]
     id: Option<String>,
     #[serde(deserialize_with = "loose")]
@@ -112,10 +117,13 @@ impl From<Raw> for Media {
     fn from(raw: Raw) -> Media {
         let page = raw.page().unwrap_or_default();
         let is_list = raw.entries.is_some();
-        let mut entries = Vec::new();
-        for entry in raw.entries.into_iter().flatten().flatten() {
-            entry.collect_into(&mut entries);
-        }
+        let mut found = Vec::new();
+        collect(
+            raw.entries.unwrap_or_default(),
+            &page,
+            Place::Top,
+            &mut found,
+        );
         Media {
             title: raw
                 .title
@@ -129,37 +137,113 @@ impl From<Raw> for Media {
             heights: heights(raw.formats.as_deref().unwrap_or_default()),
             subs: subs(raw.subtitles, raw.automatic_captions),
             in_playlist: !is_list && raw.original_url.is_some_and(|url| names_playlist(&url)),
-            entries,
+            entries: entries(found),
             page,
         }
     }
 }
 
 impl Raw {
+    fn is_link(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("url" | "url_transparent"))
+    }
+
+    /// The `url` of anything but a link is the media itself, often signed, so it is no page.
     fn page(&self) -> Option<String> {
-        [&self.webpage_url, &self.url]
+        let url = self.url.as_ref().filter(|_| self.is_link());
+        [self.webpage_url.as_ref(), url]
             .into_iter()
             .flatten()
             .find(|url| is_web_address(url))
             .cloned()
     }
+}
 
-    /// Lists inside lists become one list.
-    fn collect_into(self, entries: &mut Vec<Entry>) {
-        let page = self.page();
-        if let Some(inner) = self.entries {
-            for entry in inner.into_iter().flatten() {
-                entry.collect_into(entries);
+/// Where a list stands in the page it came from.
+#[derive(Clone, Copy)]
+enum Place {
+    /// It is all the page gives.
+    Top,
+    /// It lies inside other lists, at this number in each of them.
+    Always(u32),
+    /// The numbers on the way to it differ.
+    Mixed,
+}
+
+impl Place {
+    fn then(self, number: u32) -> Place {
+        match self {
+            Place::Top => Place::Always(number),
+            Place::Always(before) if before == number => self,
+            Place::Always(_) | Place::Mixed => Place::Mixed,
+        }
+    }
+}
+
+/// A video of a playlist, before it is settled by which address it is fetched.
+struct Found {
+    raw: Raw,
+    own_page: Option<String>,
+    /// The page of the list around it, and its place there.
+    list_page: String,
+    place: Place,
+}
+
+/// Lists inside lists become one. Holes count too, as yt-dlp numbers them.
+fn collect(list: Vec<Option<Raw>>, list_page: &str, place: Place, found: &mut Vec<Found>) {
+    for (number, raw) in (1..).zip(list) {
+        let Some(mut raw) = raw else { continue };
+        let place = place.then(number);
+        let own_page = raw.page();
+        if let Some(inner) = raw.entries.take() {
+            // A list with a page of its own is numbered from there.
+            match own_page.filter(|page| page != list_page) {
+                Some(page) => collect(inner, &page, Place::Top, found),
+                None => collect(inner, list_page, place, found),
             }
-        } else if let Some(page) = page {
-            entries.push(Entry {
-                title: self.title.or(self.id).unwrap_or_else(|| page.clone()),
-                seconds: seconds(self.duration),
-                thumbnail: picture(self.thumbnail, self.thumbnails),
-                page,
+        } else {
+            found.push(Found {
+                raw,
+                own_page,
+                list_page: list_page.to_owned(),
+                place,
             });
         }
     }
+}
+
+/// Gives each video the address that leads to it alone, or to its page and its place there.
+///
+/// yt-dlp uses `--playlist-items` again in every list inside a list. So a place in an inner list
+/// can be named only if the number is the same on every level. Other videos are left out, since
+/// a wrong one would be saved in their stead.
+fn entries(found: Vec<Found>) -> Vec<Entry> {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for page in found.iter().filter_map(|video| video.own_page.clone()) {
+        *uses.entry(page).or_default() += 1;
+    }
+    let settle = |video: Found| {
+        let Found { raw, place, .. } = video;
+        // The same link twice is the same video twice, and a number would mean nothing there.
+        let alone = |page: &String| {
+            *page != video.list_page && (raw.is_link() || uses.get(page) == Some(&1))
+        };
+        let (page, item) = match (video.own_page.filter(alone), place) {
+            (Some(page), _) => (page, None),
+            (None, Place::Always(number)) if !video.list_page.is_empty() => {
+                (video.list_page, Some(number))
+            }
+            (None, _) => return None,
+        };
+        Some(Entry {
+            title: raw.title.or(raw.id).unwrap_or_else(|| page.clone()),
+            seconds: seconds(raw.duration),
+            thumbnail: picture(raw.thumbnail, raw.thumbnails),
+            page,
+            item,
+        })
+    };
+    found.into_iter().filter_map(settle).collect()
 }
 
 fn seconds(duration: Option<f64>) -> Option<u64> {

@@ -1,0 +1,26 @@
+{
+  "_type": "playlist",
+  "id": "page",
+  "title": "Several videos on one page",
+  "webpage_url": "https://example.com/page",
+  "entries": [
+    {"id": "a", "title": "a", "webpage_url": "https://example.com/page", "url": "https://cdn.example.com/a.mp4?sig=SECRET-ADDRESS"},
+    null,
+    {"id": "b", "title": "b", "webpage_url": "https://example.com/page"},
+    {"_type": "playlist", "id": "inner", "entries": [
+      {"id": "left-out", "title": "left-out", "url": "https://cdn.example.com/x.mp4?sig=SECRET-ADDRESS"},
+      null,
+      null,
+      {"id": "c", "title": "c", "url": "https://cdn.example.com/c.mp4?sig=SECRET-ADDRESS"}
+    ]},
+    {"_type": "playlist", "id": "elsewhere", "webpage_url": "https://example.com/other", "entries": [
+      {"id": "d", "title": "d", "webpage_url": "https://example.com/other"},
+      {"id": "e", "title": "e", "webpage_url": "https://example.com/other"}
+    ]},
+    {"id": "f", "title": "f", "webpage_url": "https://example.com/page?again"},
+    {"id": "g", "title": "g", "webpage_url": "https://example.com/page?again"},
+    {"id": "h", "title": "h", "webpage_url": "https://example.com/h"},
+    {"_type": "url", "id": "i", "title": "i", "url": "https://example.com/i"},
+    {"_type": "url", "id": "i", "title": "i", "url": "https://example.com/i"}
+  ]
+}

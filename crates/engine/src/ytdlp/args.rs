@@ -10,6 +10,8 @@ use super::{Choice, Container, Kind, SignIn, SubChoice, ToolSet};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadSpec {
     pub url: String,
+    /// Which video of the page, as in `Entry::item`.
+    pub item: Option<u32>,
     pub choice: Choice,
     pub sign_in: SignIn,
     pub work_dir: PathBuf,
@@ -47,6 +49,12 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
     let mut args = base(tools);
     // Every video of a playlist is a job of its own, whatever else its address names.
     args.add(["--no-playlist"]);
+    if let Some(item) = job.item {
+        args.add(["--playlist-items", &item.to_string()]);
+        // Without this, a page that now gives one video, or a list in another shape, would save
+        // that instead. With it nothing is saved, and the job fails.
+        args.add(["--match-filters", &format!("playlist_index={item}")]);
+    }
     args.sign_in(&job.sign_in);
     if job.gentle {
         args.add(["--sleep-requests", "0.75"]);

@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
+use super::output::marked;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Problem {
     /// The site wants an account. Worth one try with Firefox.
@@ -178,8 +180,16 @@ pub fn classify(stderr: &[String]) -> Problem {
     }
 
     // The last error is the one that ended the run.
-    let is_error = |line: &&String| line.starts_with("error:");
-    let found = plain.iter().rev().filter(is_error).find_map(|l| rule(l));
+    let errors = || plain.iter().rev().filter(|line| line.starts_with("error:"));
+    let found = errors().find_map(|line| rule(line));
+
+    // By then the site had given everything, so its warnings are not the reason.
+    let after_download = errors()
+        .next()
+        .is_some_and(|line| line.starts_with("error: postprocessing:"));
+    if after_download {
+        return found.unwrap_or_else(|| Problem::Other(last_words(stderr)));
+    }
 
     // The reason behind an error can stand in a warning above it.
     let vague = matches!(found, None | Some(Problem::SiteChanged));
@@ -211,7 +221,9 @@ fn simplify(line: &str) -> String {
 fn last_words(stderr: &[String]) -> String {
     let lines = || stderr.iter().rev().map(|line| line.trim());
     let error = lines().find_map(|line| line.strip_prefix("ERROR:"));
-    let last = || lines().find(|line| !line.is_empty() && !line.starts_with("WARNING:"));
+    let is_message =
+        |line: &&str| !line.is_empty() && !line.starts_with("WARNING:") && marked(line).is_none();
+    let last = || lines().find(is_message);
     scrub(error.or_else(last).unwrap_or_default().trim())
 }
 

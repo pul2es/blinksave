@@ -63,18 +63,23 @@ pub fn read_line(line: &Line) -> Option<Event> {
             text
         }
     };
-    let (marker, rest) = text.match_indices("@@").find_map(|(at, _)| {
-        let (marker, rest) = text[at..].split_once(' ')?;
-        [PROGRESS, POST, META, DONE]
-            .contains(&marker)
-            .then_some((marker, rest))
-    })?;
+    let (marker, rest) = marked(text)?;
     match marker {
         PROGRESS => progress(json(rest)?),
         POST => post(json(rest)?),
         META => Some(formats(json(rest)?)),
         _ => Some(Event::Done(json(rest)?)),
     }
+}
+
+/// The first marker in a line, and what follows it.
+pub(super) fn marked(text: &str) -> Option<(&str, &str)> {
+    text.match_indices("@@").find_map(|(at, _)| {
+        let (marker, rest) = text[at..].split_once(' ')?;
+        [PROGRESS, POST, META, DONE]
+            .contains(&marker)
+            .then_some((marker, rest))
+    })
 }
 
 /// The first JSON value in `text`; whatever follows it does not matter.

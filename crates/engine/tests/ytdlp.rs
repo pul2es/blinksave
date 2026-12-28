@@ -5,7 +5,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use blinksave_engine::process::{Child, Line};
-use blinksave_engine::ytdlp::{Event, Media, Problem, Progress, SubChoice, classify, read_line};
+use blinksave_engine::ytdlp::{
+    Choice, DownloadSpec, Event, Media, Problem, Progress, SignIn, SubChoice, ToolSet, classify,
+    download_args, read_line,
+};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
@@ -180,6 +183,28 @@ fn every_problem_is_recognised() {
                 .into()
         )
     );
+
+    // Once ffmpeg is at work, a warning of the site is not the reason.
+    for warning in [
+        "WARNING: [youtube] The provided YouTube account cookies are no longer valid.",
+        "WARNING: [youtube] abc: YouTube is requiring account age-verification",
+        "WARNING: [youtube] abc: some formats may be missing without authentication.",
+    ] {
+        let found = classify(&[
+            warning.into(),
+            "ERROR: Postprocessing: Conversion failed!".into(),
+        ]);
+        let expected = "Postprocessing: Conversion failed!";
+        assert_eq!(found, Problem::Other(expected.into()), "{warning}");
+    }
+
+    // The marker lines share the pipe, but they are no message.
+    let found = classify(&[
+        "Conversion failed!".into(),
+        r#"@@PP {"status": "started", "postprocessor": "Merger"}"#.into(),
+        r#"1: @@DL {"status": "downloading"}"#.into(),
+    ]);
+    assert_eq!(found, Problem::Other("Conversion failed!".into()));
 }
 
 #[test]
@@ -187,8 +212,9 @@ fn media_keeps_no_cookies() {
     let read = |json: &str| Media::read(json.into()).expect("a readable answer");
     let video = read(include_str!("fixtures/media.json"));
     let playlist = read(include_str!("fixtures/playlist.json"));
+    let page = read(include_str!("fixtures/page.json"));
 
-    for media in [&video, &playlist] {
+    for media in [&video, &playlist, &page] {
         let debug = format!("{media:?}");
         let stored = serde_json::to_string(media).expect("it can be stored");
         assert!(!debug.contains("SECRET-COOKIE") && !debug.contains("SECRET-ADDRESS"));
@@ -223,4 +249,56 @@ fn media_keeps_no_cookies() {
         "https://www.youtube.com/watch?v=one"
     );
     assert!(playlist.entries[0].thumbnail.is_some());
+    assert_eq!(playlist.entries[0].item, None);
+
+    // A video is fetched by an address of its own, or by the page and its place there. In a
+    // list inside a list only a place with the same number on both levels can be named.
+    let found: Vec<_> = page
+        .entries
+        .iter()
+        .map(|e| (e.title.as_str(), e.page.as_str(), e.item))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("a", "https://example.com/page", Some(1)),
+            ("b", "https://example.com/page", Some(3)),
+            ("c", "https://example.com/page", Some(4)),
+            ("d", "https://example.com/other", Some(1)),
+            ("e", "https://example.com/other", Some(2)),
+            ("f", "https://example.com/page", Some(6)),
+            ("g", "https://example.com/page", Some(7)),
+            ("h", "https://example.com/h", None),
+            ("i", "https://example.com/i", None),
+            ("i", "https://example.com/i", None),
+        ]
+    );
+    let items = |item| {
+        let args = download_args(&tools(), &spec(item));
+        let at = args.iter().position(|arg| arg == "--playlist-items")?;
+        args[at + 1].to_str().map(str::to_owned)
+    };
+    assert_eq!(items(Some(3)).as_deref(), Some("3"));
+    assert_eq!(items(None), None);
+}
+
+fn tools() -> ToolSet {
+    ToolSet {
+        ytdlp: r"C:\tools\yt-dlp.exe".into(),
+        ffmpeg_dir: r"C:\tools\ffmpeg".into(),
+        deno: r"C:\tools\deno.exe".into(),
+    }
+}
+
+fn spec(item: Option<u32>) -> DownloadSpec {
+    DownloadSpec {
+        url: "https://example.com/page".into(),
+        item,
+        choice: Choice::default(),
+        sign_in: SignIn::None,
+        work_dir: r"C:\jobs\7".into(),
+        format_id: None,
+        live: false,
+        gentle: false,
+    }
 }
