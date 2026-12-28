@@ -361,13 +361,14 @@ impl Shell {
             .children(low)
     }
 
-    /// What a drag of this row takes along: the file of a saved video.
+    /// What a drag of this row takes along: a saved file, video or sound.
     fn file_to_drag(&self, job: &Job) -> Option<Files> {
         let State::Saved(file) = &job.state else {
             return None;
         };
         let there = !self.is_playlist(job.id) && !self.downloads.missing.contains(&job.id);
         there.then(|| Files {
+            of: job.id,
             paths: vec![file.path.clone()],
             picture: job.thumb.clone(),
             sign: sign(job),
@@ -518,7 +519,7 @@ impl Shell {
         picture
             .children(label.map(|seconds| length_label(length(seconds), tiny)))
             .children(match &job.state {
-                State::Saved(file) => self.held_spot(&file.path),
+                State::Saved(_) => self.held_spot(job.id),
                 _ => None,
             })
             .when(playlist, |d| {

@@ -125,9 +125,14 @@ impl Flight {
         lock(&self.0).end.get_or_insert(End::Fades);
     }
 
+    /// Also when it fades already: a target can still refuse at the very end.
+    /// Once it is gone it does not come back.
     pub fn go_home(&self, home: Option<Shape>) {
         let end = home.map_or(End::Fades, End::Home);
-        lock(&self.0).end.get_or_insert(end);
+        let mut orders = lock(&self.0);
+        if !matches!(orders.end, Some(End::Home(_))) {
+            orders.end = Some(end);
+        }
     }
 }
 
@@ -172,14 +177,19 @@ fn fly(sprite: &Sprite, from: Option<Shape>, hand: &Hand, orders: &Mutex<Orders>
         }
         pane.rest();
     };
-    let (since, from, seen) = (Instant::now(), shape, opacity);
-    let length = match end {
-        _ if hand.still => return,
-        End::Home(_) => WAY,
-        End::Fades => FADES,
-    };
+    if hand.still {
+        return;
+    }
+    let (mut end, mut since, from, mut seen) = (end, Instant::now(), shape, opacity);
     loop {
         let now = Instant::now();
+        if let (End::Fades, Some(home @ End::Home(_))) = (end, lock(orders).end) {
+            (end, since, seen) = (home, now, opacity);
+        }
+        let length = match end {
+            End::Home(_) => WAY,
+            End::Fades => FADES,
+        };
         if now.saturating_duration_since(since) >= length {
             return;
         }

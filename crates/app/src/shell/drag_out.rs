@@ -3,13 +3,9 @@
 //! on it, and lays [`Shell::held_spot`] over its picture. All else is here and
 //! in `platform/drag_out`.
 
-use std::{
-    cell::Cell,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
+use blinksave_engine::queue::JobId;
 use gpui::{
     AssetSource as _, Context, DispatchPhase, IntoElement, MouseButton, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, RenderImage, Styled as _, Window, canvas, size,
@@ -18,6 +14,7 @@ use gpui::{
 use super::{
     Shell,
     parts::{Spot, spot},
+    restart::Restart,
 };
 use crate::{
     assets::Assets,
@@ -33,6 +30,8 @@ const CORNER: f32 = 7.;
 /// What a row gives to a drag.
 #[derive(Clone)]
 pub struct Files {
+    /// The row, or the header of a playlist, that has them.
+    pub of: JobId,
     pub paths: Vec<PathBuf>,
     /// The file of the picture, and the icon if there is none.
     pub picture: Option<PathBuf>,
@@ -76,12 +75,18 @@ impl Shell {
         cx.notify();
     }
 
+    /// Windows has the drag, or will have it in a moment, or a target is still
+    /// busy with the files.
+    pub(super) fn files_are_out(&self) -> bool {
+        let out = |held: &Held| held.stage.get() != Stage::Pressed;
+        self.held.as_ref().is_some_and(out)
+    }
+
     /// Belongs in the picture of a row, which the drag lifts from there. Only
     /// the row that is held has one.
-    pub(super) fn held_spot(&self, file: &Path) -> Option<impl IntoElement + use<>> {
+    pub(super) fn held_spot(&self, row: JobId) -> Option<impl IntoElement + use<>> {
         let held = self.held.as_ref()?;
-        let is_it = held.files.paths.first().is_some_and(|first| first == file);
-        is_it.then(|| spot(&held.spot))
+        (held.files.of == row).then(|| spot(&held.spot))
     }
 
     /// To be called before each frame: the row may not be in it any more.
@@ -134,6 +139,10 @@ impl Shell {
     }
 
     fn drag_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The restart waits for a drag, but not for one more.
+        if self.restart == Restart::Now {
+            return;
+        }
         let Some(held) = &self.held else { return };
         let (files, stage, at) = (held.files.clone(), held.stage.clone(), held.at);
         let picture = files

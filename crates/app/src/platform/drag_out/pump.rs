@@ -5,7 +5,9 @@
 //! What another thread sends, and does not post, reaches the thread of the
 //! window in every loop, also in that of a call to a target that takes its
 //! time. So a thread sends a tick for each refresh of the screen, and with
-//! each the window takes what waits for it.
+//! each the window takes what waits for it: all but the mouse and the keyboard
+//! while the drag waits for those, and all once the button is up. A target may
+//! copy the files before it lets `DoDragDrop` return, which can take minutes.
 
 use std::{
     cell::Cell,
@@ -14,16 +16,17 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
+use gpui_windows::{handle_message, input_is_kept_for_drag, keep_input_for_drag};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, HHOOK, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage,
-        SendNotifyMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-        WH_CALLWNDPROC, WH_CALLWNDPROCRET, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEFIRST, WM_MOUSELAST,
-        WM_QUIT,
+        CallNextHookEx, HHOOK, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, SendNotifyMessageW,
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WH_CALLWNDPROCRET, WM_KEYFIRST,
+        WM_KEYLAST, WM_MOUSEFIRST, WM_MOUSELAST, WM_QUIT,
     },
 };
 
@@ -44,7 +47,9 @@ struct Signs {
 
 thread_local! {
     static SIGNS: Cell<Option<Arc<Signs>>> = const { Cell::new(None) };
-    static QUITS: Cell<bool> = const { Cell::new(false) };
+    static RUNS: Cell<bool> = const { Cell::new(false) };
+    /// Since when the app wants to end.
+    static QUITS: Cell<Option<Instant>> = const { Cell::new(None) };
     /// So many sent messages are being handled, each inside of the one before.
     static DEPTH: Cell<usize> = const { Cell::new(0) };
 }
@@ -54,7 +59,9 @@ impl Pump {
     pub fn start(window: HWND, tick: u32) -> Self {
         let signs = Arc::<Signs>::default();
         SIGNS.set(Some(signs.clone()));
-        QUITS.set(false);
+        RUNS.set(true);
+        QUITS.set(None);
+        keep_input_for_drag(true);
         DEPTH.set(0);
         let window = window.0 as usize;
         let ticking = signs.clone();
@@ -88,6 +95,10 @@ impl Pump {
 impl Drop for Pump {
     fn drop(&mut self) {
         self.signs.over.store(true, Ordering::Relaxed);
+        // A tick may still be on its way. It must find nothing to do.
+        SIGNS.set(None);
+        RUNS.set(false);
+        keep_input_for_drag(false);
         for hook in self.hooks.drain(..) {
             // SAFETY: each is taken out once.
             let _ = unsafe { UnhookWindowsHookEx(hook) };
@@ -107,16 +118,28 @@ unsafe extern "system" fn comes_out(code: i32, w: WPARAM, l: LPARAM) -> LRESULT 
     unsafe { CallNextHookEx(None, code, w, l) }
 }
 
-/// The app is to end, so the drag has to.
-pub fn quits() -> bool {
-    QUITS.get()
+/// A drag is under way, or its target still at work.
+pub fn runs() -> bool {
+    RUNS.get()
 }
 
-/// Does what waits for the windows of this thread, except for the mouse and the
-/// keyboard: those are for the drag.
+/// The button is up or the drag given up, so the windows get the mouse and the
+/// keyboard back.
+pub fn give_input_back() {
+    keep_input_for_drag(false);
+}
+
+/// For how long the app has wanted to end. The drag has to end then.
+pub fn quits() -> Option<Duration> {
+    QUITS.get().map(|since| since.elapsed())
+}
+
+/// Does what waits for the windows of this thread.
 pub fn take_messages() {
     /// How many at most, so that the drag gets its turn as well.
     const MANY: usize = 32;
+    /// And for how long, as one task of GPUI can call for the next.
+    const LONG: Duration = Duration::from_millis(8);
     // A tick can come while a window handles something, here or in a message
     // that was sent to it, and GPUI may be borrowed then. The tick itself is one
     // such message.
@@ -126,12 +149,19 @@ pub fn take_messages() {
         SIGNS.set(Some(signs));
         return;
     }
-    let others = [
+    let but_input = [
         (1, WM_KEYFIRST - 1),
         (WM_KEYLAST + 1, WM_MOUSEFIRST - 1),
         (WM_MOUSELAST + 1, u32::MAX),
     ];
-    'all: for (first, last) in others {
+    let all = [(0, 0)];
+    let wanted = if input_is_kept_for_drag() {
+        &but_input[..]
+    } else {
+        &all[..]
+    };
+    'all: for &(first, last) in wanted {
+        let since = Instant::now();
         for _ in 0..MANY {
             let mut message = MSG::default();
             // SAFETY: the same as in every loop of messages.
@@ -141,12 +171,14 @@ pub fn take_messages() {
                 }
                 if message.message == WM_QUIT {
                     // It is for the loop of the app.
-                    QUITS.set(true);
+                    QUITS.set(QUITS.get().or_else(|| Some(Instant::now())));
                     PostQuitMessage(message.wParam.0 as i32);
                     break 'all;
                 }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
+            }
+            handle_message(&message);
+            if since.elapsed() > LONG {
+                break;
             }
         }
     }

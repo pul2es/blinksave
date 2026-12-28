@@ -1,6 +1,6 @@
 //! `Restart to update`: a new version takes the place of the running one.
 
-use std::{path::PathBuf, sync::Arc, thread};
+use std::{path::PathBuf, sync::Arc, thread, time::Duration};
 
 use blinksave_engine::{
     api::Command,
@@ -24,6 +24,9 @@ use crate::{
     theme::mix,
     zoom::{Layout, px},
 };
+
+/// How often it is asked whether dragged files are still out.
+const LOOKS_AGAIN: Duration = Duration::from_millis(100);
 
 /// What replaces the running program.
 #[derive(Clone)]
@@ -92,6 +95,11 @@ impl Shell {
                     cx.notify();
                 });
                 return;
+            }
+            // Another program may still be at work with dragged files.
+            let out = |this: &Shell, _: &_| this.files_are_out();
+            while this.read_with(cx, out).unwrap_or(false) {
+                cx.background_executor().timer(LOOKS_AGAIN).await;
             }
             // There is no way back from here.
             swap(this, updating, cx).await;

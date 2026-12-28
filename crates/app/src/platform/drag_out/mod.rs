@@ -24,6 +24,7 @@ use std::{
 
 use async_channel::Sender;
 use gpui::{Bounds, Pixels, Point, RenderImage, Size, Window};
+use gpui_windows::input_is_kept_for_drag;
 use windows::{
     Win32::{
         Foundation::{
@@ -31,7 +32,7 @@ use windows::{
         },
         Graphics::Gdi::{ClientToScreen, ScreenToClient},
         System::{
-            Com::IDataObject,
+            Com::{CoCancelCall, CoDisableCallCancellation, CoEnableCallCancellation, IDataObject},
             LibraryLoader::GetModuleHandleW,
             Ole::{
                 DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource,
@@ -47,10 +48,10 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, GA_ROOT, GetAncestor, GetCursorPos, IDC_ARROW,
-                IDC_NO, IsIconic, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassW,
-                SM_CXDRAG, SM_CYDRAG, SendMessageW, SetCursor, WINDOW_EX_STYLE, WM_APP, WM_KEYDOWN,
-                WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
-                WindowFromPoint,
+                IDC_NO, IsIconic, IsWindowVisible, LoadCursorW, MSG, PM_NOREMOVE, PeekMessageW,
+                PostMessageW, RegisterClassW, SM_CXDRAG, SM_CYDRAG, SendMessageW, SetCursor,
+                WINDOW_EX_STYLE, WM_APP, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+                WM_RBUTTONUP, WNDCLASSW, WS_POPUP, WindowFromPoint,
             },
         },
     },
@@ -66,6 +67,13 @@ use super::rest::next_refresh;
 
 /// No target may move or delete the file.
 const ALLOWED: DROPEFFECT = DROPEFFECT_COPY;
+
+/// A target can copy the files before it lets go of the drag, or hang. If the
+/// app is closed meanwhile, the process waits for it this long and then leaves
+/// it alone. That cuts no copy off, as the target makes it itself. Only one that
+/// has not even asked for the paths by then gets nothing. It is less than a new
+/// start waits for this process.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub struct DragOut {
     /// Whole paths.
@@ -215,28 +223,17 @@ unsafe extern "system" fn starter_message(
             if let Some(Next { window, what, tell }) = NEXT.take() {
                 let ended = run(starter, window, what).unwrap_or(Ended::Back);
                 let _ = tell.try_send(ended);
-                // A drag can end with a button down. This window has the mouse
-                // until it is up, or another program would get a click.
-                if any_button_down() {
-                    // SAFETY: a plain call.
-                    unsafe { SetCapture(starter) };
-                }
             }
             LRESULT(0)
         }
         TICK => {
             pump::take_messages();
-            if !goes_on(FROM.get()) {
-                // Windows asks the source only when a key or the mouse stirs.
-                // SAFETY: a plain call.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(starter),
-                        WM_KEYDOWN,
-                        WPARAM(VK_ESCAPE.0.into()),
-                        LPARAM(0),
-                    )
-                };
+            if input_is_kept_for_drag() && !goes_on(FROM.get()) {
+                press_escape(starter);
+            }
+            if pump::quits().is_some_and(|long| long > PATIENCE) {
+                // SAFETY: a plain call, for the call this thread waits in.
+                let _ = unsafe { CoCancelCall(0, 0) };
             }
             LRESULT(0)
         }
@@ -250,6 +247,20 @@ unsafe extern "system" fn starter_message(
         }
         // SAFETY: passes on exactly what came.
         _ => unsafe { DefWindowProcW(starter, message, w, l) },
+    }
+}
+
+/// Windows asks the source only when a key or the mouse stirs. One key at a time
+/// is enough: nobody takes them while a target is busy.
+fn press_escape(starter: HWND) {
+    let mut waits = MSG::default();
+    let escape = WPARAM(VK_ESCAPE.0.into());
+    // SAFETY: plain calls.
+    unsafe {
+        let key = WM_KEYDOWN;
+        if !PeekMessageW(&mut waits, Some(starter), key, key, PM_NOREMOVE).as_bool() {
+            let _ = PostMessageW(Some(starter), key, escape, LPARAM(0));
+        }
     }
 }
 
@@ -279,16 +290,17 @@ fn refresh() {
 fn goes_on(window: HWND) -> bool {
     // SAFETY: plain calls. A window that is gone does not show either.
     let shows = unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() };
-    shows && !pump::quits()
+    shows && pump::quits().is_none()
 }
 
 fn run(starter: HWND, window: HWND, what: DragOut) -> Result<Ended> {
-    if !is_down(VK_LBUTTON) || !(what.begins)() {
+    // The target of the last one may still be at work.
+    if pump::runs() || !is_down(VK_LBUTTON) || !(what.begins)() {
         return Ok(Ended::Back);
     }
     let sprite = Sprite::new(what.picture);
     let home = what.home;
-    let home = move || on_screen(window, &home()?);
+    let home = Rc::new(move || on_screen(window, &home()?));
     let from = home();
     let hand = Hand {
         size: (
@@ -308,7 +320,7 @@ fn run(starter: HWND, window: HWND, what: DragOut) -> Result<Ended> {
     let source: IDropSource = Source {
         window,
         flight: flight.clone(),
-        home: Box::new(home),
+        home: home.clone(),
         taken: Cell::new(false),
     }
     .into();
@@ -316,11 +328,28 @@ fn run(starter: HWND, window: HWND, what: DragOut) -> Result<Ended> {
     FROM.set(window);
     let pump = Pump::start(starter, TICK);
     // SAFETY: GPUI has set up OLE on this thread, and all lives until the end.
-    let done = unsafe { DoDragDrop(&data, &source, ALLOWED, &mut effect) };
+    let done = unsafe {
+        let cancels = CoEnableCallCancellation(None).is_ok();
+        let done = DoDragDrop(&data, &source, ALLOWED, &mut effect);
+        if cancels {
+            let _ = CoDisableCallCancellation(None);
+        }
+        done
+    };
     drop(pump);
-    pointer_is_back(window);
-    done.ok()?;
+    if !any_button_down() {
+        pointer_is_back(window);
+    } else if done != DRAGDROP_S_DROP {
+        // This window has the mouse until the button is up, or another program
+        // would get a click. After a drop it is a new press, and not ours.
+        // SAFETY: a plain call.
+        unsafe { SetCapture(starter) };
+    }
     let taken = done == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+    if let (false, Some(flight)) = (taken, &*flight) {
+        flight.go_home(home());
+    }
+    done.ok()?;
     Ok(if taken { Ended::Dropped } else { Ended::Back })
 }
 
@@ -407,7 +436,7 @@ fn make_place(x: i32, y: i32) -> isize {
 struct Source {
     window: HWND,
     flight: Rc<Option<Flight>>,
-    home: Box<dyn Fn() -> Option<Shape>>,
+    home: Rc<dyn Fn() -> Option<Shape>>,
     /// What is under the pointer takes the files.
     taken: Cell<bool>,
 }
@@ -426,6 +455,7 @@ impl IDropSource_Impl for Source_Impl {
         let other = (keys & (MK_RBUTTON | MK_MBUTTON)).0 != 0;
         if escape.as_bool() || other || !goes_on(self.window) {
             self.go_home();
+            pump::give_input_back();
             return DRAGDROP_S_CANCEL;
         }
         if keys.contains(MK_LBUTTON) {
@@ -436,6 +466,7 @@ impl IDropSource_Impl for Source_Impl {
             (Some(flight), true) => flight.fade(),
             _ => self.go_home(),
         }
+        pump::give_input_back();
         DRAGDROP_S_DROP
     }
 

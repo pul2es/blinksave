@@ -12,6 +12,8 @@ publish.workspace = true
 blinksave-engine = { path = "../engine" }
 gpui = { package = "gpui-pre", version = "=0.3.12" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit"] }
+# Our copy, for what a drag out of the window needs.
+gpui_windows = { package = "gpui-pre-windows", version = "=0.3.12", default-features = false }
 gpui-component = "=0.10.0"
 gpui-kit-assets = "=0.10.0"
 async-channel = "2"
