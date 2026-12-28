@@ -174,13 +174,16 @@ impl Args {
     }
 
     fn audio(&mut self, container: Container, format_id: Option<&str>) {
-        let format = match container {
-            Container::M4a => "m4a",
-            Container::Mp3 => "mp3",
-            Container::Opus => "opus",
-            Container::Original | Container::Mp4 | Container::Mkv | Container::Webm => "best",
+        // A site that has the wanted kind of sound gives it, so that nothing is lost by changing it.
+        let (format, wanted) = match container {
+            Container::M4a => ("m4a", "ba[acodec^=mp4a]/ba/b"),
+            Container::Mp3 => ("mp3", "ba/b"),
+            Container::Opus => ("opus", "ba[acodec^=opus]/ba/b"),
+            Container::Original | Container::Mp4 | Container::Mkv | Container::Webm => {
+                ("best", "ba/b")
+            }
         };
-        self.add(["-f", &resuming(format_id, "ba/b"), "-x"]);
+        self.add(["-f", &resuming(format_id, wanted), "-x"]);
         self.add(["--audio-format", format, "--audio-quality", "0"]);
         self.add(["--embed-metadata", "--embed-thumbnail"]);
     }

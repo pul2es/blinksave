@@ -273,7 +273,8 @@ fn subs(
     list(normal, false).chain(list(auto, true)).collect()
 }
 
-/// The sizes are those of H.264 with AAC where a site has them, since MP4 is the usual choice.
+/// The sizes are those of what yt-dlp takes for MP4, since that is the usual choice: H.264 with
+/// AAC where a site has them, else the codec that comes next.
 fn heights(formats: &[RawFormat]) -> Vec<(u32, Option<u64>)> {
     let usable = || {
         formats
@@ -293,18 +294,25 @@ fn heights(formats: &[RawFormat]) -> Vec<(u32, Option<u64>)> {
         .max_by_key(|format| is(&format.acodec, ["mp4a", "aac"]))
         .and_then(|format| format.size.bytes());
 
-    let mut found: BTreeMap<u32, (bool, Option<u64>)> = BTreeMap::new();
+    let rank = |codec: &Option<String>| match codec {
+        codec if is(codec, ["avc", "h264"]) => 3,
+        codec if is(codec, ["hev", "hvc"]) => 2,
+        codec if is(codec, ["vp9", "vp09"]) => 1,
+        _ => 0,
+    };
+
+    let mut found: BTreeMap<u32, (u8, Option<u64>)> = BTreeMap::new();
     for format in usable().filter(|format| !none(&format.vcodec)) {
         let Some(side) = short_side(format) else {
             continue;
         };
-        let h264 = is(&format.vcodec, ["avc", "h264"]);
-        if found.get(&side).is_some_and(|(better, _)| *better && !h264) {
+        let rank = rank(&format.vcodec);
+        if found.get(&side).is_some_and(|(other, _)| *other > rank) {
             continue;
         }
         let missing_sound = sound.filter(|_| none(&format.acodec)).unwrap_or(0);
         let size = format.size.bytes().map(|size| size + missing_sound);
-        found.insert(side, (h264, size));
+        found.insert(side, (rank, size));
     }
     found
         .into_iter()

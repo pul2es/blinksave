@@ -9,7 +9,7 @@ use super::{Core, Msg, Run, RunKind};
 use crate::queue::{Job, JobId, State};
 use crate::runner::{self, Stop, Target, Work};
 use crate::settings::FirefoxMode;
-use crate::ytdlp::{DownloadSpec, Problem, SignIn};
+use crate::ytdlp::{DownloadSpec, Kind, Problem, SignIn};
 
 /// Links that are read at the same time.
 const READING: usize = 3;
@@ -110,6 +110,11 @@ impl Core {
             id: media.map(|media| media.id.clone()).unwrap_or_default(),
         };
         let work_dir = self.work_dir(job.id);
+        let mut choice = job.choice.clone();
+        if choice.kind == Kind::Audio {
+            // They may be left from when it was a video, and the window does not show them.
+            choice.subs.clear();
+        }
         match kind {
             RunKind::Probe => Work::Probe {
                 url: job.url.clone(),
@@ -120,7 +125,7 @@ impl Core {
                 spec: DownloadSpec {
                     url: job.url.clone(),
                     item: job.item,
-                    choice: job.choice.clone(),
+                    choice,
                     sign_in: sign_in.clone(),
                     work_dir,
                     format_id: job.format_id.clone(),
@@ -133,7 +138,7 @@ impl Core {
             },
             RunKind::Finish => Work::Finish {
                 work_dir,
-                choice: job.choice.clone(),
+                choice,
                 target,
             },
         }

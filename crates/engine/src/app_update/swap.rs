@@ -50,7 +50,7 @@ pub fn how_started(args: impl IntoIterator<Item = OsString>) -> Started {
         [UPDATE_FAILED, why, ..] => Started::UpdateFailed(format!(
             "Couldn't update Blinksave: {}",
             if why == NO_START {
-                "the new version did not start, so this one was put back"
+                "the new version did not start"
             } else {
                 "its files could not be replaced"
             }

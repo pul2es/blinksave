@@ -170,10 +170,9 @@ impl Core {
         let starts = attempt.start || self.settings.get().start_at_once;
         let state = if starts { State::Waiting } else { State::Ready };
         self.change(id, |job| {
-            let offered = |lang: &str| media.subs.iter().any(|sub| sub.lang == lang);
             // The last choice may name languages this video does not have.
             if media.entries.is_empty() {
-                job.choice.subs.retain(|sub| offered(&sub.lang));
+                job.choice.subs.retain(|sub| media.subs.contains(sub));
             }
             job.media = Some(media.clone());
             job.state = state.clone();
@@ -302,6 +301,10 @@ impl Core {
                 attempt.stuck += 1;
                 let wait = self.limits.waits.first().copied();
                 return self.wait_offline(id, wait.unwrap_or_default());
+            }
+            Problem::SiteChanged if run.kind == RunKind::Download && !attempt.refused => {
+                attempt.refused = true;
+                again = true;
             }
             Problem::SiteChanged if !attempt.looked => {
                 attempt.looked = true;

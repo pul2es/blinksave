@@ -177,6 +177,8 @@ struct Attempt {
     firefox: bool,
     /// Again, since the cookies were out of date.
     stale: bool,
+    /// Again, since the site had refused the file. It does so now and then, without a reason.
+    refused: bool,
     /// After a look for a newer yt-dlp.
     looked: bool,
     /// Waits for that look.
