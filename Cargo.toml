@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/engine", "crates/app"]
+exclude = ["crates/gpui-windows"]
+
+# With emoji fonts that hold pictures, and text from right to left; see its CHANGES.md.
+[patch.crates-io]
+gpui-pre-windows = { path = "crates/gpui-windows" }
 
 [workspace.package]
 version = "0.1.0"

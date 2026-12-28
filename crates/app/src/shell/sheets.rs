@@ -157,6 +157,7 @@ impl Shell {
         let quality = "quality".into();
         let quality_button = list_button(
             "quality",
+            "Quality",
             quality_name(settings.quality),
             Size::Settings,
             self.menu_open(&quality),
@@ -165,6 +166,7 @@ impl Shell {
         let theme = "theme".into();
         let theme_button = list_button(
             "theme",
+            "Theme",
             self.palette.name,
             Size::Settings,
             self.menu_open(&theme),
@@ -208,6 +210,7 @@ impl Shell {
                 "How many downloads run together. The others wait.",
                 stepper(
                     "at-once",
+                    "At the same time",
                     many.to_string(),
                     many == *AT_ONCE.start(),
                     many == *AT_ONCE.end(),
@@ -257,6 +260,7 @@ impl Shell {
                 "Ctrl + and Ctrl - change it anywhere",
                 stepper(
                     "zoom",
+                    "Interface",
                     format!("{zoom}%"),
                     stepped(zoom, -1) == zoom,
                     stepped(zoom, 1) == zoom,
@@ -309,6 +313,7 @@ fn quality_name(height: Option<u32>) -> String {
 
 fn quality_menu() -> Menu {
     Menu::new(
+        "Quality",
         176.,
         |shell| {
             let heights = [
@@ -334,6 +339,7 @@ fn quality_menu() -> Menu {
 
 fn theme_menu() -> Menu {
     Menu::new(
+        "Theme",
         176.,
         |shell| {
             let entry = |theme: &crate::theme::Palette| {
