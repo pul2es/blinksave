@@ -85,6 +85,8 @@ behind.
 - Deno keeps its cache in Blinksave's own folder, and uninstalling removes it.
 - A site that always breaks off a piece of a stream exactly between two packets looks like a site
   with a gap of its own. Such a video is saved with the gap.
+- If a server names no length and breaks off the very last piece of a stream just where a frame
+  ends, the video can be saved without its last moments, 2 s at most in the trials.
 - A sign-in page of a public network that lasts longer than about 13 s ends the download with a
   reason. `Retry` goes on with the good pieces.
 - When another program makes the window repaint many times at once, as some screenshot tools do, a
