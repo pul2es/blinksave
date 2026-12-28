@@ -27,6 +27,8 @@ Debug builds of four versions, a local server and a key pair made for this only.
 | The same during a download | The app waited, saved the file and then restarted. The button said `Restart now` meanwhile |
 | A version that ends at once | The old one was back within a second, said so, and does not offer that version by itself again |
 | A version that hangs before its first frame, put in at the next start | The old one was back after 90 s |
+| An installed copy updates itself | "Installed apps" shows the new version. Another copy of the app does not change it |
+| The window cannot open, or the engine ends (both forced in a trial build) | A message says so and names `crash.txt`, then the app ends |
 
 ## Installer
 
@@ -35,6 +37,8 @@ The files of `scripts/release.ps1` with a trial key; installed and removed witho
 - It installs for the current user only, with a start menu entry and, if chosen, a desktop icon.
   Both carry the same app ID as the window.
 - After uninstalling nothing was left: no folder, registry key or shortcut.
+- An uninstall without questions (`/VERYSILENT`) keeps the settings and the history in
+  `%APPDATA%\Blinksave`. That is on purpose, as nobody was asked.
 
 ## Security
 
@@ -64,8 +68,18 @@ The processor time is that of the app itself; yt-dlp and ffmpeg come on top. The
 behind others, or minimised. Closing the app right after its start, 24 times, left no program
 behind.
 
+## Limits
+
+- Windows loads four DLLs from the folder of the program before the app can prevent it, see above.
+- Deno keeps a small cache of its own in `%LOCALAPPDATA%\deno`, which other programs may use too.
+  Uninstalling does not remove it.
+
 ## Not tried
 
+- A disk that is really full, and a power loss.
+- YouTube going silent in the middle of a download, and the check for bots that follows.
+- The app killed in the middle of its own update by hand. Automatic tests do it at some points.
+- A live page that is open, but whose stream needs a sign-in.
 - **The notification on the screen.** Notifications are off for all apps on this computer. The app
   does hand one to Windows when the last download ends behind another window. How it looks, its
   icon, and that a click brings the window forward have not been seen.
