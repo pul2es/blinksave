@@ -29,11 +29,19 @@ fn main() {
         // Stands for a tool that is started for the first time. The archive says if it works.
         _ if args.last().is_some_and(|arg| arg.ends_with("-version")) => {
             let this = std::env::current_exe().expect("own path");
-            exit(if this.with_file_name("broken").exists() {
-                3
-            } else {
-                0
-            });
+            let beside = |name: &str| this.with_file_name(name);
+            if let Ok(code) = std::fs::read_to_string(beside("code")) {
+                exit(code.parse().expect("a number"));
+            }
+            // Fails only at the first start.
+            if beside("once").exists() && !beside("started").exists() {
+                std::fs::write(beside("started"), "").expect("own folder");
+                exit(3);
+            }
+            // As if an antivirus had taken a file away.
+            if std::fs::remove_file(beside("vanishing")).is_ok() {
+                exit(3);
+            }
         }
         _ => exit(2),
     }

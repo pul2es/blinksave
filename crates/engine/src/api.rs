@@ -2,6 +2,7 @@
 
 use async_channel::{Receiver, Sender};
 
+use crate::app_update::AppUpdateState;
 use crate::history::HistoryEntry;
 use crate::queue::{Job, JobId};
 use crate::settings::Settings;
@@ -69,6 +70,8 @@ pub enum Update {
     /// All of it, the oldest first.
     History(Vec<HistoryEntry>),
     Tools(Vec<ToolStatus>),
+    /// A new version of Blinksave itself.
+    App(AppUpdateState),
     Firefox(FirefoxStatus),
     Settings(Settings),
     Note(Note),

@@ -1,13 +1,19 @@
 //! From an archive to a folder that holds a working program.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
-use windows::Win32::Foundation::{ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, STATUS_ACCESS_DENIED};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_COMMITMENT_LIMIT,
+    ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, NTSTATUS,
+    STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND,
+};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
@@ -22,6 +28,9 @@ const FIRST_START: Duration = Duration::from_secs(120);
 /// An antivirus holds new files for a moment, which keeps their folder from being renamed.
 const RENAME: Duration = Duration::from_secs(15);
 
+/// Lies in each version and says which files belong to it, with their sizes.
+const FILES: &str = "files.json";
+
 /// Names that begin with a dot are never versions.
 const DOWNLOADS: &str = ".download";
 const NEW: &str = ".new";
@@ -34,6 +43,8 @@ pub(super) struct Place<'a> {
     /// The folder with the versions of this tool.
     pub folder: &'a Path,
     pub stop: &'a AtomicBool,
+    /// How long to wait before a program that did not start is started again.
+    pub second_start: Duration,
 }
 
 impl Place<'_> {
@@ -59,7 +70,7 @@ impl Place<'_> {
 
         let new = self.folder.join(NEW);
         let made = self.unpack(&archive, &new).and_then(|()| {
-            self.starts(&new)?;
+            self.starts_at_last(&new)?;
             let name = free_name(self.folder, &release.version);
             while_held(RENAME, || fs::rename(&new, self.folder.join(&name)))?;
             Ok(name)
@@ -83,6 +94,7 @@ impl Place<'_> {
             ZipError::Io(error) => Trouble::from(error),
             other => Trouble::Bad(format!("its archive cannot be read ({other})")),
         };
+        let mut files = Files::new();
         let mut zip = ZipArchive::new(File::open(archive)?).map_err(unreadable)?;
         for index in 0..zip.len() {
             if self.stop.load(Ordering::Relaxed) {
@@ -95,7 +107,7 @@ impl Place<'_> {
             let Some(name) = self.tool.kept(&name) else {
                 continue;
             };
-            let target = to.join(name);
+            let target = to.join(&name);
             if entry.is_dir() {
                 fs::create_dir_all(target)?;
                 continue;
@@ -104,15 +116,41 @@ impl Place<'_> {
                 fs::create_dir_all(folder)?;
             }
             let mut file = File::create(target)?;
-            io::copy(&mut entry, &mut file)?;
+            let size = io::copy(&mut entry, &mut file)?;
             // The folder gets its final name later, and that name has to stand for whole files.
             file.sync_all()?;
+            files.insert(with_slashes(&name), size);
         }
-        if self.tool.is_whole(to) {
-            Ok(())
-        } else {
-            Err(Trouble::Bad("its archive lacks the program".into()))
+        let mut programs = self.tool.programs().iter();
+        if !programs.all(|program| files.contains_key(*program)) {
+            return Err(Trouble::Bad("its archive lacks the program".into()));
         }
+        let list = serde_json::to_vec(&files).map_err(io::Error::from)?;
+        let mut file = File::create(to.join(FILES))?;
+        file.write_all(&list)?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    /// A version is given up for good only if it fails twice, some seconds apart, with all of its
+    /// files there. A single failure can come from an antivirus or a computer short of memory.
+    fn starts_at_last(&self, folder: &Path) -> Result<(), Trouble> {
+        let try_once = || match self.starts(folder) {
+            Err(Trouble::Bad(_)) if !is_whole(self.tool, folder) => {
+                let reason = "Windows or an antivirus removed a part of it";
+                Err(Trouble::Later(reason.into()))
+            }
+            result => result,
+        };
+        let first = try_once();
+        if !matches!(first, Err(Trouble::Bad(_))) {
+            return first;
+        }
+        let failed = Instant::now();
+        while failed.elapsed() < self.second_start && !self.stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        try_once()
     }
 
     /// Starts each program once with its version switch.
@@ -120,13 +158,10 @@ impl Place<'_> {
         for program in self.tool.programs() {
             let args: Vec<_> = self.tool.version_switch().iter().map(Into::into).collect();
             let child = Child::start(&folder.join(program), &args, |_| {}).map_err(|error| {
-                let blocked = is_held(&error)
-                    || error.kind() == io::ErrorKind::NotFound
-                    || [ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED]
-                        .iter()
-                        .any(|virus| error.raw_os_error() == Some(virus.0.cast_signed()));
-                if blocked {
-                    Trouble::Later(format!("Windows or an antivirus blocked {program}"))
+                if may_start_later(&error) {
+                    Trouble::Later(format!(
+                        "Windows or an antivirus blocked {program} ({error})"
+                    ))
                 } else {
                     Trouble::Bad(format!("{program} does not start ({error})"))
                 }
@@ -145,9 +180,9 @@ impl Place<'_> {
                     return Err(Trouble::Later(format!("{program} took too long to start")));
                 }
             };
-            if code == STATUS_ACCESS_DENIED.0 {
+            if NOT_ITS_FAULT.iter().any(|status| status.0 == code) {
                 return Err(Trouble::Later(format!(
-                    "Windows or an antivirus blocked {program}"
+                    "Windows could not start {program} (code {code:#x})"
                 )));
             }
             if code != 0 {
@@ -158,6 +193,67 @@ impl Place<'_> {
         }
         Ok(())
     }
+}
+
+/// Codes with which Windows ends a program that never got to run.
+const NOT_ITS_FAULT: [NTSTATUS; 3] = [
+    STATUS_ACCESS_DENIED,
+    STATUS_DLL_NOT_FOUND,
+    STATUS_DLL_INIT_FAILED,
+];
+
+/// Whether a start failed for a reason that lies with this computer and can pass.
+fn may_start_later(error: &io::Error) -> bool {
+    let passing = [
+        ERROR_VIRUS_INFECTED,
+        ERROR_VIRUS_DELETED,
+        ERROR_ACCESS_DISABLED_BY_POLICY,
+        ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION,
+        ERROR_COMMITMENT_LIMIT,
+    ];
+    is_held(error)
+        || error.kind() == io::ErrorKind::NotFound
+        || (passing.iter()).any(|code| error.raw_os_error() == Some(code.0.cast_signed()))
+}
+
+/// Paths inside a version, with forward slashes, and sizes.
+type Files = BTreeMap<String, u64>;
+
+/// Whether every file of a version is there with its size. A folder without a list is not whole.
+/// It costs one look into each folder and none at each file, so a lease can afford it.
+pub(super) fn is_whole(tool: Tool, folder: &Path) -> bool {
+    let listed = fs::read(folder.join(FILES))
+        .ok()
+        .and_then(|list| serde_json::from_slice::<Files>(&list).ok());
+    let Some(listed) = listed else {
+        return false;
+    };
+    let mut there = Files::new();
+    let mut programs = tool.programs().iter();
+    collect(folder, "", &mut there).is_ok()
+        && programs.all(|program| listed.contains_key(*program))
+        && listed
+            .iter()
+            .all(|(name, size)| there.get(name) == Some(size))
+}
+
+fn collect(folder: &Path, inside: &str, files: &mut Files) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = format!("{inside}{}", entry.file_name().to_string_lossy());
+        // On Windows both come with the entry itself, so the file is not opened.
+        if entry.file_type()?.is_dir() {
+            collect(&entry.path(), &format!("{name}/"), files)?;
+        } else {
+            files.insert(name, entry.metadata()?.len());
+        }
+    }
+    Ok(())
+}
+
+fn with_slashes(path: &Path) -> String {
+    let parts: Vec<_> = path.iter().map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
 }
 
 impl Tool {
@@ -201,21 +297,21 @@ pub(super) fn made(folder: &Path) -> Option<SystemTime> {
     fs::metadata(folder).ok()?.modified().ok()
 }
 
-/// Takes each version that `used` does not name out of use. Renaming works only as a whole, so no
-/// half of a version can be left. What Windows does not let go stays until the next time.
-pub(super) fn set_aside(folder: &Path, used: &[&str]) {
+/// Removes each version that `used` does not name, and what earlier installations left. What
+/// Windows does not let go stays until the next time.
+pub(super) fn tidy(folder: &Path, used: &[String]) {
     for name in names(folder) {
-        if !name.starts_with('.') && !used.contains(&name.as_str()) {
-            let _ = fs::rename(folder.join(&name), folder.join(format!("{OLD}{name}")));
-        }
-    }
-}
-
-/// Removes what was set aside and what earlier installations left.
-pub(super) fn sweep(folder: &Path) {
-    for name in names(folder) {
-        if name.starts_with('.') && name != DOWNLOADS {
-            let _ = fs::remove_dir_all(folder.join(name));
+        let path = folder.join(&name);
+        if name.starts_with('.') {
+            if name != DOWNLOADS {
+                let _ = fs::remove_dir_all(path);
+            }
+        } else if !used.contains(&name) {
+            // Renamed first: that works only as a whole, so no half of a version can be left.
+            let old = folder.join(format!("{OLD}{name}"));
+            if fs::rename(path, &old).is_ok() {
+                let _ = fs::remove_dir_all(old);
+            }
         }
     }
 }
@@ -280,5 +376,20 @@ impl From<io::Error> for Trouble {
 impl From<NetError> for Trouble {
     fn from(error: NetError) -> Trouble {
         Trouble::Later(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_windows_forbids_can_pass() {
+        // Forbidden by policy, by Smart App Control, and no memory left.
+        for code in [1260, 4551, 1455] {
+            assert!(may_start_later(&io::Error::from_raw_os_error(code)));
+        }
+        // Not a program.
+        assert!(!may_start_later(&io::Error::from_raw_os_error(193)));
     }
 }

@@ -1,12 +1,13 @@
 //! `active.json`: which version of each tool is used.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use super::{Tool, install};
-use crate::store;
+use crate::store::{self, Recovered};
 
 /// Bad versions that are remembered for each tool. A maker replaces one soon.
 const REMEMBERED: usize = 8;
@@ -33,19 +34,20 @@ pub(super) struct Version {
 }
 
 impl Active {
-    /// Reads the file, its backup, or the folders themselves.
-    pub fn load(tools: &Path) -> Active {
-        let (active, _) = store::read_or_backup::<Active>(&file(tools));
-        let mut active = active.unwrap_or_default();
-        for tool in Tool::ALL {
-            active.of_mut(tool).mend(tool, tools);
-        }
-        active
+    /// From the file or its backup. None: there is nothing to read. `Recovered::Unreadable`: the
+    /// file may be newer than what is returned, and must not be written over.
+    pub fn read(tools: &Path, held: Duration) -> (Option<Active>, Recovered) {
+        store::read_within(&file(tools), held)
     }
 
-    pub fn save(&self, tools: &Path) -> std::io::Result<()> {
+    /// Puts a file that cannot be read out of the way.
+    pub fn move_unreadable(tools: &Path) -> io::Result<()> {
+        store::move_unreadable(&file(tools))
+    }
+
+    pub fn write(&self, tools: &Path, held: Duration) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        store::write_atomic(&file(tools), &bytes)
+        store::write_within(&file(tools), &bytes, held)
     }
 
     pub fn of(&self, tool: Tool) -> &Version {
@@ -66,25 +68,20 @@ impl Active {
 }
 
 impl Version {
-    /// The folder of the active version, if the program is in it.
-    pub fn folder(&self, tool: Tool, tools: &Path) -> Option<PathBuf> {
-        let folder = tools.join(tool.folder()).join(self.active.as_ref()?);
-        tool.is_whole(&folder).then_some(folder)
-    }
-
-    /// If the active version is gone, the last good one takes its place, or else the newest that
-    /// is there. Every folder with the name of a version was whole and started once.
-    pub fn mend(&mut self, tool: Tool, tools: &Path) {
-        if self.folder(tool, tools).is_some() {
-            return;
-        }
+    /// If the active version is not whole any more, the last good one takes its place, or else the
+    /// newest that is. Each of them has started once. Returns whether there is one.
+    pub fn mend(&mut self, tool: Tool, tools: &Path) -> bool {
         let folder = tools.join(tool.folder());
-        self.active = self
-            .good
-            .take()
-            .into_iter()
-            .chain(install::versions(&folder))
-            .find(|name| tool.is_whole(&folder.join(name)));
+        let is_whole = |name: &String| install::is_whole(tool, &folder.join(name));
+        if !self.active.as_ref().is_some_and(is_whole) {
+            self.active = self
+                .good
+                .take()
+                .into_iter()
+                .chain(install::versions(&folder))
+                .find(is_whole);
+        }
+        self.active.is_some()
     }
 
     pub fn checked(&self) -> Option<SystemTime> {

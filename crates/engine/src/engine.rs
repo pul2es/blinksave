@@ -1,0 +1,523 @@
+//! The engine: one thread that owns the queue, the history and the settings, and starts a run for
+//! each job in its turn. Everything else happens on other threads, which only send it messages.
+
+mod commands;
+mod ends;
+mod groups;
+mod outbox;
+mod removal;
+mod schedule;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use async_channel::{Receiver, Sender};
+
+use crate::api::{Backend, Command, FirefoxStatus, Note, Update};
+use crate::app_update::{AppUpdateState, AppUpdater};
+use crate::files::{self, Task};
+use crate::firefox;
+use crate::history::{History, HistoryEntry};
+use crate::net::Net;
+use crate::paths::Paths;
+use crate::queue::{Job, JobId, Opened, Queue, State};
+use crate::runner::{News, Stop};
+use crate::settings::SettingsFile;
+use crate::store::Recovered;
+use crate::thumbs::Thumbs;
+use crate::tools::{Sources, ToolEvent, Tools};
+use crate::ytdlp::{SignIn, ToolSet};
+use outbox::Outbox;
+
+pub use crate::runner::Limits;
+
+/// Between two writes of the queue, so that many changes in a row become one.
+const SAVE: Duration = Duration::from_millis(300);
+/// How often things without a time of their own are looked at.
+const TICK: Duration = Duration::from_secs(1);
+/// `Shutdown` has to answer within 2 s. After the first time the programs are ended by force.
+const ANSWER: Duration = Duration::from_millis(700);
+const LAST_ANSWER: Duration = Duration::from_millis(1400);
+
+pub struct Engine {
+    inbox: mpsc::Sender<Msg>,
+    updates: Receiver<Update>,
+}
+
+/// What an engine is made of. Tests give their own places and times.
+pub struct Options {
+    pub paths: Paths,
+    pub sources: Sources,
+    /// The folders to look for Firefox in, see `firefox::places`.
+    pub firefox: Vec<PathBuf>,
+    pub limits: Limits,
+    /// Looks for new versions of the app. Without one `CheckApp` does nothing.
+    pub updater: Option<Arc<AppUpdater>>,
+}
+
+impl Engine {
+    /// The window keeps the updater too, for the restart into a new version.
+    pub fn start(paths: Paths, sources: Sources, updater: Arc<AppUpdater>) -> Engine {
+        Engine::with(Options {
+            paths,
+            sources,
+            firefox: firefox::places(),
+            limits: Limits::default(),
+            updater: Some(updater),
+        })
+    }
+
+    pub fn with(options: Options) -> Engine {
+        let (inbox, messages) = mpsc::channel();
+        let (window, updates) = async_channel::unbounded();
+        let own = inbox.clone();
+        let run = move || Core::open(options, own, window).run(&messages);
+        thread::Builder::new()
+            .name("engine".into())
+            .spawn(run)
+            .expect("Windows gives the app its first threads");
+        Engine { inbox, updates }
+    }
+}
+
+impl Backend for Engine {
+    /// After `Shutdown` commands are ignored; the answer channel of a second one is closed.
+    fn send(&self, command: Command) {
+        let _ = self.inbox.send(Msg::Command(command));
+    }
+
+    fn updates(&self) -> Receiver<Update> {
+        self.updates.clone()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let (answer, _) = async_channel::bounded(1);
+        self.send(Command::Shutdown(answer));
+    }
+}
+
+enum Msg {
+    Command(Command),
+    News(JobId, News),
+    Tools(ToolEvent),
+    App(AppUpdateState),
+    /// The tools were looked at because of this job, and it can go on or not.
+    Looked {
+        job: JobId,
+        newer: bool,
+    },
+    Thumb(JobId, PathBuf),
+    Recycled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Probe,
+    Download,
+    Finish,
+}
+
+struct Run {
+    kind: RunKind,
+    stop: Arc<Stop>,
+    sign_in: SignIn,
+    /// It holds the one place for YouTube with an account.
+    gentle: bool,
+    tools: ToolSet,
+    /// `Job::done` when it began.
+    done: u64,
+    /// Set when it was told to stop.
+    after: Option<After>,
+}
+
+/// What becomes of a job whose run was stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Pause,
+    /// It was resumed before the pause was complete.
+    Go,
+    /// The state was set when the run was stopped.
+    Keep,
+}
+
+/// What was tried for a job since the user touched it last.
+#[derive(Default)]
+struct Attempt {
+    /// With the sign-in of Firefox, since the site asked for one.
+    firefox: bool,
+    /// Again, since the cookies were out of date.
+    stale: bool,
+    /// After a look for a newer yt-dlp.
+    looked: bool,
+    /// Waits for that look.
+    held: bool,
+    /// Goes ahead of the limit of downloads at the same time.
+    urgent: bool,
+    offline: usize,
+    stuck: u32,
+    /// The whole playlist is wanted. This and the next stay through a retry.
+    whole: bool,
+    /// Starts as soon as the link is read.
+    start: bool,
+}
+
+struct Core {
+    inbox: mpsc::Sender<Msg>,
+    outbox: Outbox,
+    jobs_dir: PathBuf,
+    firefox_places: Vec<PathBuf>,
+    firefox: FirefoxStatus,
+    limits: Limits,
+    settings: SettingsFile,
+    queue: Queue,
+    history: History,
+    tools: Arc<Tools>,
+    updater: Option<Arc<AppUpdater>>,
+    thumbs: Option<Thumbs>,
+    files: mpsc::Sender<Task>,
+    runs: HashMap<JobId, Run>,
+    attempts: HashMap<JobId, Attempt>,
+    /// Jobs that can still be put back, by the id they were removed with.
+    removed: HashMap<JobId, Vec<(usize, Job)>>,
+    /// Removed for good, but a run has not ended yet.
+    forgotten: HashSet<JobId>,
+    removed_history: HashMap<u64, HistoryEntry>,
+    changed_groups: HashSet<JobId>,
+    /// A state has changed, not only progress.
+    unsaved: bool,
+    saved_at: Option<Instant>,
+    ticked: Instant,
+    /// There was no lease to get.
+    no_tools: Option<Instant>,
+    /// The last look for a newer yt-dlp because of a job found none.
+    nothing_newer: Option<Instant>,
+    /// `CheckTools` or `RepairTools` is at work.
+    tools_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Saved since the last `Note::AllDone`.
+    saved: usize,
+    closing: bool,
+}
+
+impl Core {
+    fn open(options: Options, inbox: mpsc::Sender<Msg>, window: Sender<Update>) -> Core {
+        let Options {
+            paths,
+            sources,
+            firefox: firefox_places,
+            limits,
+            updater,
+        } = options;
+        let (settings, _) = SettingsFile::open(&paths.roaming);
+        let (queue, opened) = Queue::open(&paths.roaming);
+        let history = History::open(&paths.roaming);
+
+        let net = Arc::new(Net::new());
+        let (events, tool_events) = async_channel::unbounded();
+        let tools = Tools::open(paths.tools(), net.clone(), sources, events);
+        let to = inbox.clone();
+        let pass_on = move || {
+            while let Ok(event) = tool_events.recv_blocking() {
+                if to.send(Msg::Tools(event)).is_err() {
+                    return;
+                }
+            }
+        };
+        // Without it the window does not see the tools arrive, but `ASK_AGAIN` still finds them.
+        let _ = thread::Builder::new()
+            .name("tool-events".into())
+            .spawn(pass_on);
+
+        let to = inbox.clone();
+        let found = move |id, path| drop(to.send(Msg::Thumb(id, path)));
+        let thumbs = Thumbs::open(paths.local.join("thumbs"), net, found).ok();
+        let to = inbox.clone();
+        let files = files::start(move || drop(to.send(Msg::Recycled)));
+        // A sender without a receiver: nothing is deleted then.
+        let files = files.unwrap_or_else(|_| mpsc::channel().0);
+
+        let mut core = Core {
+            inbox,
+            outbox: Outbox::new(window),
+            jobs_dir: paths.local.join("jobs"),
+            firefox: firefox::find_in(&firefox_places),
+            firefox_places,
+            limits,
+            settings,
+            queue,
+            history,
+            tools,
+            updater,
+            thumbs,
+            files,
+            runs: HashMap::new(),
+            attempts: HashMap::new(),
+            removed: HashMap::new(),
+            forgotten: HashSet::new(),
+            removed_history: HashMap::new(),
+            changed_groups: HashSet::new(),
+            unsaved: false,
+            saved_at: None,
+            ticked: Instant::now(),
+            no_tools: None,
+            nothing_newer: None,
+            tools_busy: Arc::default(),
+            saved: 0,
+            closing: false,
+        };
+        core.begin(opened);
+        core
+    }
+
+    fn begin(&mut self, opened: Opened) {
+        let settings = self.settings.get().clone();
+        self.tools.set_channel(settings.channel);
+        self.tools.set_automatic(settings.tool_updates);
+        // If the thread cannot start, `CheckTools` still works.
+        let _ = self.tools.keep_current();
+        if let Some(updater) = &self.updater {
+            let inbox = self.inbox.clone();
+            let tell = move |state| drop(inbox.send(Msg::App(state)));
+            // Without its thread the app stays as it is, and everything else works.
+            let _ = updater.keep_current(settings.app_updates, tell);
+        }
+
+        self.sweep(opened);
+        self.show_queue();
+        self.outbox.send(Update::Settings(settings));
+        self.outbox.send(Update::Tools(self.tools.status()));
+        self.outbox.send(Update::Firefox(self.firefox.clone()));
+        self.outbox.history();
+        let damaged = matches!(opened.recovered, Recovered::FromBackup | Recovered::Lost);
+        if damaged || opened.put_aside > 0 {
+            self.outbox.note(Note::QueueRecovered);
+        }
+    }
+
+    /// Deletes work folders of jobs that are gone, but only if the whole list is known.
+    fn sweep(&self, opened: Opened) {
+        if !opened.is_fine() || self.queue.has_unread() {
+            return;
+        }
+        let folders = fs::read_dir(&self.jobs_dir).into_iter().flatten().flatten();
+        for folder in folders {
+            let name = folder.file_name();
+            let id = name.to_str().and_then(|name| name.parse().ok()).map(JobId);
+            if let Some(id) = id
+                && self.queue.get(id).is_none()
+            {
+                self.discard(id);
+            }
+        }
+    }
+
+    /// Sends the whole list, at the start and when it was read again.
+    fn show_queue(&mut self) {
+        let unread_links: Vec<JobId> = (self.queue.jobs().iter())
+            .filter(|job| job.state == State::Paused && job.media.is_none())
+            .map(|job| job.id)
+            .collect();
+        for id in unread_links {
+            // It was reading when the connection was lost, so there is nothing to pause.
+            self.change(id, |job| job.state = State::Reading);
+        }
+        self.changed_groups = groups::headers(&self.queue);
+        self.outbox.all_jobs(&self.queue);
+    }
+
+    fn run(mut self, messages: &mpsc::Receiver<Msg>) {
+        loop {
+            self.settle();
+            let mut next = messages.recv_timeout(self.idle()).ok();
+            // All that is there is taken before anything is written or sent.
+            while let Some(message) = next {
+                if let Msg::Command(Command::Shutdown(answer)) = message {
+                    self.close(messages);
+                    // Fails only when nobody waits for it.
+                    let _ = answer.try_send(());
+                    return;
+                }
+                self.take(message);
+                next = messages.try_recv().ok();
+            }
+        }
+    }
+
+    fn take(&mut self, message: Msg) {
+        match message {
+            Msg::Command(command) => self.command(command),
+            Msg::News(id, news) => self.news(id, news),
+            Msg::Tools(ToolEvent::Status(status)) => self.outbox.send(Update::Tools(status)),
+            Msg::App(state) => self.outbox.send(Update::App(state)),
+            Msg::Tools(ToolEvent::NewSet) => self.no_tools = None,
+            Msg::Looked { job, newer } => self.looked(job, newer),
+            Msg::Thumb(id, path) => self.change(id, |job| job.thumb = Some(path)),
+            Msg::Recycled => self.outbox.history(),
+        }
+    }
+
+    /// Everything that follows from the messages.
+    fn settle(&mut self) {
+        self.wake_offline();
+        self.schedule();
+        self.show_headers();
+        self.tell_all_done();
+        if self.ticked.elapsed() >= TICK {
+            self.ticked = Instant::now();
+            self.tick();
+        }
+        if self.unsaved && self.saved_at.is_none_or(|at| at.elapsed() >= SAVE) {
+            self.unsaved = false;
+            self.queue.save_edits();
+            self.saved_at = Some(Instant::now());
+        }
+        self.outbox.flush(&self.queue, &self.history);
+    }
+
+    /// Writes progress and what could not be written, and reads files that were held.
+    fn tick(&mut self) {
+        self.queue.save_if_due();
+        self.history.save_if_due();
+        self.settings.save_if_due();
+        if self.queue.reread() {
+            self.show_queue();
+        }
+        if self.history.reread() {
+            self.outbox.history();
+        }
+        if self.settings.reread() {
+            self.settings_changed();
+        }
+    }
+
+    /// How long nothing has to be done, if no message comes.
+    fn idle(&self) -> Duration {
+        let mut pause = TICK.saturating_sub(self.ticked.elapsed());
+        if self.unsaved {
+            let since = self.saved_at.map_or(SAVE, |at| at.elapsed());
+            pause = pause.min(SAVE.saturating_sub(since));
+        }
+        let now = SystemTime::now();
+        for job in self.queue.jobs() {
+            if let State::Offline { again_at } = job.state {
+                pause = pause.min(again_at.duration_since(now).unwrap_or_default());
+            }
+        }
+        pause.min(self.outbox.next().unwrap_or(pause))
+    }
+
+    fn show_headers(&mut self) {
+        let changed = std::mem::take(&mut self.changed_groups);
+        if !changed.is_empty() {
+            for id in groups::refresh(&mut self.queue, &changed) {
+                self.outbox.job(id);
+            }
+        }
+    }
+
+    fn tell_all_done(&mut self) {
+        if self.saved == 0 || self.closing {
+            return;
+        }
+        let headers = groups::headers(&self.queue);
+        let mut jobs = self.queue.jobs().iter();
+        let goes_on = jobs.any(|job| is_under_way(&job.state) && !headers.contains(&job.id));
+        if !goes_on {
+            self.outbox.note(Note::AllDone(self.saved));
+            self.saved = 0;
+        }
+    }
+
+    /// Stops everything, writes it down and returns within about 1.5 s.
+    fn close(&mut self, messages: &mpsc::Receiver<Msg>) {
+        let started = Instant::now();
+        self.closing = true;
+        self.tools.close();
+        if let Some(updater) = &self.updater {
+            updater.close();
+        }
+        if let Some(thumbs) = &self.thumbs {
+            thumbs.close();
+        }
+        self.stop_all();
+        let mut forced = false;
+        while !self.runs.is_empty() && started.elapsed() < LAST_ANSWER {
+            if !forced && started.elapsed() >= ANSWER {
+                forced = true;
+                self.runs.values().for_each(|run| run.stop.force());
+            }
+            if let Ok(Msg::News(id, news)) = messages.recv_timeout(Duration::from_millis(50)) {
+                self.news(id, news);
+            }
+        }
+        // Those whose run has not answered in time.
+        for id in self.queue.order() {
+            if self
+                .queue
+                .get(id)
+                .is_some_and(|job| job.state == State::Pausing)
+            {
+                self.change(id, |job| job.state = State::Paused);
+            }
+        }
+        self.show_headers();
+        self.queue.save();
+        if self.history.problem().is_some() {
+            self.history.save();
+        }
+        if self.settings.problem().is_some() {
+            self.settings.save();
+        }
+        self.outbox.flush(&self.queue, &self.history);
+    }
+
+    /// Changes a job on the list or one that was removed and can come back.
+    fn change(&mut self, id: JobId, change: impl FnOnce(&mut Job)) {
+        if self.queue.get(id).is_some() {
+            self.queue.edit(id, change);
+            self.touch(id);
+        } else if let Some(job) = self.removed_job(id) {
+            change(job);
+        }
+    }
+
+    /// Marks a job on the list as changed.
+    fn touch(&mut self, id: JobId) {
+        self.unsaved = true;
+        self.outbox.job(id);
+        self.changed_groups
+            .extend(self.queue.get(id).and_then(|job| job.group));
+    }
+
+    fn job(&self, id: JobId) -> Option<&Job> {
+        let mut removed = self.removed.values().flatten().map(|(_, job)| job);
+        self.queue
+            .get(id)
+            .or_else(|| removed.find(|job| job.id == id))
+    }
+
+    fn removed_job(&mut self, id: JobId) -> Option<&mut Job> {
+        let mut removed = self.removed.values_mut().flatten().map(|(_, job)| job);
+        removed.find(|job| job.id == id)
+    }
+}
+
+/// Something is being done for it, or will be without the user.
+fn is_under_way(state: &State) -> bool {
+    match state {
+        State::Waiting
+        | State::Starting
+        | State::Running
+        | State::Pausing
+        | State::Live
+        | State::Finishing(_)
+        | State::Offline { .. } => true,
+        State::Reading | State::Ready | State::Paused | State::Saved(_) | State::Failed(_) => false,
+    }
+}

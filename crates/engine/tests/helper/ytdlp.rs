@@ -1,0 +1,241 @@
+//! Plays yt-dlp, and ffmpeg under that name, for the tests of the engine. The address says which
+//! script is played: "http://site.test/<script>/<name>" or "https://youtube.com/watch?v=<script>".
+//! Each start leaves a line in `runs.jsonl` beside the program.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{self, exit};
+use std::thread::sleep;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.last().is_some_and(|arg| arg.ends_with("-version")) {
+        return;
+    }
+    let this = std::env::current_exe().expect("own path");
+    if this.file_stem().is_some_and(|name| name == "ffmpeg") {
+        return ffmpeg(&args);
+    }
+    let run = Run::new(args, this.with_file_name("runs.jsonl"));
+    run.log("start");
+    if run.has("-J") {
+        run.probe();
+    } else {
+        run.download();
+    }
+    run.end(0);
+}
+
+/// "-nostdin -y -i <from> -c copy [-vn] <to>"
+fn ffmpeg(args: &[String]) {
+    assert_eq!(args[..3], ["-nostdin", "-y", "-i"]);
+    fs::copy(&args[3], &args[args.len() - 1]).expect("a copy");
+}
+
+struct Run {
+    args: Vec<String>,
+    log: PathBuf,
+    url: String,
+    script: String,
+    dir: PathBuf,
+}
+
+impl Run {
+    fn new(args: Vec<String>, log: PathBuf) -> Run {
+        let url = args.last().expect("an address").clone();
+        let script = match url.split_once("watch?v=") {
+            Some((_, script)) => script.to_owned(),
+            None => url.split('/').nth(3).unwrap_or_default().to_owned(),
+        };
+        let dir = args.iter().find_map(|arg| arg.strip_prefix("home:"));
+        let dir = PathBuf::from(dir.unwrap_or_default());
+        Run {
+            args,
+            log,
+            url,
+            script,
+            dir,
+        }
+    }
+
+    fn has(&self, arg: &str) -> bool {
+        self.args.iter().any(|other| other == arg)
+    }
+
+    fn log(&self, what: &str) {
+        let files = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let files: Vec<String> = files
+            .map(|file| file.file_name().to_string_lossy().into_owned())
+            .collect();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let line = json!({
+            "what": what,
+            "pid": process::id(),
+            "url": self.url,
+            "args": self.args,
+            "files": files,
+            "at": now.as_millis() as u64,
+        });
+        let mut log = OpenOptions::new();
+        let mut log = log.create(true).append(true).open(&self.log).unwrap();
+        log.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn end(&self, code: i32) -> ! {
+        self.log("end");
+        exit(code)
+    }
+
+    fn fail(&self, error: &str) -> ! {
+        eprintln!("ERROR: {error}");
+        self.end(1)
+    }
+
+    fn sign_in(&self) {
+        let account = self.has("--cookies-from-browser");
+        let open = match self.script.as_str() {
+            "account" | "account2" => account,
+            "closed" => false,
+            _ => true,
+        };
+        if account {
+            // Long enough for two of them to meet.
+            sleep(Duration::from_millis(100));
+        }
+        if !open {
+            self.fail("[site] x1: Sign in to confirm you're not a bot. Use --cookies-from-browser");
+        }
+    }
+
+    fn probe(&self) {
+        self.sign_in();
+        let mut answer = json!({
+            "id": "x1",
+            "title": "One title",
+            "webpage_url": self.url,
+            "webpage_url_domain": "site.test",
+            "is_live": self.script == "live",
+            "subtitles": {"en": []},
+        });
+        if self.script == "list" {
+            let video = |n: u32| {
+                let url = format!("http://site.test/two/{n}");
+                json!({"_type": "url", "url": url, "title": format!("Video {n}")})
+            };
+            // The last word of the address says how many.
+            let count = self.url.rsplit('/').next().unwrap().parse().unwrap();
+            answer["_type"] = "playlist".into();
+            answer["entries"] = (1..=count).map(video).collect::<Vec<Value>>().into();
+        }
+        println!("{answer}");
+    }
+
+    fn formats(&self, id: &str, parts: &[u64]) {
+        let video = json!({"id": "x1", "title": "One title", "format_id": id});
+        let parts: Vec<Value> = parts.iter().map(|n| json!({"filesize": n})).collect();
+        println!("@@META {}", json!([video, parts]));
+    }
+
+    fn progress(&self, file: &str, done: u64, total: u64) {
+        let status = if done == total {
+            "finished"
+        } else {
+            "downloading"
+        };
+        let line = json!({
+            "status": status,
+            "downloaded_bytes": done,
+            "total_bytes": total,
+            "speed": 1000.0,
+            "filename": self.dir.join(file),
+        });
+        println!("@@DL {line}");
+    }
+
+    fn post(&self, name: &str) {
+        eprintln!(
+            "@@PP {}",
+            json!({"status": "started", "postprocessor": name})
+        );
+    }
+
+    fn write(&self, name: &str, bytes: &str) -> PathBuf {
+        let path = self.dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn done(&self, file: &Path) {
+        println!("@@DONE {}", json!(file));
+    }
+
+    fn hang(&self) -> ! {
+        sleep(Duration::from_secs(60));
+        exit(9)
+    }
+
+    fn download(&self) {
+        self.sign_in();
+        match self.script.as_str() {
+            "hang" => {
+                self.formats("22", &[1000]);
+                self.write("media.22.mp4.part", "half");
+                self.progress("media.22.mp4", 500, 1000);
+                self.hang();
+            }
+            "network" => self.fail("Unable to download webpage: getaddrinfo failed"),
+            "nofile" => {}
+            "after" => {
+                self.formats("22", &[4]);
+                let file = self.write("media.22.mp4", "film");
+                self.done(&file);
+                self.fail("Postprocessing: something went wrong");
+            }
+            "convert" => self.convert(),
+            "live" => {
+                self.formats("91", &[]);
+                self.write("media.91.mp4.part", "recorded");
+                self.hang();
+            }
+            "subs" if self.has("--write-subs") => {
+                self.fail("Unable to download video subtitles for 'en': HTTP Error 429")
+            }
+            _ => self.two_parts(),
+        }
+    }
+
+    fn two_parts(&self) {
+        self.formats("137+140", &[1000, 100]);
+        for done in [250, 500, 1000] {
+            self.progress("media.137+140.f137.mp4", done, 1000);
+            sleep(Duration::from_millis(110));
+        }
+        for done in [10, 100] {
+            self.progress("media.137+140.f140.m4a", done, 100);
+            sleep(Duration::from_millis(110));
+        }
+        self.post("Merger");
+        let file = self.write("media.137+140.mp4", "film");
+        self.done(&file);
+    }
+
+    /// The first time it is caught in the middle of the conversion.
+    fn convert(&self) {
+        let is_first = !self.dir.join("media.251.webm").exists();
+        self.formats("251", &[4]);
+        self.write("media.251.webm", "song");
+        self.progress("media.251.webm", 4, 4);
+        self.post("ExtractAudio");
+        if is_first {
+            self.write("media.251.mp3", "so");
+            self.write("media.251.temp.mp3", "s");
+            self.hang();
+        }
+        let file = self.write("media.251.mp3", "song");
+        self.done(&file);
+    }
+}

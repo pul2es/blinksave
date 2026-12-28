@@ -10,8 +10,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
 use crate::store::{
-    Recovered, Saving, Waits, held_by_another, move_unreadable, read_within, write_atomic,
-    write_within,
+    Recovered, Saving, Waits, held_by_another, move_unreadable, read_within, write_within,
 };
 use crate::tools::Channel;
 use crate::ytdlp::{Choice, Container, Kind};
@@ -113,12 +112,6 @@ impl Settings {
             settings
         });
         (settings, recovered)
-    }
-
-    /// Writes over whatever is there. The engine uses `SettingsFile`, which is careful with a file
-    /// that could not be read at the start.
-    pub fn save(&self, dir: &Path) -> io::Result<()> {
-        write_atomic(&file(dir), &serde_json::to_vec_pretty(self)?)
     }
 
     /// Brings values into their range.

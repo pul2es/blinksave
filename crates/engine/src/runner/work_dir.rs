@@ -1,0 +1,134 @@
+//! The folder one job works in. Only files in it are ever deleted.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::core::PCWSTR;
+
+use crate::store::write_atomic;
+use crate::ytdlp::Container;
+
+/// Every file of yt-dlp begins like this, see `download_args`.
+const MEDIA: &str = "media.";
+/// What ffmpeg makes of a recording.
+pub(super) const KEPT: &str = "kept.mkv";
+const FINISHED: &str = "finished.json";
+
+/// Endings of files that stand beside the media and are not media.
+const BESIDE: [&str; 8] = ["srt", "vtt", "ytdl", "jpg", "jpeg", "png", "webp", "json"];
+/// Every kind of sound file yt-dlp makes with `--audio-format best`.
+const SOUND: [&str; 8] = ["m4a", "mp3", "opus", "ogg", "aac", "flac", "alac", "wav"];
+
+/// Written when a file is whole, so that it is not fetched or converted again if it cannot be put
+/// in its place.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Finished {
+    pub file: String,
+    pub title: String,
+    pub id: String,
+}
+
+impl Finished {
+    pub fn read(dir: &Path) -> Option<Finished> {
+        let finished: Finished =
+            serde_json::from_slice(&fs::read(dir.join(FINISHED)).ok()?).ok()?;
+        let plain = Path::new(&finished.file).file_name()?.to_str()? == finished.file;
+        let whole = plain && size(&dir.join(&finished.file)).is_some_and(|size| size > 0);
+        whole.then_some(finished)
+    }
+
+    pub fn write(&self, dir: &Path) -> io::Result<()> {
+        write_atomic(&dir.join(FINISHED), &serde_json::to_vec(self)?)
+    }
+}
+
+/// Makes the folder. `fresh` empties it: what is there belongs to a choice that no longer holds.
+pub(super) fn prepare(dir: &Path, fresh: bool) -> io::Result<()> {
+    if fresh && dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    fs::create_dir_all(dir)
+}
+
+/// Removes what a stopped conversion has left. yt-dlp would take half a file for a whole one.
+pub(super) fn drop_half_converted(dir: &Path, container: Container) -> io::Result<()> {
+    let target: &[&str] = match container {
+        Container::M4a => &["m4a"],
+        Container::Mp3 => &["mp3"],
+        Container::Opus => &["opus"],
+        Container::Original | Container::Mp4 | Container::Mkv | Container::Webm => &SOUND,
+    };
+    for (name, path) in files(dir) {
+        let ending = name.rsplit('.').next().unwrap_or_default();
+        let is_target = name.starts_with(MEDIA) && target.contains(&ending);
+        // "media.251.temp.mp3" and "media.251.orig.mp3".
+        let mut steps = name.rsplit('.').skip(1);
+        let is_step = steps
+            .next()
+            .is_some_and(|step| step == "temp" || step == "orig");
+        let is_partial = ["part", "ytdl"].contains(&ending) || ending.starts_with("part-Frag");
+        if is_target || (is_step && !is_partial) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// The largest file of a recording, whether yt-dlp had finished it or not.
+pub(super) fn recording(dir: &Path) -> Option<PathBuf> {
+    let media = files(dir).into_iter().filter(|(name, _)| {
+        let ending = name.rsplit('.').next().unwrap_or_default();
+        name.starts_with(MEDIA) && !BESIDE.contains(&ending)
+    });
+    media
+        .filter_map(|(_, path)| Some((size(&path).filter(|size| *size > 0)?, path)))
+        .max()
+        .map(|(_, path)| path)
+}
+
+/// The converted subtitles with their languages: "media.137+140.en.srt".
+pub(super) fn subtitles(dir: &Path) -> Vec<(String, PathBuf)> {
+    let found: BTreeMap<String, PathBuf> = files(dir)
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let stem = name.strip_prefix(MEDIA)?.strip_suffix(".srt")?;
+            let (_, lang) = stem.rsplit_once('.')?;
+            size(&path).filter(|size| *size > 0)?;
+            Some((lang.to_owned(), path))
+        })
+        .collect();
+    found.into_iter().collect()
+}
+
+/// The bytes of all files in it.
+pub(super) fn bytes(dir: &Path) -> u64 {
+    files(dir).iter().filter_map(|(_, path)| size(path)).sum()
+}
+
+/// Asked of the file itself, since the list of a folder is behind while a file is written.
+pub(super) fn size(path: &Path) -> Option<u64> {
+    let about = fs::metadata(path).ok()?;
+    about.is_file().then_some(about.len())
+}
+
+/// Free bytes on the disk of this folder, for this user. None if Windows does not tell.
+pub(super) fn free_space(dir: &Path) -> Option<u64> {
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    // SAFETY: the text ends with a zero, and both it and `free` outlive the call.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+fn files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+        .collect()
+}

@@ -372,7 +372,7 @@ fn a_bad_setting_costs_only_itself() {
         start_at_once: true,
         ..Settings::default()
     };
-    wanted.save(&folder.0).unwrap();
+    SettingsFile::open(&folder.0).0.set(wanted.clone());
     change_json(&folder.file("settings.json"), |value| {
         value["at_once"] = json!(9);
         value["start_at_once"] = json!("yes");
