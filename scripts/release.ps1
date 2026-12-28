@@ -74,7 +74,9 @@ if (-not $Exe) {
         "--remap-path-prefix=$rustupHome=rustup",
         "--remap-path-prefix=$cargoHome=cargo",
         "--remap-path-prefix=$root=blinksave",
-        '-Ctarget-feature=+crt-static'
+        '-Ctarget-feature=+crt-static',
+        # Its DLLs come from System32 only, never from the folder of the program.
+        '-Clink-arg=/DEPENDENTLOADFLAG:0x800'
     )
     $before = $env:CARGO_ENCODED_RUSTFLAGS, $env:CARGO_TARGET_DIR
     Push-Location -LiteralPath $root

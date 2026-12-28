@@ -321,7 +321,8 @@ impl Shell {
             Row::new(
                 "Use my sign-in",
                 "Used when a site asks you to sign in. Blinksave does not save your cookies. \
-                 A site may limit an account that downloads a lot.",
+                 A site may limit an account that downloads a lot. While a live stream that needs \
+                 it is recorded, your other programs can see its cookie.",
             )
             .wide(),
             mode,

@@ -16,4 +16,10 @@ cargo run --release -p blinksave
 
 ## Licence
 
-MIT or Apache-2.0, as you choose.
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), as you choose, except:
+
+- `crates/gpui-windows` is a changed copy of [gpui-pre-windows](https://crates.io/crates/gpui-pre-windows), under [Apache-2.0](crates/gpui-windows/LICENSE-APACHE) only. Its [CHANGES.md](crates/gpui-windows/CHANGES.md) lists what was changed.
+- `scale.rs`, `fading.rs`, `gliding.rs` and `lively.rs` in `crates/app/src` come from Blinkpage's changed copy of [gpui-markdown-editor](https://github.com/taulit/gpui-markdown-editor), under [Apache-2.0](crates/app/LICENSE-gpui-markdown-editor) only. See [CHANGES.md](crates/app/CHANGES.md).
+- The typeface [Commissioner](crates/app/assets/fonts/LICENSE-COMMISSIONER.txt) is under the SIL Open Font License 1.1, and the [Phosphor icons](crates/app/assets/icons/LICENSE-PHOSPHOR.txt) are under MIT.
+
+The licences of everything inside the program are in [THIRD-PARTY.txt](crates/app/assets/THIRD-PARTY.txt), which the app also shows.
