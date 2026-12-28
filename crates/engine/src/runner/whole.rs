@@ -41,7 +41,9 @@ pub(super) struct Cuts {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Seen {
-    bytes: u64,
+    /// Its bytes, or for a gap where it is in time: a server can make a piece anew with another
+    /// size.
+    mark: u64,
     /// Told by the piece alone. Otherwise the next one only does not follow on it.
     is_sure: bool,
 }
@@ -59,8 +61,8 @@ impl Cuts {
 }
 
 /// Looks at a file that yt-dlp calls finished, and at its pieces if there are any. If a piece that
-/// seems to break off comes with the same size again, the site has it so, and the joined file
-/// decides. Only such pieces stay in `cuts`.
+/// seems to break off comes with the same size again, or with a gap in the same place, the site has
+/// it so, and the joined file decides. Only such pieces stay in `cuts`.
 pub(super) fn inspect(dir: &Path, media: &str, cuts: &mut Cuts) -> Option<Bad> {
     let ending = media.rsplit('.').next().unwrap_or_default();
     if SUBTITLES.contains(&ending) {
@@ -219,18 +221,20 @@ fn broken(pieces: &[Piece], joined: &Path) -> (BTreeMap<String, (PathBuf, Seen)>
     let is_sure = |piece: &Piece| {
         // One to sixteen bytes are added.
         let fits = (piece.bytes.max(1) - 1) / packet * packet + BLOCK >= piece.bytes;
+        let fits = fits && piece.bytes.is_multiple_of(BLOCK);
+        // A list can have encrypted and clear pieces.
+        let is_mixed = usual == Some(Kind::Stream) && piece.kind == Kind::Other && fits;
         piece.look == Look::Cut
-            || usual.is_some_and(|usual| piece.kind != usual)
-            || is_locked && (!piece.bytes.is_multiple_of(BLOCK) || !fits)
+            || usual.is_some_and(|usual| piece.kind != usual) && !is_mixed
+            || is_locked && piece.kind != Kind::Stream && !fits
     };
     let mut found = BTreeMap::new();
-    let mut add = |piece: &Piece, is_sure| {
-        let bytes = piece.bytes;
-        let seen = (piece.path.clone(), Seen { bytes, is_sure });
+    let mut add = |piece: &Piece, mark, is_sure| {
+        let seen = (piece.path.clone(), Seen { mark, is_sure });
         found.entry(piece.name.clone()).or_insert(seen);
     };
     for piece in pieces.iter().filter(|piece| is_sure(piece)) {
-        add(piece, true);
+        add(piece, piece.bytes, true);
     }
     let mut has_jump = false;
     if usual == Some(Kind::Stream) {
@@ -240,7 +244,7 @@ fn broken(pieces: &[Piece], joined: &Path) -> (BTreeMap<String, (PathBuf, Seen)>
         let (early, jumps) = ends_early(&streams);
         has_jump = jumps;
         for at in early {
-            add(&pieces[at], false);
+            add(&pieces[at], streams[at].end(), false);
         }
     }
     (found, has_jump)
@@ -281,6 +285,12 @@ fn look(path: &Path, is_piece: bool) -> Look {
         if start.starts_with(&EBML) || start.starts_with(&CLUSTER) {
             return elements(&mut file, length, is_piece);
         }
+        if is_piece && (start.starts_with(b"ID3") || is_adts(&start)) {
+            let mut bytes = start;
+            file.seek(SeekFrom::Start(bytes.len() as u64))?;
+            file.read_to_end(&mut bytes)?;
+            return Ok(frames(&bytes));
+        }
         let is_empty = is_piece && length == 0;
         let rest = length % PACKET as u64;
         Ok(
@@ -293,6 +303,37 @@ fn look(path: &Path, is_piece: bool) -> Look {
     };
     // Whoever holds the file does not make it bad.
     look().unwrap_or(Look::Fine)
+}
+
+/// The head of a frame of raw AAC.
+fn is_adts(bytes: &[u8]) -> bool {
+    matches!(bytes, [0xFF, second, ..] if second & 0xF6 == 0xF0)
+}
+
+/// The frames of raw AAC, with notes between them.
+fn frames(bytes: &[u8]) -> Look {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let size = match rest {
+            [b'I', b'D', b'3', _, _, _, a, b, c, d, ..] => {
+                let size = [a, b, c, d]
+                    .iter()
+                    .fold(0, |all, x| all << 7 | usize::from(**x));
+                10 + size
+            }
+            [_, _, _, a, b, c, _, ..] if is_adts(rest) => {
+                usize::from(a & 3) << 11 | usize::from(*b) << 3 | usize::from(c >> 5)
+            }
+            _ if is_adts(rest) => return Look::Cut,
+            _ => return Look::Fine,
+        };
+        match rest.get(size..) {
+            Some(next) if size >= 7 => rest = next,
+            Some(_) => return Look::Fine,
+            None => return Look::Cut,
+        }
+    }
+    Look::Fine
 }
 
 /// HTML, XML or JSON. Media hold bytes at once that no text has.
@@ -453,6 +494,16 @@ mod tests {
             assert_eq!(looks(&[&piece[..], rest].concat()), Look::Fine);
         }
 
+        let sound = [
+            &b"ID3\x04\0\0\0\0\0\x02__"[..],
+            &[0xFF, 0xF1, 0x50, 0x80, 1, 0x3F, 0xFC, 7, 7],
+        ];
+        let sound = [sound[0], sound[1], sound[1]].concat();
+        assert_eq!(frames(&sound), Look::Fine);
+        assert_eq!(frames(&[&sound[..], b"\n"].concat()), Look::Fine);
+        assert_eq!(frames(&sound[..sound.len() - 1]), Look::Cut);
+        assert_eq!(frames(&sound[..sound.len() - 5]), Look::Cut);
+
         for page in [
             "\u{feff}\r\n <!DOCTYPE html><p>é",
             "{\"error\": 1}",
@@ -492,12 +543,29 @@ mod tests {
         let cut = std::mem::replace(&mut whole[2], good);
         put(&whole);
         assert_eq!(look(), None);
-        // Always so.
+        // Then at another place, and there always, though not always of the same size.
         whole[2] = cut;
         put(&whole);
         assert_eq!(look().unwrap(), third);
+        whole[2].truncate(8 * PACKET);
+        put(&whole);
+        assert_eq!(look().unwrap(), third);
+        // A packet that belongs to nothing.
+        whole[2].extend([&[0x47, 0x1F, 0xFF, 0x10][..], &[0xFF; 184]].concat());
+        put(&whole);
         assert_eq!(look(), None);
         assert!(cuts.are_gaps() && !cuts.are_broken());
+
+        // Encrypted and clear pieces in one list, more of the ones and of the others.
+        for clear in [2, 3] {
+            for (n, bytes) in whole.iter().enumerate() {
+                let locked = vec![0x99; (bytes.len() / BLOCK as usize + 1) * BLOCK as usize];
+                let bytes = if n < clear { bytes } else { &locked };
+                std::fs::write(dir.join(format!("media.1.mp4.part-Frag{}", n + 1)), bytes).unwrap();
+            }
+            let (broken, _) = broken(&pieces(&dir, "media.1.mp4"), &dir.join("media.1.mp4"));
+            assert!(broken.values().all(|(_, seen)| !seen.is_sure), "{clear}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
