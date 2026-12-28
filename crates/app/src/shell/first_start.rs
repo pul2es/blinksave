@@ -18,6 +18,8 @@ pub struct FirstStart {
     stage: Stage,
     /// The last sizes that each tool has told: what has come, and of how much.
     sizes: [(u64, Option<u64>); Tool::ALL.len()],
+    /// Which of them have to come.
+    wanted: [bool; Tool::ALL.len()],
     pub bar: Bar,
 }
 
@@ -47,6 +49,9 @@ impl FirstStart {
         if self.stage == Stage::Over {
             *self = Self::default();
         }
+        for (wanted, tool) in self.wanted.iter_mut().zip(tools) {
+            *wanted |= missing(&tool);
+        }
         for (known, tool) in self.sizes.iter_mut().zip(tools) {
             match tool.busy {
                 Some(Busy::Fetching { done, total }) => *known = (done, total.or(known.1)),
@@ -73,10 +78,13 @@ impl FirstStart {
         self.sizes.iter().map(|(done, _)| done).sum()
     }
 
-    /// Of those whose size is known.
+    /// Only when all sizes are known: the bar never goes back, so it must not begin with the
+    /// share of a single tool.
     fn total(&self) -> Option<u64> {
-        let known: Vec<_> = self.sizes.iter().filter_map(|(_, total)| *total).collect();
-        (!known.is_empty()).then(|| known.iter().sum())
+        let coming = self.sizes.iter().zip(self.wanted);
+        coming
+            .filter_map(|((_, total), wanted)| wanted.then_some(*total))
+            .sum()
     }
 
     pub fn line(&self, tiny: bool) -> Line {
