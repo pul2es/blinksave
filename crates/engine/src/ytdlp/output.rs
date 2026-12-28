@@ -113,9 +113,14 @@ fn progress(raw: RawProgress) -> Option<Event> {
         let share = raw.fragment_index? / raw.fragment_count?;
         (share > 0.0).then_some(raw.downloaded_bytes? / share)
     };
+    // Until the first of many pieces is there, yt-dlp's estimate is little more than the bytes it
+    // has, and the bar would begin at its end.
+    let estimate = raw
+        .total_bytes_estimate
+        .filter(|_| raw.fragment_index != Some(0.0));
     let total = raw
         .total_bytes
-        .or(raw.total_bytes_estimate)
+        .or(estimate)
         .or_else(by_fragments)
         .filter(|total| *total > 0.0);
     let done = raw

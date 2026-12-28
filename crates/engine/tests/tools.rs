@@ -355,26 +355,25 @@ fn a_lease_keeps_its_tools_through_updates() {
 #[test]
 fn a_damaged_list_of_versions_comes_back() {
     let trial = Trial::new("damaged");
-    let (tools, _) = trial.open_with_tools();
+    let (tools, first) = trial.open_with_tools();
     trial.site.ytdlp("2026.02.02", good_ytdlp());
     assert_eq!(tools.check(Why::Asked), CheckResult::Updated);
     let newest = lease(&tools);
+    // Back to the first one, so that the list and the age of the folders tell different things.
+    trial.site.ytdlp("2026.01.01", good_ytdlp());
+    assert_eq!(tools.check(Why::Asked), CheckResult::Updated);
+    assert_eq!(lease(&tools), first);
     drop(tools);
     let list = trial.dir.join("active.json");
     let backup = trial.dir.join("active.json.bak");
     let good = fs::read(&list).unwrap();
 
     cut_in_half(&list);
-    assert_eq!(lease(&trial.open()), newest);
+    assert_eq!(lease(&trial.open()), first, "from the backup");
 
     // Only the folders are left to tell which versions there are.
     fs::write(&list, good).unwrap();
     cut_in_half(&list);
     cut_in_half(&backup);
-    assert_eq!(lease(&trial.open()), newest);
-
-    fs::remove_file(&backup).unwrap();
-    let tools = trial.open();
-    assert_eq!(lease(&tools), newest);
-    assert_eq!(tools.check(Why::Asked), CheckResult::Same);
+    assert_eq!(lease(&trial.open()), newest, "from the folders");
 }
