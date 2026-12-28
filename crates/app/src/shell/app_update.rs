@@ -7,8 +7,8 @@ use blinksave_engine::{
     tools::{Busy, Channel, Tool, ToolStatus},
 };
 use gpui::{
-    Context, Div, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Task, Window, div,
+    Context, Div, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div,
 };
 
 use super::{
@@ -65,7 +65,11 @@ impl Shell {
         self.show_toast("Couldn't restart: there is no updater yet", None, cx);
     }
 
-    pub(super) fn update_rows(&self, window: &Window, cx: &mut Context<Self>) -> [Div; 5] {
+    pub(super) fn update_rows(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Stateful<Div>; 5] {
         let settings = &self.settings;
         let app = self.on_off("app-updates", settings.app_updates, cx, |settings, on| {
             settings.app_updates = on;
@@ -115,7 +119,7 @@ impl Shell {
         ]
     }
 
-    fn app_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn app_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = &self.palette;
         let row = |about: SharedString| Row::new("app", about).named(app_named(VERSION)).wide();
         let check = |busy: bool| {
@@ -157,7 +161,7 @@ impl Shell {
         tabular(self.setting(row, control, window, cx))
     }
 
-    fn tools_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn tools_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let p = &self.palette;
         let busy = self.tools.iter().any(|tool| tool.busy.is_some());
         let about = match arriving(&self.tools) {
@@ -226,7 +230,7 @@ fn is_slow(asked: &Option<Asked>) -> bool {
 
 /// A button that does nothing while `busy`. It keeps its place, and the
 /// keyboard if it had it.
-fn waiting(button: gpui::Stateful<Div>, busy: bool) -> gpui::Stateful<Div> {
+fn waiting(button: Stateful<Div>, busy: bool) -> Stateful<Div> {
     if busy {
         button.opacity(0.5).cursor_default()
     } else {

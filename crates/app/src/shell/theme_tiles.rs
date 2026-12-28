@@ -1,12 +1,13 @@
 //! The themes to choose from, each as a small picture of the window.
 
 use gpui::{
-    Bounds, Context, Div, FontWeight, InteractiveElement as _, KeyDownEvent, ParentElement as _,
-    Path, PathBuilder, Pixels, Point, Role, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Toggled, Window, canvas, div, point, prelude::FluentBuilder as _, relative, rgb,
+    Bounds, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Path, PathBuilder, Pixels, Point, Role, ScrollHandle,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Toggled, Window, canvas, div, point,
+    prelude::FluentBuilder as _, relative, rgb,
 };
 
-use super::{Shell, outline::turn, parts::icon, settings::reveal};
+use super::{Shell, outline::turn, parts::icon};
 use crate::{
     theme::{Palette, mix},
     themes::{self, themes},
@@ -124,6 +125,34 @@ impl Shell {
             )
             .on_click(cx.listener(move |this, _, _, cx| this.set_theme(name, cx)))
     }
+}
+
+/// Scrolls until its parent is visible, once each time that the keyboard gets
+/// there.
+fn reveal(scroll: ScrollHandle, id: &'static str) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let key = ElementId::from((ElementId::from("reveal"), id));
+            window.with_global_id(key, |key, window| {
+                window.with_element_state(key, |done: Option<()>, window| {
+                    if done.is_none() {
+                        let (view, margin) = (scroll.bounds(), px(20.));
+                        let below = (bounds.bottom() + margin - view.bottom()).max(Pixels::ZERO);
+                        let above = (view.top() + margin - bounds.top()).max(Pixels::ZERO);
+                        if below > Pixels::ZERO || above > Pixels::ZERO {
+                            let offset = scroll.offset();
+                            scroll.set_offset(point(offset.x, offset.y - below + above));
+                            window.on_next_frame(|window, _| window.refresh());
+                        }
+                    }
+                    ((), ())
+                })
+            });
+        },
+        |_, _, _, _| (),
+    )
+    .absolute()
+    .inset_0()
 }
 
 /// A row with a download, under the field and a tab, in the colours of `t`.

@@ -799,6 +799,7 @@ pub(super) fn entry_of_menu(key: &ElementId) -> Option<u64> {
 
 fn history_menu(id: u64) -> Menu {
     Menu::new(
+        "More",
         236.,
         move |shell| {
             let missing = shell.history_page.looking.is_missing(id);

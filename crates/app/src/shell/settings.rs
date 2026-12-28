@@ -1,8 +1,6 @@
 //! The sheet of the settings. Everything holds at once; there is no button to
 //! save it.
 
-use std::{cell::RefCell, collections::HashMap};
-
 use blinksave_engine::{
     api::{FirefoxStatus, Profile},
     settings::{AT_ONCE, FirefoxMode, Settings},
@@ -11,7 +9,7 @@ use blinksave_engine::{
 use gpui::{
     AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, point,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point,
     prelude::FluentBuilder as _, rgb,
 };
 
@@ -20,7 +18,7 @@ use super::{
     app_update::Asked,
     controls::{Size, button, list_button, segmented, stepper},
     menu::{Entry, Menu},
-    parts::{bar_beside, heading},
+    parts::{bar_beside, follow_focus, heading},
     words::{container, quality},
 };
 use crate::{
@@ -58,8 +56,6 @@ pub(super) struct SettingsPage {
     pub focus: FocusHandle,
     /// The themes are one stop for Tab; the arrows go through them.
     pub themes: FocusHandle,
-    /// To scroll to the row that the keyboard has reached.
-    rows: RefCell<HashMap<&'static str, FocusHandle>>,
     pub scroll: ScrollHandle,
     /// Until there is an answer to `Check for updates`.
     pub tools_asked: Option<Asked>,
@@ -71,7 +67,6 @@ impl SettingsPage {
         Self {
             focus: cx.focus_handle(),
             themes: cx.focus_handle().tab_index(0).tab_stop(true),
-            rows: RefCell::default(),
             scroll: ScrollHandle::new(),
             tools_asked: None,
             app_asked: None,
@@ -185,7 +180,7 @@ impl Shell {
 
     // ---- The parts ----
 
-    fn download_rows(&self, window: &Window, cx: &mut Context<Self>) -> [Div; 5] {
+    fn download_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> [Stateful<Div>; 5] {
         let p = &self.palette;
         let settings = &self.settings;
         let folder = button("folder", "Change...", false, p)
@@ -204,7 +199,15 @@ impl Shell {
             );
         });
         let (least, most) = (many == *AT_ONCE.start(), many == *AT_ONCE.end());
-        let many = stepper("at-once", many.to_string(), least, most, p, step);
+        let many = stepper(
+            "at-once",
+            "At the same time",
+            many.to_string(),
+            least,
+            most,
+            p,
+            step,
+        );
         let start = self.on_off("start", settings.start_at_once, cx, |settings, on| {
             settings.start_at_once = on;
         });
@@ -217,7 +220,13 @@ impl Shell {
             ),
             self.setting(
                 Row::new("Quality", "New links start with this"),
-                self.list("quality", quality(settings.quality), quality_menu, cx),
+                self.list(
+                    "quality",
+                    "Quality",
+                    quality(settings.quality),
+                    quality_menu,
+                    cx,
+                ),
                 window,
                 cx,
             ),
@@ -225,6 +234,7 @@ impl Shell {
                 Row::new("Format", format.map_or("", |(.., about)| about)),
                 self.list(
                     "format",
+                    "Format",
                     container(settings.video_container),
                     format_menu,
                     cx,
@@ -277,13 +287,13 @@ impl Shell {
         .detach();
     }
 
-    fn firefox_rows(&self, window: &Window, cx: &mut Context<Self>) -> [Div; 2] {
+    fn firefox_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> [Stateful<Div>; 2] {
         let now = self.settings.firefox;
         let chosen = FIREFOX.iter().position(|(mode, _)| *mode == now);
         let mode = if self.width < SLIM {
             // Three choices side by side have no room.
             let label = FIREFOX[chosen.unwrap_or(0)].1;
-            self.list("firefox", label, firefox_menu, cx)
+            self.list("firefox", "Use my sign-in", label, firefox_menu, cx)
                 .into_any_element()
         } else {
             let pick = change(cx, |this, ix: usize, _, cx| {
@@ -335,7 +345,7 @@ impl Shell {
                 };
                 self.setting(
                     Row::new("Profile", "Firefox found"),
-                    self.list("profile", label, profile_menu, cx),
+                    self.list("profile", "Profile", label, profile_menu, cx),
                     window,
                     cx,
                 )
@@ -344,13 +354,21 @@ impl Shell {
         [mode, found]
     }
 
-    fn zoom_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn zoom_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let zoom = self.settings.zoom;
         let step = change(cx, |this, way, window, cx| {
             this.set_zoom(stepped(this.settings.zoom, way), window, cx);
         });
         let (least, most) = (stepped(zoom, -1) == zoom, stepped(zoom, 1) == zoom);
-        let steps = stepper("zoom", format!("{zoom}%"), least, most, &self.palette, step);
+        let steps = stepper(
+            "zoom",
+            "Zoom",
+            format!("{zoom}%"),
+            least,
+            most,
+            &self.palette,
+            step,
+        );
         let row = Row::new("Interface", "Ctrl + and Ctrl - change it anywhere");
         self.setting(row, steps, window, cx)
     }
@@ -401,7 +419,7 @@ impl Shell {
             .children(rows)
     }
 
-    fn about_row(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn about_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let licences = button("licences", "Licences", false, &self.palette)
             .on_click(cx.listener(|this, _, window, cx| this.show_licences(window, cx)));
         let row = Row::new("About", "Free and open, MIT or Apache-2.0")
@@ -415,14 +433,10 @@ impl Shell {
         &self,
         row: Row,
         control: impl IntoElement,
-        window: &Window,
-        cx: &App,
-    ) -> Div {
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Stateful<Div> {
         let p = &self.palette;
-        let page = &self.settings_page;
-        let mut rows = page.rows.borrow_mut();
-        let focus = rows.entry(row.id).or_insert_with(|| cx.focus_handle());
-        let reached = window.last_input_was_keyboard() && focus.contains_focused(window, cx);
         let under = self.width < SLIM || row.wide && self.layout() == Layout::Tiny;
         let small = |text: SharedString, colour: u32| {
             div()
@@ -443,9 +457,8 @@ impl Shell {
             .when(!row.problem.is_empty(), |d| {
                 d.child(small(row.problem, p.warning()))
             });
-        div()
-            .track_focus(focus)
-            .relative()
+        let line = div()
+            .id(row.id)
             .min_h(px(58.))
             .py(px(9.))
             .flex()
@@ -453,22 +466,29 @@ impl Shell {
                 true => d.flex_col().items_start().gap(px(10.)),
                 false => d.items_center().gap(px(20.)),
             })
-            .when(reached, |d| d.child(reveal(page.scroll.clone(), row.id)))
             .child(words)
-            .child(div().flex_none().max_w_full().child(control))
+            .child(div().flex_none().max_w_full().child(control));
+        follow_focus(
+            line,
+            (ElementId::from("setting"), row.id),
+            &self.settings_page.scroll,
+            window,
+            cx,
+        )
     }
 
     /// A button that opens a list to choose from.
     fn list(
         &self,
         id: &'static str,
+        name: &'static str,
         label: impl Into<SharedString>,
         menu: fn() -> Menu,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = ElementId::from(id);
         let open = self.menu_open(&key);
-        let button = list_button(id, label, Size::Settings, open, &self.palette);
+        let button = list_button(id, name, label, Size::Settings, open, &self.palette);
         self.opens_menu(button, key, menu, cx).into_any_element()
     }
 
@@ -507,38 +527,11 @@ fn section(name: &'static str) -> Div {
     heading(name).pt(px(32.)).pb(px(6.))
 }
 
-/// Scrolls until its parent is visible, once each time that the keyboard gets
-/// there.
-pub(super) fn reveal(scroll: ScrollHandle, id: &'static str) -> impl IntoElement {
-    canvas(
-        move |bounds, window, _| {
-            let key = ElementId::from((ElementId::from("reveal"), id));
-            window.with_global_id(key, |key, window| {
-                window.with_element_state(key, |done: Option<()>, window| {
-                    if done.is_none() {
-                        let (view, margin) = (scroll.bounds(), px(20.));
-                        let below = (bounds.bottom() + margin - view.bottom()).max(Pixels::ZERO);
-                        let above = (view.top() + margin - bounds.top()).max(Pixels::ZERO);
-                        if below > Pixels::ZERO || above > Pixels::ZERO {
-                            let offset = scroll.offset();
-                            scroll.set_offset(point(offset.x, offset.y - below + above));
-                            window.on_next_frame(|window, _| window.refresh());
-                        }
-                    }
-                    ((), ())
-                })
-            });
-        },
-        |_, _, _, _| (),
-    )
-    .absolute()
-    .inset_0()
-}
-
 // ---- Menus ----
 
 fn quality_menu() -> Menu {
     Menu::new(
+        "Quality",
         176.,
         |shell| {
             let entry = |height| {
@@ -555,6 +548,7 @@ fn quality_menu() -> Menu {
 
 fn format_menu() -> Menu {
     Menu::new(
+        "Format",
         236.,
         |shell| {
             let entry = |(format, remark, _)| {
@@ -574,6 +568,7 @@ fn format_menu() -> Menu {
 
 fn firefox_menu() -> Menu {
     Menu::new(
+        "Use my sign-in",
         176.,
         |shell| {
             let entry = |(mode, name)| {
@@ -598,6 +593,7 @@ fn profile_named<'a>(profiles: &'a [Profile], folder: Option<&str>) -> Option<&'
 
 fn profile_menu() -> Menu {
     Menu::new(
+        "Profile",
         236.,
         |shell| {
             let chosen = &shell.settings.firefox_profile;

@@ -120,6 +120,8 @@ type Run = Rc<dyn Fn(&mut Shell, &mut Window, &mut Context<Shell>)>;
 type Items = Vec<Item<Run>>;
 
 pub struct Menu {
+    /// For screen readers.
+    name: SharedString,
     make: Rc<dyn Fn(&Shell) -> Items>,
     width: f32,
     right: bool,
@@ -128,8 +130,10 @@ pub struct Menu {
 }
 
 impl Menu {
+    /// `name` says for screen readers what is chosen here.
     /// `items` is asked again after each pick if the menu stays open.
     pub fn new<T: Clone + 'static>(
+        name: impl Into<SharedString>,
         width: f32,
         items: impl Fn(&Shell) -> Vec<Item<T>> + 'static,
         pick: impl Fn(&mut Shell, T, &mut Window, &mut Context<Shell>) + 'static,
@@ -140,6 +144,7 @@ impl Menu {
             Rc::new(move |shell, window, cx| pick(shell, what.clone(), window, cx))
         };
         Self {
+            name: name.into(),
             make: Rc::new(move |shell| {
                 let items = items(shell).into_iter();
                 items.map(|item| item.map(&run)).collect()
@@ -376,6 +381,7 @@ impl Shell {
         let panel = floating(p)
             .id("menu")
             .role(Role::Menu)
+            .aria_label(open.menu.name.clone())
             .track_scroll(&open.scroll)
             .overflow_y_scroll()
             .flex()
