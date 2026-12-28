@@ -358,13 +358,15 @@ fn whole_percent(share: f64) -> u32 {
     ((share * 100. + 1e-3).floor() as u32).min(99)
 }
 
-/// It rests, and all of it is here: when it goes on, it is prepared from the
-/// beginning. `editing`: files are prepared for that.
-pub fn prepares_anew(job: &Job, editing: bool) -> bool {
+/// It rests, and when it goes on, its bar begins from the beginning: it `was`
+/// being prepared, or all of it is here and it will be. `editing`: files are
+/// prepared for that.
+pub fn prepares_anew(job: &Job, was: bool, editing: bool) -> bool {
     // Other sound than this may be left as it is.
     let changes = job.choice.kind == Kind::Video || job.choice.container == Container::Opus;
     let rests = matches!(job.state, State::Paused | State::Waiting | State::Starting);
-    editing && changes && rests && job.done > 0 && job.total == Some(job.done)
+    let will = editing && changes && job.done > 0 && job.total == Some(job.done);
+    rests && (was || will)
 }
 
 pub fn site(job: &Job) -> String {
@@ -646,13 +648,17 @@ mod tests {
     fn only_what_is_changed_is_prepared_anew() {
         let mut video = job(Kind::Video, Container::Mp4);
         (video.done, video.total, video.state) = (5, Some(5), State::Paused);
-        assert!(prepares_anew(&video, true));
-        assert!(!prepares_anew(&video, false));
+        assert!(prepares_anew(&video, false, true));
+        assert!(!prepares_anew(&video, false, false));
         video.done = 4;
-        assert!(!prepares_anew(&video, true));
+        assert!(!prepares_anew(&video, false, true));
         let mut sound = job(Kind::Audio, Container::Mp3);
         (sound.done, sound.total, sound.state) = (5, Some(5), State::Paused);
-        assert!(!prepares_anew(&sound, true));
+        assert!(!prepares_anew(&sound, false, true));
+        // Whatever is set now, its bar was already on the second way.
+        assert!(prepares_anew(&sound, true, false));
+        sound.state = State::Running;
+        assert!(!prepares_anew(&sound, true, false));
     }
 
     #[test]

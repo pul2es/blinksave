@@ -131,8 +131,7 @@ impl Look {
                 self.bar.aim(job.prepared.unwrap_or_default() as f32);
             }
             // It stays where it was, though all of the download is there.
-            State::Pausing if self.prepares => {}
-            _ if waits && self.anew => {}
+            _ if waits && (self.prepares || self.anew) => {}
             State::Reading | State::Ready | State::Failed(_) => self.bar.restart(),
             State::Waiting | State::Starting if job.done == 0 => self.bar.restart(),
             State::Finishing(_) | State::Saved(_) => self.bar.aim(1.),

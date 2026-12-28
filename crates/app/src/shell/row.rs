@@ -20,7 +20,7 @@ use super::{
     calm::SOON,
     carry::OPEN_HAND,
     controls::{Ticked, checkbox, none_button, ring, row_button, small_button},
-    drag_out::Files,
+    drag_out::{Files, From},
     line::{Line, begun, title},
     look::LEARNS,
     look::Look,
@@ -378,13 +378,9 @@ impl Shell {
                     }),
                 )
             })
-            .when_some(self.file_to_drag(job), |d, held| {
-                d.on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        this.hold_files(held.clone(), e.position, cx);
-                    }),
-                )
+            // One that waits is moved up and down instead.
+            .when(!waits, |d| {
+                d.on_mouse_down(MouseButton::Left, cx.listener(Self::press_files(id)))
             })
             .child(
                 div()
@@ -397,19 +393,51 @@ impl Shell {
             .children(low)
     }
 
-    /// What a drag of this row takes along: a saved file, video or sound.
-    fn file_to_drag(&self, job: &Job) -> Option<Files> {
-        let State::Saved(file) = &job.state else {
-            return None;
+    fn press_files(
+        id: JobId,
+    ) -> impl Fn(&mut Self, &MouseDownEvent, &mut Window, &mut Context<Self>) {
+        move |this, e, _, cx| {
+            if let Some(files) = this.files_to_drag(id) {
+                this.hold_files(files, e.position, cx);
+            }
+        }
+    }
+
+    /// What a drag of this row takes along: a saved file, video or sound, or
+    /// all those of a playlist, in its order.
+    fn files_to_drag(&self, id: JobId) -> Option<Files> {
+        let job = self.jobs.get(&id)?;
+        let rows = match self.is_playlist(id) {
+            true => self.videos_of(id),
+            false => vec![job],
         };
-        let there = !self.is_playlist(job.id) && !self.downloads.missing.contains(&job.id);
-        there.then(|| Files {
-            of: job.id,
-            paths: vec![file.path.clone()],
+        let there = rows.into_iter().filter_map(|job| match &job.state {
+            State::Saved(file) if !self.downloads.missing.contains(&job.id) => {
+                Some(file.path.clone())
+            }
+            _ => None,
+        });
+        let paths: Vec<_> = there.collect();
+        let (sign, frame) = match job.group {
+            Some(_) => ("film-strip", self.video_frame()),
+            None => (sign(job), self.row_frame()),
+        };
+        (!paths.is_empty()).then(|| Files {
+            from: From::Job(id),
+            paths,
             picture: job.thumb.clone(),
-            sign: sign(job),
-            corner: self.row_frame().corner,
+            sign,
+            corner: frame.corner,
         })
+    }
+
+    /// Of a video in a playlist.
+    fn video_frame(&self) -> Frame {
+        if self.tiny() {
+            Frame::SMALL_VIDEO
+        } else {
+            Frame::VIDEO
+        }
     }
 
     fn row_frame(&self) -> Frame {
@@ -554,10 +582,7 @@ impl Shell {
         };
         picture
             .children(label.map(|seconds| length_label(length(seconds), tiny)))
-            .children(match &job.state {
-                State::Saved(_) => self.held_spot(job.id),
-                _ => None,
-            })
+            .children(self.held_spot(From::Job(job.id)))
             .when(playlist, |d| {
                 d.child(slip(6., 4., 0.24)).child(slip(12., 8., 0.14))
             })
@@ -721,13 +746,11 @@ impl Shell {
             _ => (50., 14.),
         };
         let on = !choosing || !self.downloads.unticked.contains(&id);
-        let frame = if tiny {
-            Frame::SMALL_VIDEO
-        } else {
-            Frame::VIDEO
-        };
-        let picture =
-            (!slim).then(|| self.picture(job.thumb.as_deref(), "film-strip", frame, window, cx));
+        let picture = (!slim).then(|| {
+            let (thumb, frame) = (job.thumb.as_deref(), self.video_frame());
+            self.picture(thumb, "film-strip", frame, window, cx)
+                .children(self.held_spot(From::Job(id)))
+        });
         let name: SharedString = title(job).into();
         let line = look.line();
         let ink = if line.bad { p.warning() } else { p.row_small() };
@@ -777,6 +800,7 @@ impl Shell {
                 .ml(px(if tiny { 8. } else { 14. }))
                 .mr(px(-5.))
                 .opacity(f32::from(u8::from(shown.lit)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(button.tab_stop(shown.current))
         });
         self.line_box(in_row("job", id), Key::Job(id), shown)
@@ -794,6 +818,7 @@ impl Shell {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.tick(id, cx)))
             })
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::press_files(id)))
             .children(picture.map(|picture| picture.when(!on, |d| d.opacity(0.5))))
             .child(
                 div()

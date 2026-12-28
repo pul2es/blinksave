@@ -3,10 +3,13 @@
 
 use std::collections::HashSet;
 
-use blinksave_engine::queue::{Job, JobId, State};
+use blinksave_engine::queue::{Job, JobId, State, Step};
 use gpui::{App, Context, SystemNotification, Window};
 
-use super::{Shell, line::progress};
+use super::{
+    Shell,
+    line::{prepares_anew, progress},
+};
 use crate::platform::{Progress, Taskbar, handle_of, is_in_front};
 
 /// The name of the one notification. A new one replaces it.
@@ -56,10 +59,16 @@ impl Shell {
                 continue;
             }
             let weight = videos_of(job);
+            let look = self.downloads.looks.get(&job.id);
+            let was = look.is_some_and(|look| look.prepares);
             let part = match job.state {
+                // As the bar of its row.
+                State::Finishing(Step::Preparing) => job.prepared.unwrap_or_default(),
                 State::Saved(_) | State::Finishing(_) => 1.,
                 // A recording has no end that could be known, and the others wait for the user.
                 State::Live | State::Paused | State::Failed(_) => continue,
+                State::Pausing if was => continue,
+                _ if prepares_anew(job, was, self.editing()) => 0.,
                 _ => f64::from(progress(job)),
             };
             known |= job.total.is_some();

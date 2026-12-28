@@ -47,7 +47,7 @@ pub struct Downloads {
     at_ix: usize,
     pub lead: Lead,
 
-    looks: HashMap<JobId, Look>,
+    pub looks: HashMap<JobId, Look>,
     pub folds: HashMap<JobId, Fold>,
     /// Videos of a playlist that the user does not want.
     pub unticked: HashSet<JobId>,
@@ -657,7 +657,7 @@ impl Shell {
                 look.bar.jump();
                 continue;
             };
-            look.begin_anew(job, prepares_anew(job, editing));
+            look.begin_anew(job, prepares_anew(job, look.prepares, editing));
             if jumps {
                 look.bar.jump();
             } else if let Some(wait) = look.bar.step(track, now) {
@@ -681,7 +681,8 @@ impl Shell {
                 missing,
                 no_tools,
                 editing,
-                prepares: look.anew,
+                // Without the setting it is only saved when it goes on.
+                prepares: look.anew && editing,
             };
             match &job.state {
                 State::Reading | State::Starting | State::Pausing | State::Running
