@@ -93,6 +93,15 @@ impl Shell {
         });
     }
 
+    /// A click on the notification leads to the window.
+    pub(super) fn answer_notifications(window: &Window, cx: &App) {
+        let window = window.window_handle();
+        cx.on_system_notification_response(move |_, cx| {
+            // It fails only when the window is gone.
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        });
+    }
+
     /// Who is in the window needs no notification about it.
     pub(super) fn window_activated(&self, window: &Window, cx: &mut Context<Self>) {
         if window.is_window_active() {

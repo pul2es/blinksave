@@ -161,6 +161,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_window_bounds(window, Self::resized).detach();
+        Self::answer_notifications(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             cx.set_reduce_motion(!animations_enabled());
             this.downloads.look_for_files();
