@@ -99,19 +99,30 @@ fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
     parts.join(DOT)
 }
 
+const AGAIN: &str = "Trying again";
+
 /// None: the state is too young to be told.
 pub fn line(job: &Job, around: &Around) -> Option<Line> {
     let tiny = around.tiny;
     let wide = |text: String| (!tiny).then_some(text);
     let what = || what(job);
+    // The file came whole but wrong, so the bar begins once more. That takes
+    // room, so the speed gives way, and in a tiny row the time.
+    let again = job.refused.is_some();
+    let beside = |text: String| (!tiny && !again).then_some(text);
+    let starting = if again {
+        "Trying again..."
+    } else {
+        "Starting..."
+    };
     Some(match &job.state {
         State::Reading | State::Waiting if around.no_tools => Line::plain("Waiting for the tools"),
         State::Reading if around.slow => Line::plain("Reading the link..."),
-        State::Starting if around.slow => Line::plain("Starting..."),
+        State::Starting if around.slow => Line::plain(starting),
         State::Pausing if around.slow => Line::plain("Pausing..."),
         State::Reading | State::Starting | State::Pausing => return None,
         State::Running if around.videos.is_none() && !begun(job, around.settled) => {
-            return around.slow.then(|| Line::plain("Starting..."));
+            return around.slow.then(|| Line::plain(starting));
         }
         // The choices stand there, or in a small window below it.
         State::Ready if around.slim && around.hidden.is_some() => {
@@ -131,14 +142,17 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
                 time(videos.left, around.speed),
             ]),
             (None, Some(total)) => joined([
+                again.then(|| AGAIN.into()),
                 Some(format!("{}%", percent(job))),
                 wide(size_of(job.done, total)),
-                around.speed.map(speed).and_then(wide),
-                time(Some(total.saturating_sub(job.done) as f64), around.speed),
+                around.speed.map(speed).and_then(beside),
+                time(Some(total.saturating_sub(job.done) as f64), around.speed)
+                    .filter(|_| !(again && tiny)),
             ]),
             (None, None) => joined([
+                again.then(|| AGAIN.into()),
                 Some(format!("{} so far", size(job.done))),
-                around.speed.map(speed).and_then(wide),
+                around.speed.map(speed).and_then(beside),
             ]),
         }),
         State::Paused => Line::plain(joined([
@@ -209,6 +223,9 @@ pub fn video_line(job: &Job, tiny: bool, missing: bool) -> Line {
         State::Ready => {
             let seconds = job.media.as_ref().and_then(|media| media.seconds);
             Line::plain(seconds.map_or_else(String::new, super::words::length))
+        }
+        State::Running | State::Starting if job.refused.is_some() && job.done == 0 => {
+            Line::plain(AGAIN)
         }
         State::Running if job.done == 0 => Line::plain("Starting"),
         State::Running if job.total.is_some() => Line::figures(format!("{}%", percent(job))),

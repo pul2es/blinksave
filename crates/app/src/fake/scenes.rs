@@ -12,7 +12,7 @@ use blinksave_engine::{
     app_update::{AppUpdate, AppUpdateState},
     history::HistoryEntry,
     paths::Paths,
-    queue::{Job, JobId, SavedFile, State, Step},
+    queue::{Job, JobId, Refused, SavedFile, State, Step},
     settings::Settings,
     tools::{Busy, Tool, ToolStatus},
     ytdlp::{Choice, Container, Entry, Kind, Media, Problem, SignIn, SubChoice},
@@ -319,6 +319,15 @@ fn states(world: &mut World) {
     change(world, signed_in, |job| {
         job.sign_in = SignIn::Firefox { profile: None };
     });
+    for (ix, state, done) in [(0, State::Running, 80), (2, State::Starting, 0)] {
+        let again = film(world, ix, state, done);
+        change(world, again, |job| {
+            job.refused = Some(Refused {
+                bytes: 90 * MB,
+                millis: None,
+            });
+        });
+    }
     film(world, 0, State::Waiting, 0);
     film(world, 2, State::Starting, 0);
     // It counts down by itself.
