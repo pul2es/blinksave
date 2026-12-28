@@ -4,6 +4,10 @@ A light Windows app that saves video and sound from links. The interface is writ
 
 It uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org) and [Deno](https://deno.com) as separate programs. The app fetches them from their official releases, checks them and keeps them up to date.
 
+- **Prepare for editing** (off at first): videos are saved as H.264 MP4 with an even frame rate and simple names, for programs such as DaVinci Resolve and After Effects. What fits already is not touched; the rest is converted, which takes longer and makes larger files.
+- **WAV** for sound, 48 kHz and 16 bit.
+- **Drag a saved file** from its card into another program, like a file from a folder.
+
 **In the making:** there is no release yet.
 
 ## Build

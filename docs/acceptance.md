@@ -1,4 +1,6 @@
-# What was tried before 0.1.0
+# What was tried
+
+The first parts are about 0.1.0; [the last one](#020-files-for-editing) is about what 0.2.0 adds.
 
 On one computer: Windows 11 Pro 26200, 64-bit, an NVIDIA graphics card, a fast line. All media are
 open films of the Blender Foundation, and no sign-in was used. The app had its own data folder
@@ -60,7 +62,7 @@ The files of `scripts/release.ps1` with a trial key; installed and removed witho
   concerns only a copy that is started among other downloads.
 - **Cookies during live recordings.** For a live stream that needs the Firefox sign-in, yt-dlp
   gives the cookie to ffmpeg on its command line, which other programs of the same user can read
-  while it records. The settings say so. It was not tried with a real account.
+  while it records. The tooltip of the setting says so. It was not tried with a real account.
 - **Opening saved files.** A harmless script was put into the history as if it had been saved.
   `Open` showed it in its folder and did not run it. Only video, sound and subtitles are opened.
 
@@ -103,9 +105,42 @@ behind.
   does hand one to Windows when the last download ends behind another window. How it looks, its
   icon, and that a click brings the window forward have not been seen.
 - **The progress in the taskbar.** The taskbar hides itself on this computer, so it was not seen.
-- Sign-in with Firefox, videos with an age limit, and recordings of real live streams.
+- Videos with an age limit, and recordings of real live streams. The Firefox sign-in was tried by hand
+  with one video (0.1.1).
 - Dragging rows past the edge of the list with a real mouse.
 - Windows 10, other graphics cards, more than one screen, and a slow line.
 - A screen reader.
 - The question of the uninstaller whether to keep the settings and the history.
 - An update from GitHub itself, as there is no release yet.
+
+## 0.2.0: files for editing
+
+The release build on the same computer, on a desktop of its own that nobody sees, driven by posted
+messages. Every saved file was looked at with ffprobe and decoded whole.
+
+| Tried | Outcome |
+|---|---|
+| 9 open films from YouTube, Wikimedia Commons and PeerTube: VP9, AV1, H.264, up to 2160p and 60 fps, one upright | H.264 8 bit, even frame rate, nothing missing. Two that needed nothing were not touched |
+| 16 made files: variable frame rate, HEVC, ProRes, HDR (PQ and HLG), MKV, TS, late picture, no sound | The same. Flash and beep stayed together within a frame |
+| Damaged AV1, HEVC and ProRes | Saved as downloaded, with the reason in a tooltip |
+| Skip, pause, remove and undo, closing the app, killing it, all while preparing | No download was lost, and no ffmpeg was left |
+| Time | A 464 s film in 1080p took 41 s with an NVIDIA card; the time left was right within about 1 s |
+| WAV from M4A and Opus | 48 kHz, 16 bit |
+| Drags of a video, a WAV, a playlist and an entry of the history to a drop target made for this | Dropped as copies with the right paths |
+| The same 14 links in 0.1.1 and 0.2.0, setting off | The same names and words. 11 of 13 files had the same bytes, the other two the same streams |
+| 25 closes | The process ended each time, in 1.2 s at most |
+
+Limits:
+
+- Prepared files are often 2 to 4 times as large as the download; the menu shows the download.
+- A film being prepared keeps its place among the downloads that run together, and a second
+  recording waits until the first is prepared.
+- Interlaced film stays interlaced, and subtitles inside a file are dropped.
+- Damaged H.264 is copied as it is, and nothing is said of it.
+- Dolby Vision without a normal picture beneath is saved as downloaded.
+- 0.1.1 cannot show downloads and history entries in WAV. They are back in 0.2.0.
+- In trials under heavy load the process ended late in a few of some 230 closes. The app itself was done by
+  then, and the cause is not known.
+
+Not tried: opening the files in DaVinci Resolve or After Effects, dragging with a real mouse or into
+these programs or Explorer, encoders of Intel and AMD, a real HDR film, a disk that is full.
