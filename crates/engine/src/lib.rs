@@ -1,6 +1,7 @@
 //! The engine of Blinksave: it downloads, keeps the queue and updates the tools. It draws nothing.
 
 pub mod api;
+pub mod app_update;
 pub mod engine;
 mod files;
 pub mod firefox;
