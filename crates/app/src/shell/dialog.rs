@@ -116,6 +116,7 @@ impl Shell {
             .id("question-card")
             .role(Role::AlertDialog)
             .aria_label(question.title.clone())
+            .aria_description(question.text.clone())
             .w(px(440.))
             .max_w_full()
             .max_h_full()
@@ -132,8 +133,23 @@ impl Shell {
                 }))
             })
             .child(heading(question.title.clone()).flex_none())
-            .child(paragraph(p, question.text.clone()).flex_none().pt(px(8.)))
+            .child(
+                paragraph(p, question.text.clone())
+                    .id("question-text")
+                    .role(Role::Label)
+                    .aria_value(question.text.clone())
+                    .flex_none()
+                    .pt(px(8.)),
+            )
             .child(buttons);
+        // The keyboard comes to the card, so that its text is read out.
+        let card = if stage.live {
+            card.on_key_down(cx.listener(Self::question_key))
+                .focus_trap("question-keys", &open.focus)
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
         let place = div().max_w_full().max_h_full().flex().child(card);
         let ground = div()
             .id("question")
@@ -146,15 +162,6 @@ impl Shell {
             .bg(black().opacity(0.4 * stage.shown))
             .occlude()
             .child(stage.slide(place, point(px(0.), px(-6.))));
-        if !stage.live {
-            return Some(stage.picture(ground));
-        }
-        Some(
-            ground
-                .track_focus(&open.focus)
-                .on_key_down(cx.listener(Self::question_key))
-                .focus_trap("question-keys", &open.focus)
-                .into_any_element(),
-        )
+        Some(stage.picture(ground))
     }
 }
