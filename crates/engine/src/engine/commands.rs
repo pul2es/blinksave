@@ -67,9 +67,11 @@ impl Core {
             Command::Set(settings) => self.set(settings),
             Command::CheckTools => self.with_tools(|tools| drop(tools.check(Why::Asked))),
             Command::RepairTools => self.with_tools(|tools| drop(tools.repair())),
-            // The updater of the app has a thread of its own and answers with `Update::App`. This
-            // is where it is woken.
-            Command::CheckApp => {}
+            Command::CheckApp => {
+                if let Some(updater) = &self.updater {
+                    updater.ask();
+                }
+            }
             Command::TryNightly(id) => self.try_nightly(id),
             Command::History(command) => self.history_command(command),
             // Taken by `run`.
@@ -325,6 +327,9 @@ impl Core {
         let settings = self.settings.get().clone();
         self.tools.set_channel(settings.channel);
         self.tools.set_automatic(settings.tool_updates);
+        if let Some(updater) = &self.updater {
+            updater.set_automatic(settings.app_updates);
+        }
         self.look_for_firefox();
         self.outbox.send(Update::Settings(settings));
     }

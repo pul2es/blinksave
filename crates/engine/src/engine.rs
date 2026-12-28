@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_channel::{Receiver, Sender};
 
 use crate::api::{Backend, Command, FirefoxStatus, Note, Update};
+use crate::app_update::{AppUpdateState, AppUpdater};
 use crate::files::{self, Task};
 use crate::firefox;
 use crate::history::{History, HistoryEntry};
@@ -55,15 +56,19 @@ pub struct Options {
     /// The folders to look for Firefox in, see `firefox::places`.
     pub firefox: Vec<PathBuf>,
     pub limits: Limits,
+    /// Looks for new versions of the app. Without one `CheckApp` does nothing.
+    pub updater: Option<Arc<AppUpdater>>,
 }
 
 impl Engine {
-    pub fn start(paths: Paths, sources: Sources) -> Engine {
+    /// The window keeps the updater too, for the restart into a new version.
+    pub fn start(paths: Paths, sources: Sources, updater: Arc<AppUpdater>) -> Engine {
         Engine::with(Options {
             paths,
             sources,
             firefox: firefox::places(),
             limits: Limits::default(),
+            updater: Some(updater),
         })
     }
 
@@ -102,6 +107,7 @@ enum Msg {
     Command(Command),
     News(JobId, News),
     Tools(ToolEvent),
+    App(AppUpdateState),
     /// The tools were looked at because of this job, and it can go on or not.
     Looked {
         job: JobId,
@@ -173,6 +179,7 @@ struct Core {
     queue: Queue,
     history: History,
     tools: Arc<Tools>,
+    updater: Option<Arc<AppUpdater>>,
     thumbs: Option<Thumbs>,
     files: mpsc::Sender<Task>,
     runs: HashMap<JobId, Run>,
@@ -205,6 +212,7 @@ impl Core {
             sources,
             firefox: firefox_places,
             limits,
+            updater,
         } = options;
         let (settings, _) = SettingsFile::open(&paths.roaming);
         let (queue, opened) = Queue::open(&paths.roaming);
@@ -245,6 +253,7 @@ impl Core {
             queue,
             history,
             tools,
+            updater,
             thumbs,
             files,
             runs: HashMap::new(),
@@ -272,6 +281,12 @@ impl Core {
         self.tools.set_automatic(settings.tool_updates);
         // If the thread cannot start, `CheckTools` still works.
         let _ = self.tools.keep_current();
+        if let Some(updater) = &self.updater {
+            let inbox = self.inbox.clone();
+            let tell = move |state| drop(inbox.send(Msg::App(state)));
+            // Without its thread the app stays as it is, and everything else works.
+            let _ = updater.keep_current(settings.app_updates, tell);
+        }
 
         self.sweep(opened);
         self.show_queue();
@@ -339,6 +354,7 @@ impl Core {
             Msg::Command(command) => self.command(command),
             Msg::News(id, news) => self.news(id, news),
             Msg::Tools(ToolEvent::Status(status)) => self.outbox.send(Update::Tools(status)),
+            Msg::App(state) => self.outbox.send(Update::App(state)),
             Msg::Tools(ToolEvent::NewSet) => self.no_tools = None,
             Msg::Looked { job, newer } => self.looked(job, newer),
             Msg::Thumb(id, path) => self.change(id, |job| job.thumb = Some(path)),
@@ -423,6 +439,9 @@ impl Core {
         let started = Instant::now();
         self.closing = true;
         self.tools.close();
+        if let Some(updater) = &self.updater {
+            updater.close();
+        }
         if let Some(thumbs) = &self.thumbs {
             thumbs.close();
         }

@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::Receiver;
 use blinksave_engine::api::{Backend, Command, Note, Update};
+use blinksave_engine::app_update::{AppUpdateState, AppUpdater, Setup};
 use blinksave_engine::engine::{Engine, Limits, Options};
+use blinksave_engine::net::Net;
 use blinksave_engine::paths::Paths;
 use blinksave_engine::place::place;
 use blinksave_engine::queue::{Job, JobId, SavedFile, State, Step};
@@ -31,6 +34,7 @@ struct Trial {
     progress: HashMap<JobId, Vec<(u64, Option<u64>)>>,
     notes: Vec<Note>,
     history: usize,
+    app: Vec<AppUpdateState>,
 }
 
 impl Trial {
@@ -60,7 +64,12 @@ impl Trial {
             fs::create_dir_all(&profile).unwrap();
             fs::write(profile.join("cookies.sqlite"), "").unwrap();
         }
-        let mut all = json!({"folder": dir.join("saved"), "start_at_once": true, "at_once": 5});
+        let mut all = json!({
+            "folder": dir.join("saved"),
+            "start_at_once": true,
+            "at_once": 5,
+            "app_updates": false,
+        });
         let settings = settings.as_object().unwrap().clone();
         all.as_object_mut().unwrap().extend(settings);
         fs::create_dir_all(dir.join("roaming")).unwrap();
@@ -76,6 +85,7 @@ impl Trial {
             progress: HashMap::new(),
             notes: Vec::new(),
             history: 0,
+            app: Vec::new(),
         }
     }
 
@@ -118,6 +128,7 @@ impl Trial {
                 Update::Gone(id) => drop(self.jobs.remove(&id)),
                 Update::Order(order) => self.order = order,
                 Update::Note(note) => self.notes.push(note),
+                Update::App(state) => self.app.push(state),
                 Update::History(entries) => self.history = entries.len(),
                 _ => {}
             }
@@ -193,16 +204,23 @@ impl Drop for Trial {
 }
 
 fn start(dir: &Path) -> Engine {
+    let paths = Paths {
+        roaming: dir.join("roaming"),
+        local: dir.join("local"),
+    };
+    let setup = Setup {
+        releases: "http://127.0.0.1:9".into(),
+        ..Setup::default()
+    };
+    let updater = AppUpdater::with(&paths, Arc::new(Net::new()), setup);
     Engine::with(Options {
-        paths: Paths {
-            roaming: dir.join("roaming"),
-            local: dir.join("local"),
-        },
+        paths,
         sources: Sources {
             github: "http://127.0.0.1:9".into(),
         },
         firefox: vec![dir.join("firefox")],
         limits: Limits::default(),
+        updater: Some(Arc::new(updater)),
     })
 }
 
@@ -462,6 +480,21 @@ fn a_playlist_is_one_row_with_many_jobs() {
     trial.shut_down();
     assert_eq!(trial.saved_files().len(), 3);
     assert!(trial.stored_jobs().is_empty());
+}
+
+#[test]
+fn the_app_looks_for_its_update_when_it_may() {
+    let mut trial = Trial::new("app-on", false, json!({"app_updates": true}));
+    trial.until(|trial| !trial.app.is_empty());
+
+    let mut trial = Trial::new("app-off", false, json!({}));
+    // Nothing comes by itself until everything else has.
+    let job = trial.add("http://site.test/two/a");
+    trial.until_saved(job);
+    assert_eq!(trial.app, []);
+    trial.send(Command::CheckApp);
+    trial.until(|trial| !trial.app.is_empty());
+    assert!(matches!(trial.app[..], [AppUpdateState::Failed(_)]));
 }
 
 #[test]

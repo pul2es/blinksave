@@ -28,6 +28,7 @@ fn main() -> ExitCode {
         sources: Sources::default(),
         firefox: Vec::new(),
         limits: Limits::default(),
+        updater: None,
     });
     let updates = engine.updates();
 
