@@ -74,7 +74,26 @@ pub enum Update {
     App(AppUpdateState),
     Firefox(FirefoxStatus),
     Settings(Settings),
+    /// The file of the settings was held by another program at the start and could be read now. The
+    /// window takes all of it, or it would write its defaults over what the user has set.
+    SettingsRead(Settings),
+    /// The answer to `HistoryCommand::DeleteFile`, one for each.
+    FileDeleted {
+        /// As in `HistoryEntry::id`.
+        id: u64,
+        outcome: Deleted,
+    },
     Note(Note),
+}
+
+/// What became of a saved file. The entry leaves the history unless it is `Not`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deleted {
+    InBin,
+    /// There is no Recycle Bin at its place, and the user has agreed.
+    ForGood,
+    /// A short reason, such as "another program is using it".
+    Not(String),
 }
 
 /// Something to tell the user once.
@@ -86,6 +105,9 @@ pub enum Note {
     NotALink,
     /// The queue file was damaged. An older one was used, or a part could not be read.
     QueueRecovered,
+    /// The queue, the history or the settings could not be written for a while, such as on a full
+    /// disk. It comes again only if all was well in between.
+    NotWritten,
     /// So many downloads have ended, and nothing is left to do.
     AllDone(usize),
 }
