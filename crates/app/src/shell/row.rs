@@ -798,6 +798,7 @@ impl Shell {
         let frame = if tiny { Frame::SMALL } else { Frame::LARGE };
         let line = tools.line(tiny);
         let name = match slim {
+            true if self.stacks() => "Tools",
             true => "Download tools",
             false => "Getting the download tools",
         };
