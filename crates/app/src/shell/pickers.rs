@@ -177,9 +177,13 @@ impl Shell {
                 picks.push(self.chip("format", "Format", id, format, format_menu, cx));
             }
         } else {
+            let spoken = match video && self.editing() {
+                true => "Quality",
+                false => "Quality and format",
+            };
             picks.push(self.chip(
                 "all",
-                "Quality and format",
+                spoken,
                 id,
                 self.whole_label(job),
                 if room == Room::All {
@@ -210,7 +214,7 @@ impl Shell {
         let open = self.menu_open(&key);
         let button = list_button(key.clone(), spoken, label, Size::Row, open, &self.palette);
         // A long name of a language gives way to the button beside it.
-        self.opens_menu(button, key, move || menu(id), cx)
+        self.opens_menu(button, key, move || menu(id).named(spoken), cx)
             .when(name == "subtitles", |d| d.flex_shrink(1.).min_w_0())
             .into_any_element()
     }

@@ -5,8 +5,10 @@ use std::collections::{HashMap, HashSet};
 use crate::queue::{Job, JobId, Queue, SavedFile, State};
 use crate::ytdlp::{Media, SignIn};
 
-/// What one video counts in the bar of its playlist.
+/// What one video counts in the bar of its playlist, and what its download counts of that. The
+/// rest is for the last steps, so the bar is full only when every file is saved.
 const SHARE: u64 = 1000;
+const DOWNLOAD: u64 = 900;
 
 /// The videos of a header, or none for an ordinary job.
 pub(super) fn videos(queue: &Queue, header: JobId) -> Vec<JobId> {
@@ -116,7 +118,7 @@ fn share(job: &Job) -> u64 {
     match (&job.state, job.total) {
         (State::Saved(_), _) => SHARE,
         (_, Some(total)) if total > 0 => {
-            (job.done.min(total) as u128 * u128::from(SHARE) / u128::from(total)) as u64
+            (job.done.min(total) as u128 * u128::from(DOWNLOAD) / u128::from(total)) as u64
         }
         _ => 0,
     }
@@ -191,4 +193,39 @@ pub(super) fn share_sign_in(queue: &mut Queue, header: JobId, sign_in: &SignIn) 
         queue.edit(*id, |job| job.sign_in = sign_in.clone());
     }
     waiting
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::Step;
+    use crate::ytdlp::{Choice, Container, Kind};
+
+    #[test]
+    fn a_video_is_whole_only_when_it_is_saved() {
+        let choice = Choice {
+            kind: Kind::Video,
+            height: None,
+            container: Container::Mp4,
+            subs: Vec::new(),
+        };
+        let mut job = Job::new(JobId(1), "https://a.example/1".into(), choice, "C:/".into());
+        (job.done, job.total, job.state) = (70, Some(70), State::Running);
+        let whole = share(&job);
+        assert!(whole < SHARE);
+        // It must not fall while it is prepared, nor when that is paused.
+        job.state = State::Finishing(Step::Preparing);
+        job.prepared = Some(0.5);
+        assert_eq!(share(&job), whole);
+        (job.state, job.prepared) = (State::Paused, None);
+        assert_eq!(share(&job), whole);
+        job.state = State::Saved(SavedFile {
+            path: "C:/a.mp4".into(),
+            bytes: 70,
+            without_subs: false,
+            height: None,
+            unprepared: None,
+        });
+        assert_eq!(share(&job), SHARE);
+    }
 }

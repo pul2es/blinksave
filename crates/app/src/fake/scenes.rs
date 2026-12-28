@@ -34,10 +34,7 @@ pub const SCENES: &[(&str, &str)] = &[
     ("playlist-failed", "one of which some videos failed"),
     ("playlist-500", "one with 500 videos"),
     ("prepare", "each state of preparing for editing"),
-    (
-        "prepare-moves",
-        "two that are prepared, one after its download",
-    ),
+    ("prepare-moves", "some that are prepared, also a recording"),
     (
         "prepare-playlist",
         "playlists that are prepared for editing",
@@ -162,8 +159,15 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
             for (ix, state, done) in [
                 (1, State::Running, 525),
                 (2, State::Finishing(Step::Preparing), FILMS[2].3),
+                (5, State::Live, 84),
             ] {
                 let id = film(world, ix, state, done);
+                change(world, id, |job| {
+                    if let Some(media) = job.media.as_mut().filter(|_| ix == 5) {
+                        (media.live, media.seconds) = (true, None);
+                        job.total = None;
+                    }
+                });
                 release(world, id);
             }
         }
@@ -480,6 +484,16 @@ fn prepare(world: &mut World) {
     change(world, skipped, |job| job.choice.height = Some(2160));
     let failed = unprepared("Coffee Run", Container::Mkv, FILMS[9].3, no_room());
     film(world, 9, failed, FILMS[9].3);
+    let mut both = unprepared("Glass Half", Container::Mkv, FILMS[8].3, no_room());
+    if let State::Saved(file) = &mut both {
+        file.without_subs = true;
+    }
+    film(world, 8, both, FILMS[8].3);
+    let sound = film(world, 11, State::Paused, FILMS[11].3);
+    change(world, sound, |job| {
+        job.choice.kind = Kind::Audio;
+        job.choice.container = Container::Mp3;
+    });
 }
 
 fn prepare_playlists(world: &mut World) {

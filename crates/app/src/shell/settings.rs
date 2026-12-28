@@ -7,10 +7,11 @@ use blinksave_engine::{
     ytdlp::Container,
 };
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, PathPromptOptions, Pixels, Role,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window,
-    anchored, deferred, div, point, prelude::FluentBuilder as _, rgb,
+    Anchor, AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
+    PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point,
+    prelude::FluentBuilder as _, rgb,
 };
 
 use super::{
@@ -571,12 +572,17 @@ impl Shell {
             Some(whole) => {
                 let keys = focus.contains_focused(window, cx) && window.last_input_was_keyboard();
                 let card = keys.then(|| {
-                    let card = div().pt(px(6.)).child(long_card(whole.clone(), p, window));
+                    // It must not hide the control.
+                    let (anchor, spot) = match under {
+                        true => (Anchor::BottomLeft, div().top_0()),
+                        false => (Anchor::TopLeft, div().bottom_0()),
+                    };
+                    let card = div().py(px(6.)).child(long_card(whole.clone(), p, window));
                     let card = anchored()
+                        .anchor(anchor)
                         .snap_to_window_with_margin(gpui::px(8.))
                         .child(card);
-                    let below = div().absolute().left_0().bottom_0().size_0();
-                    below.child(deferred(card))
+                    spot.absolute().left_0().size_0().child(deferred(card))
                 });
                 words
                     .relative()

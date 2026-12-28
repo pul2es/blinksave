@@ -33,6 +33,8 @@ const PREPARING: f64 = 120.;
 
 /// How far the header of a playlist is, is told in such parts of a video.
 const SHARE: u64 = 1000;
+/// And how far one is whose download is whole.
+const DOWNLOAD: u64 = 900;
 
 pub struct FakeBackend {
     commands: Sender<Command>,
@@ -643,7 +645,7 @@ fn together(videos: &[&Job]) -> State {
 fn share(video: &Job) -> u64 {
     match (&video.state, video.total) {
         (State::Saved(_), _) => SHARE,
-        (_, Some(total)) if total > 0 => video.done * SHARE / total,
+        (_, Some(total)) if total > 0 => video.done * DOWNLOAD / total,
         _ => 0,
     }
 }

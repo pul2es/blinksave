@@ -107,7 +107,7 @@ pub struct Around {
     pub no_tools: bool,
     /// Files are prepared for editing.
     pub editing: bool,
-    /// It has come whole, and was being prepared before it was paused.
+    /// It is paused, and only its preparing is left.
     pub prepares: bool,
 }
 
@@ -248,11 +248,17 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
                 // Those of a playlist can differ.
                 let what = what.filter(|_| around.videos.is_none());
                 let words = unprepared(job, file, around.videos.as_ref(), tiny);
+                let mut whole = why_unprepared(job, file, why);
+                let rest = joined([what, Some(size(file.bytes))]);
+                // With the subtitles it is so long that the end can be cut.
+                if around.narrow || file.without_subs {
+                    whole = format!("{whole}\n{rest}");
+                }
                 let words = match around.narrow {
                     true => words,
-                    false => joined([Some(words), what, Some(size(file.bytes))]),
+                    false => joined([Some(words), Some(rest)]),
                 };
-                return Some(Line::checked(words).but_whole(why_unprepared(job, file, why)));
+                return Some(Line::checked(words).but_whole(whole));
             }
             Line::checked(if file.without_subs {
                 let words = Some("Saved without subtitles".into());
@@ -352,9 +358,13 @@ fn whole_percent(share: f64) -> u32 {
     ((share * 100. + 1e-3).floor() as u32).min(99)
 }
 
-/// All of it is here, so only the last steps are left.
-pub fn came_whole(job: &Job) -> bool {
-    job.done > 0 && job.total == Some(job.done)
+/// It rests, and all of it is here: when it goes on, it is prepared from the
+/// beginning. `editing`: files are prepared for that.
+pub fn prepares_anew(job: &Job, editing: bool) -> bool {
+    // Other sound than this may be left as it is.
+    let changes = job.choice.kind == Kind::Video || job.choice.container == Container::Opus;
+    let rests = matches!(job.state, State::Paused | State::Waiting | State::Starting);
+    editing && changes && rests && job.done > 0 && job.total == Some(job.done)
 }
 
 pub fn site(job: &Job) -> String {
@@ -633,6 +643,19 @@ mod tests {
     }
 
     #[test]
+    fn only_what_is_changed_is_prepared_anew() {
+        let mut video = job(Kind::Video, Container::Mp4);
+        (video.done, video.total, video.state) = (5, Some(5), State::Paused);
+        assert!(prepares_anew(&video, true));
+        assert!(!prepares_anew(&video, false));
+        video.done = 4;
+        assert!(!prepares_anew(&video, true));
+        let mut sound = job(Kind::Audio, Container::Mp3);
+        (sound.done, sound.total, sound.state) = (5, Some(5), State::Paused);
+        assert!(!prepares_anew(&sound, true));
+    }
+
+    #[test]
     fn a_file_that_is_not_prepared_says_so_and_why() {
         let mut video = job(Kind::Video, Container::Mp4);
         let file = |ending: &str, why| SavedFile {
@@ -648,6 +671,12 @@ mod tests {
         assert_eq!(said.text, words);
         let why = "Not prepared for editing: it was skipped";
         assert_eq!(said.whole.as_deref(), Some(why));
+        let narrow = Around {
+            narrow: true,
+            ..Around::default()
+        };
+        let whole = line(&video, &narrow).unwrap().whole.unwrap();
+        assert!(whole.ends_with("2160p WebM  ·  1.9 GB"));
 
         // A recording of which only the sound was wanted.
         let mut sound = job(Kind::Audio, Container::Wav);

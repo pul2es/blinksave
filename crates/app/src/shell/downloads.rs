@@ -24,7 +24,7 @@ use super::{
     carry::{Hold, Landing},
     first_start::FirstStart,
     lead::Lead,
-    line::{Around, came_whole, line, video_line},
+    line::{Around, line, prepares_anew, video_line},
     look::{Look, TOLD_AFTER},
     parts::{Way, bar_beside},
     places::{Fold, Key, Leaving, Places, Row, Slot, part, stack},
@@ -657,6 +657,7 @@ impl Shell {
                 look.bar.jump();
                 continue;
             };
+            look.begin_anew(job, prepares_anew(job, editing));
             if jumps {
                 look.bar.jump();
             } else if let Some(wait) = look.bar.step(track, now) {
@@ -680,7 +681,7 @@ impl Shell {
                 missing,
                 no_tools,
                 editing,
-                prepares: look.prepares || editing && came_whole(job),
+                prepares: look.anew,
             };
             match &job.state {
                 State::Reading | State::Starting | State::Pausing | State::Running

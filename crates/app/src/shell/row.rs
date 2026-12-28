@@ -604,7 +604,7 @@ impl Shell {
             return button
                 .aria_label(act.spoken())
                 .aria_description(says)
-                .tooltip(tip(p, says, ""))
+                .tooltip(tip(p, says, act.key()))
                 .tab_stop(shown.current)
                 .on_click(run)
                 .into_any_element();
@@ -627,6 +627,7 @@ impl Shell {
     ) -> Option<Fill> {
         let shown = look.bar.shown();
         match &job.state {
+            _ if look.anew => Some(Fill::Nothing),
             State::Finishing(step) if job.is_live() && *step != Step::Preparing => None,
             State::Starting | State::Running if shown == 0. && !begun(job, look.settled(now)) => {
                 Some(Fill::Nothing)
@@ -900,7 +901,8 @@ fn number(count: usize) -> Div {
     div().ml(px(6.5)).child(count.to_string())
 }
 
-/// How a row goes from its last step to saved: when the check comes, the
+/// How a row goes from its last step to saved, and how a recording gets a bar
+/// before that: when the check comes, the
 /// words of now, how much of the bar is left and how far the text is from the
 /// middle.
 fn finishing(
@@ -912,6 +914,15 @@ fn finishing(
 ) -> (Option<Instant>, Line, f32, f32) {
     let saved = look.saved.as_ref().filter(|_| !cx.reduce_motion());
     let Some((since, before)) = saved else {
+        if let Some(since) = look.gets_bar.filter(|_| !cx.reduce_motion()) {
+            let t = part(Some(since), TO_MIDDLE, now);
+            if t < 1. {
+                window.request_animation_frame();
+            }
+            let t = ease_out_quint()(t);
+            // The bar has its room from the first frame.
+            return (None, look.line(), t.max(0.001), HALF_BAR * (1. - t));
+        }
         let bar = f32::from(u8::from(!matches!(job.state, State::Saved(_))));
         return (None, look.line(), bar, 0.);
     };
