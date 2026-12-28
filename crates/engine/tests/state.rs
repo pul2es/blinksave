@@ -48,6 +48,7 @@ fn saved() -> State {
         path: PathBuf::from("C:\\Videos\\v.mp4"),
         bytes: 7,
         without_subs: false,
+        height: Some(1080),
     })
 }
 
@@ -63,6 +64,7 @@ fn entry(title: &str) -> HistoryEntry {
             path: PathBuf::from("C:\\Videos\\v.mp4"),
             bytes: 7,
             without_subs: false,
+            height: Some(1080),
         },
         when: SystemTime::now(),
         thumbnail: None,

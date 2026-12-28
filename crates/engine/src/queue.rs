@@ -60,6 +60,10 @@ pub struct SavedFile {
     /// Chosen subtitles are missing, because the site refused them.
     #[serde(default)]
     pub without_subs: bool,
+    /// Of the picture in it, by the usual name: 1080 also for a wide film of 1920x804. None: it is
+    /// sound only, or not known.
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 /// One link: a video, or the header of a playlist, whose videos are jobs with its id as `group`.

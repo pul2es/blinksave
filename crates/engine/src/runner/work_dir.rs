@@ -72,6 +72,7 @@ impl Finished {
             path: placing.to,
             bytes: placing.bytes,
             without_subs: placing.without_subs,
+            height: None,
         })
     }
 

@@ -109,6 +109,9 @@ pub struct ToolStatus {
     pub tool: Tool,
     /// None: it is missing.
     pub version: Option<String>,
+    /// What is to be downloaded for it, told before the download begins. None: nothing, or the
+    /// server does not tell.
+    pub size: Option<u64>,
     /// The last check that worked.
     pub checked: Option<SystemTime>,
     pub busy: Option<Busy>,
@@ -118,11 +121,14 @@ pub struct ToolStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Busy {
+    /// It is fetched as soon as the tools before it are done.
+    Waiting,
     Fetching {
         done: u64,
         total: Option<u64>,
     },
-    /// Unpacked and started for the first time.
+    Unpacking,
+    /// Started for the first time, which an antivirus can make long.
     Installing,
 }
 
@@ -485,6 +491,7 @@ impl Tools {
             ToolStatus {
                 tool: now.tool,
                 version: name.map(|name| install::version_of(name).into()),
+                size: None,
                 checked: version.checked(),
                 busy: now.busy,
                 problem: now.problem.clone().or_else(|| state.problem.clone()),

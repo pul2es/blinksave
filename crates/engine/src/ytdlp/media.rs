@@ -24,8 +24,14 @@ pub struct Media {
     /// Not written to disk, because the address can be signed.
     #[serde(skip_serializing)]
     pub thumbnail: Option<String>,
-    /// The short sides on offer, the largest first, each with the likely size of the whole file.
+    /// The heights on offer by their usual names, the largest first, each with the likely size of
+    /// the whole file. A wide film of 1920x804 is 1080 here, as an upright one of 1080x1920 is.
     pub heights: Vec<(u32, Option<u64>)>,
+    /// Those of `heights` that do not come as MP4 when MP4 is chosen, with the ending they get, such
+    /// as (2160, "mkv").
+    pub other_endings: Vec<(u32, String)>,
+    /// What is spoken in it, if the site tells. Such as "en", see `language_name`.
+    pub language: Option<String>,
     pub subs: Vec<SubChoice>,
     pub entries: Vec<Entry>,
     /// The address names a playlist too, but only its video was read.
@@ -94,6 +100,8 @@ struct Raw {
     #[serde(deserialize_with = "loose")]
     is_live: Option<bool>,
     #[serde(deserialize_with = "loose")]
+    language: Option<String>,
+    #[serde(deserialize_with = "loose")]
     thumbnail: Option<String>,
     thumbnails: Option<Vec<RawThumbnail>>,
     formats: Option<Vec<RawFormat>>,
@@ -118,6 +126,11 @@ struct RawFormat {
     width: Option<f64>,
     #[serde(default, deserialize_with = "loose")]
     height: Option<f64>,
+    #[serde(default, deserialize_with = "loose")]
+    language: Option<String>,
+    /// 10 for the sound the video was made with, less for others.
+    #[serde(default, deserialize_with = "loose")]
+    language_preference: Option<f64>,
     /// Can also be "maybe".
     has_drm: Option<Value>,
     #[serde(flatten)]
@@ -152,6 +165,8 @@ impl From<Raw> for Media {
             live: raw.is_live == Some(true),
             thumbnail: picture(raw.thumbnail, raw.thumbnails),
             heights: heights(raw.formats.as_deref().unwrap_or_default()),
+            other_endings: Vec::new(),
+            language: language(raw.language, raw.formats.as_deref().unwrap_or_default()),
             subs: subs(raw.subtitles, raw.automatic_captions),
             in_playlist: !is_list && raw.original_url.is_some_and(|url| names_playlist(&url)),
             entries: entries(found),
@@ -273,6 +288,16 @@ fn seconds(duration: Option<f64>) -> Option<u64> {
     duration
         .filter(|seconds| *seconds >= 0.0)
         .map(|seconds| seconds.round() as u64)
+}
+
+/// A video with several sound tracks names the one it was made with.
+fn language(of_video: Option<String>, formats: &[RawFormat]) -> Option<String> {
+    let original = formats
+        .iter()
+        .filter(|format| format.language_preference >= Some(10.0))
+        .find_map(|format| format.language.clone());
+    let plain = |code: &String| !code.is_empty() && code.len() <= LONGEST_TEXT;
+    original.or(of_video).filter(plain)
 }
 
 /// yt-dlp puts the best picture last.

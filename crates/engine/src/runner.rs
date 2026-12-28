@@ -613,6 +613,7 @@ impl Run<'_> {
             path,
             bytes,
             without_subs,
+            height: None,
         }))
     }
 
