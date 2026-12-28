@@ -276,17 +276,23 @@ impl Shell {
 fn shorter(text: &SharedString, fits: impl Fn(&str) -> bool) -> SharedString {
     /// With less of it one would not know which it is.
     const LEAST: usize = 8;
+    /// More than ever fits, so that a huge title is not measured for long.
+    const MOST: usize = 120;
     let quotes = text.find('“').zip(text.rfind('”'));
     let Some((from, to)) = quotes.filter(|(from, to)| from < to && !fits(text)) else {
         return text.clone();
     };
     let from = from + '“'.len_utf8();
-    let title: Vec<char> = text[from..to].trim_end_matches('…').chars().collect();
+    let title: Vec<char> = text[from..to].chars().take(MOST).collect();
     let cut = |keep: usize| {
         let title: String = title[..keep].iter().collect();
         format!("{}{}…{}", &text[..from], title.trim_end(), &text[to..])
     };
     let mut cuts = (LEAST..title.len()).rev().map(cut);
-    cuts.find(|cut| fits(cut))
+    let fitting = cuts.find(|cut| fits(cut));
+    // What is still too long takes several lines.
+    let shortest = || (title.len() > LEAST).then(|| cut(LEAST));
+    fitting
+        .or_else(shortest)
         .map_or_else(|| text.clone(), Into::into)
 }

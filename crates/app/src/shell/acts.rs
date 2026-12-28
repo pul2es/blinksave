@@ -136,12 +136,7 @@ impl Shell {
             this.downloads.forget_choices(&this.jobs);
         });
         let title = title(job);
-        let mut short: String = title.chars().take(32).collect();
-        if short.len() < title.len() {
-            short.truncate(short.trim_end().len());
-            short.push('…');
-        }
-        self.show_toast(format!("“{short}” removed"), Some(undo), cx);
+        self.show_toast(format!("“{title}” removed"), Some(undo), cx);
         // After the toast before it has let go of its own.
         self.downloads.keep_choices(id);
     }

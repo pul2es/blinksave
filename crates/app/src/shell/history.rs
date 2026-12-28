@@ -266,7 +266,7 @@ impl Shell {
                 self.show_tab(Tab::Downloads, true, window, cx);
             }
             Do::Remove => {
-                let text = format!("{} removed", quoted(&entry.title));
+                let text = format!("“{}” removed", entry.title);
                 let undo = Action::undo(move |this, window, cx| {
                     this.send(Command::History(HistoryCommand::UndoRemove(id)));
                     this.show_tab(Tab::History, false, window, cx);
@@ -279,7 +279,7 @@ impl Shell {
             Do::Delete => {
                 let deleting = &self.history_page.deleting;
                 if !deleting.iter().any(|other| other.id == id) {
-                    let title = quoted(&entry.title);
+                    let title = format!("“{}”", entry.title);
                     self.leave_row(id, window, cx);
                     self.history_page
                         .deleting
@@ -892,14 +892,4 @@ fn history_menu(id: u64) -> Menu {
         move |shell, what, window, cx| shell.do_with_entry(id, what, window, cx),
     )
     .right()
-}
-
-/// A title for a message, not too long for it.
-fn quoted(title: &str) -> String {
-    const MOST: usize = 32;
-    if title.chars().count() <= MOST {
-        return format!("“{title}”");
-    }
-    let short: String = title.chars().take(MOST - 1).collect();
-    format!("“{}…”", short.trim_end())
 }
