@@ -5,8 +5,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::HWND,
     UI::WindowsAndMessaging::{
-        ASFW_ANY, AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
-        SW_HIDE, ShowWindow,
+        ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, MB_ICONERROR, MB_OK,
+        MB_SETFOREGROUND, MessageBoxW, SW_HIDE, ShowWindow,
     },
 };
 use windows::core::HSTRING;
@@ -17,6 +17,13 @@ pub fn handle_of(window: &Window) -> Option<HWND> {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
         _ => None,
     }
+}
+
+/// Asked of Windows itself: for GPUI a window can be active that is not in front.
+pub fn is_in_front(window: &Window) -> bool {
+    // SAFETY: a plain call.
+    let front = unsafe { GetForegroundWindow() };
+    handle_of(window) == Some(front)
 }
 
 /// Takes the window off the screen, and lets the next program come to the front in its place.

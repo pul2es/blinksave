@@ -12,7 +12,7 @@ mod taskbar;
 mod window_fit;
 
 pub use clock::{Day, Local};
-pub use handle::{give_way, handle_of, say};
+pub use handle::{give_way, handle_of, is_in_front, say};
 pub use motion::animations_enabled;
 pub use open::{Outcome, open_file, show_in_folder};
 pub use recycle_bin::restore_file;

@@ -7,7 +7,7 @@ use blinksave_engine::queue::{Job, JobId, State};
 use gpui::{App, Context, SystemNotification, Window};
 
 use super::{Shell, line::progress};
-use crate::platform::{Progress, Taskbar, handle_of};
+use crate::platform::{Progress, Taskbar, handle_of, is_in_front};
 
 /// The name of the one notification. A new one replaces it.
 const DONE: &str = "all-done";
@@ -77,7 +77,7 @@ impl Shell {
 
     /// Only if the user is elsewhere.
     pub(super) fn tell_all_done(saved: usize, window: &Window, cx: &App) {
-        if window.is_window_active() {
+        if is_in_front(window) {
             return;
         }
         let title = if saved == 1 {
