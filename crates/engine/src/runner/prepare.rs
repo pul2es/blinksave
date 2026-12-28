@@ -106,18 +106,24 @@ impl Run<'_> {
             None => Encoder::X264,
         };
         let mut is_card_out = false;
-        loop {
+        let made = loop {
             let args = found.args(&need, encoder, &file, &new);
-            match self.change(&args, dir, &new, found.length()) {
-                Ok(()) => break,
+            let failed = match self.change(&args, dir, &new, found.length()) {
+                Ok(()) => {
+                    let made = self.look_into(&new, dir)?;
+                    match made.filter(|made| is_good(made, &found, &need, wav)) {
+                        Some(made) => break made,
+                        None => NOT_WHOLE,
+                    }
+                }
                 Err(Some(halt)) => return Err(halt),
-                Err(None) if encoder == Encoder::X264 => return Err(UNCHANGED),
-                Err(None) => (encoder, is_card_out) = (Encoder::X264, true),
+                Err(None) => UNCHANGED,
+            };
+            if encoder == Encoder::X264 {
+                return Err(failed);
             }
-        }
-        let made = self.look_into(&new, dir)?;
-        let made = made.filter(|made| is_good(made, &found, &need, wav));
-        let made = made.ok_or(NOT_WHOLE)?;
+            (encoder, is_card_out) = (Encoder::X264, true);
+        };
         if let Some(picture) = need.picture.as_ref().filter(|_| is_card_out) {
             // Now it is sure that the file was not at fault.
             self.remember(picture, encoder);

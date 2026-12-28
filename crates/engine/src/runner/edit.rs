@@ -52,8 +52,10 @@ const ROUNDED: f64 = 0.00115;
 const FEW: usize = 1000;
 /// Picture and sound may not drift further apart than this, nor may the length change by more.
 const APART: f64 = 0.2;
-/// Of the frames, for ffmpeg. The last one of a recording may be cut off.
-const DAMAGED: &str = "0.001";
+/// So many of the frames may be broken, and always two: the last one is often cut off.
+const DAMAGED: f64 = 0.001;
+/// What ffmpeg allows by itself.
+const DAMAGED_AT_MOST: f64 = 0.66;
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -108,6 +110,8 @@ struct Track {
     times: Vec<f64>,
     /// The same by the order of decoding, for files that tell no others.
     decoded: Vec<f64>,
+    /// Of its packets.
+    count: u32,
     end: f64,
 }
 
@@ -174,6 +178,7 @@ impl Found {
             about,
             times: Vec::new(),
             decoded: Vec::new(),
+            count: 0,
             end: f64::MIN,
         };
         // The picture on a song is a video to ffmpeg.
@@ -212,6 +217,7 @@ impl Found {
                 None => return,
             },
         };
+        track.count += 1;
         for (at, times) in [(shown, &mut track.times), (decoded, &mut track.decoded)] {
             if let Some(at) = at
                 && (is_film || times.is_empty())
@@ -325,11 +331,10 @@ impl Found {
     fn picture(&self, film: &Track) -> Option<Picture> {
         let about = &film.about;
         let (step, is_even, is_held) = rhythm(&film.times, film.end);
-        let is_constant = is_even && !is_held;
         let is_hdr = ["smpte2084", "arib-std-b67"].contains(&&*about.color_transfer);
         let is_plain = ["yuv420p", "yuvj420p"].contains(&&*about.pix_fmt);
         let is_large = about.width.max(about.height) > LARGEST.0;
-        if about.codec_name == "h264" && is_plain && is_constant && !is_hdr && !is_large {
+        if about.codec_name == "h264" && is_plain && is_even && !is_hdr && !is_large {
             return None;
         }
         let rate = if is_even {
@@ -347,7 +352,7 @@ impl Found {
         });
 
         let mut filters = Vec::new();
-        if !is_constant {
+        if !is_even || is_held {
             // Counted from the first frame, so that a constant part keeps each of its frames. Unlike
             // `-r` it knows how long the last frame is shown.
             let first = (film.first() - self.start).max(0.0);
@@ -382,11 +387,24 @@ impl Found {
         })
     }
 
+    /// Which share of the frames may be broken. ffmpeg has one number for the picture and each sound,
+    /// so the shortest of them decides.
+    fn allowed(&self, need: &Need) -> f64 {
+        let sounds = self.sounds.iter();
+        let sounds = sounds.filter(|sound| need.sound != Sound::Copy && !sound.is_aac());
+        let counts = self.film.iter().chain(sounds).map(|track| track.count);
+        let least = f64::from(counts.min().unwrap_or(1).max(1));
+        (2.5 / least).clamp(DAMAGED, DAMAGED_AT_MOST)
+    }
+
     /// For ffmpeg. The answer to `-progress` comes on its pipe for output.
     pub fn args(&self, need: &Need, encoder: Encoder, from: &Path, to: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = ["-nostdin", "-y"].map(Into::into).into();
-        // Without them a picture that is frozen or broken in places passes for a good one.
-        args.extend(["-max_error_rate", DAMAGED, "-err_detect:v", "+explode"].map(Into::into));
+        if need.picture.is_some() {
+            // Without them a picture that is frozen or broken in places passes for a good one.
+            let rate = self.allowed(need).to_string();
+            args.extend(["-max_error_rate", &rate, "-err_detect:v", "+explode"].map(Into::into));
+        }
         args.extend(["-i".into(), from.into()]);
         let mut add = |more: &[&str]| args.extend(more.iter().map(Into::into));
         add(&["-v", "error", "-nostats"]);
@@ -724,10 +742,11 @@ mod tests {
                 &long_hole,
                 "1920x1080 at 30/1 made steady, Copy, mp4",
             ),
+            (mp4, "mp4", h264, held, &thirty, "fine"),
             (
                 mp4,
                 "mp4",
-                h264,
+                "vp9 yuv420p 1920x1080, aac",
                 held,
                 &thirty,
                 "1920x1080 at 30/1 made steady, Copy, mp4",

@@ -947,6 +947,15 @@ fn what_cannot_be_prepared_is_saved_as_it_came() {
     }
     let downloads = trial.runs("start", "http://site.test/edit/slow").len();
     assert_eq!(downloads, 2, "read and fetched once");
+    // The card may be what makes half a film, but not what ffmpeg refuses for another reason.
+    let mut tried = trial.prepared();
+    tried.retain(|line| !line.starts_with("vp9 slow"));
+    let expected = [
+        "vp9 bad: h264_nvenc",
+        "vp9 short: h264_nvenc",
+        "vp9 short: libx264",
+    ];
+    assert_eq!(tried, expected);
 }
 
 #[test]
