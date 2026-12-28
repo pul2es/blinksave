@@ -42,18 +42,35 @@ fn ffmpeg(args: &[String]) {
 /// The content of a file says what it is.
 fn ffprobe(args: &[String]) {
     let file = fs::read_to_string(&args[args.len() - 1]).expect("a text");
-    if file == "hotel" {
+    if file == "hotel" || file.starts_with('<') {
         exit(1);
+    }
+    // "uneven N": the sound ends there, and the picture goes on.
+    let sound = file.strip_prefix("uneven ");
+    if args.iter().any(|arg| arg.starts_with("packet=")) {
+        let end = file.strip_prefix("seconds ").unwrap_or("99.6");
+        let end = end.trim_end_matches(" cut");
+        println!("0,{end},0.0");
+        if let Some(sound) = sound.filter(|_| !args.iter().any(|arg| arg == "-read_intervals")) {
+            println!("1,{sound},0.0");
+        }
+        return;
     }
     let seconds = file.strip_prefix("seconds ").unwrap_or("99.6");
     if file.ends_with("cut") && args.iter().any(|arg| arg == "-count_packets") {
         eprintln!("File ended prematurely");
     }
     let seconds = seconds.trim_end_matches(" cut");
+    let mut streams = vec![json!({
+        "index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 804,
+    })];
+    if sound.is_some() {
+        streams.push(json!({"index": 1, "codec_type": "audio", "codec_name": "aac"}));
+    }
     println!(
         "{}",
         json!({
-            "streams": [{"codec_type": "video", "width": 1920, "height": 804}],
+            "streams": streams,
             "format": {"format_name": "mov,mp4,m4a", "duration": seconds},
         })
     );
@@ -258,6 +275,47 @@ impl Run {
                 self.formats("22", &[4]);
                 let file = self.write("media.22.mp4", &format!("seconds {length}"));
                 self.done(&file);
+            }
+            // The sound is shorter, always or at another place each time.
+            "uneven" | "holes" => {
+                let count = self.dir.with_extension("count");
+                let before = fs::read_to_string(&count).map_or(0, |count| count.len());
+                fs::write(&count, "x".repeat(before + 1)).unwrap();
+                let end = if self.script == "holes" {
+                    40 + 5 * before
+                } else {
+                    40
+                };
+                self.formats("22", &[4]);
+                let file = self.write("media.22.mp4", &format!("uneven {end}"));
+                self.done(&file);
+            }
+            "unnamed" => {
+                self.formats("22", &[4]);
+                let file = self.write("media.22.unknown_video", "film");
+                self.done(&file);
+            }
+            // The first time the second of three pieces is a page.
+            "page" => {
+                self.formats("22", &[12]);
+                for n in 1..=3 {
+                    let name = format!("media.22.mp4.part-Frag{n}");
+                    if !self.dir.join(&name).exists() {
+                        let again = self.dir.with_extension("again").exists();
+                        let is_page = n == 2 && !again;
+                        self.write(&name, if is_page { "<html>sign in" } else { "film" });
+                    }
+                }
+                fs::write(self.dir.with_extension("again"), "").unwrap();
+                let file = self.write("media.22.mp4", "film");
+                self.progress("media.22.mp4", 12, 12);
+                sleep(Duration::from_millis(300));
+                self.done(&file);
+            }
+            "short" => {
+                self.formats("22", &[1000]);
+                self.write("media.22.mp4.part", "half");
+                self.fail("unable to download video data: 4 bytes read, 996 more expected");
             }
             "convert" => self.convert(),
             // Live, but its playlist does not say so.

@@ -392,6 +392,18 @@ fn what_is_not_the_video_is_not_saved() {
     assert!(matches!(trial.state(job), State::Failed(Problem::Other(why)) if !why.is_empty()));
     assert_eq!(trial.saved_files(), [""; 0]);
 
+    // Files that cannot be joined are not joined once more.
+    let after = "http://site.test/after/b";
+    let failing = trial.add(after);
+    trial.until_failed(failing);
+    trial.send(Command::Retry(failing));
+    let count = |trial: &Trial| trial.runs("end", after).len();
+    trial.until(|trial| count(trial) == 3);
+    assert_eq!(
+        trial.runs("start", after).last().unwrap()["files"],
+        json!([])
+    );
+
     // Nothing of the wrong file is used again.
     trial.send(Command::Retry(job));
     assert_eq!(trial.until_saved(job).height, Some(1080));
@@ -433,6 +445,69 @@ fn a_length_that_comes_twice_is_the_true_one() {
     trial.until(|trial| downloads(trial, broken) == 3);
     trial.until_failed(job);
     assert_eq!(trial.saved_files().len(), 2);
+}
+
+#[test]
+fn a_page_among_the_pieces_is_fetched_again() {
+    let mut trial = Trial::new("page", false, json!({}));
+    let link = "http://site.test/page/a";
+    let job = trial.add(link);
+    trial.until_saved(job);
+    let mut runs = trial.runs("start", link);
+    runs.retain(|run| !has_arg(run, "-J"));
+    assert_eq!(runs.len(), 2);
+    // The good pieces stay, the page and what was joined with it do not.
+    let mut files: Vec<&str> = runs[1]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|file| file.as_str())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        ["media.22.mp4.part-Frag1", "media.22.mp4.part-Frag3"]
+    );
+}
+
+#[test]
+fn a_stream_that_ends_early_counts_only_if_it_comes_twice() {
+    let mut trial = Trial::new("uneven", false, json!({}));
+    let downloads = |trial: &Trial, link: &str| {
+        let mut runs = trial.runs("start", link);
+        runs.retain(|run| !has_arg(run, "-J"));
+        runs.len()
+    };
+    let uneven = "http://site.test/uneven/a";
+    let job = trial.add(uneven);
+    trial.until_saved(job);
+    assert_eq!(downloads(&trial, uneven), 2);
+
+    let holes = "http://site.test/holes/b";
+    let job = trial.add(holes);
+    trial.until_failed(job);
+    assert_eq!(downloads(&trial, holes), 2);
+    assert_eq!(trial.saved_files().len(), 1);
+}
+
+#[test]
+fn a_file_without_a_known_ending_gets_the_one_that_fits() {
+    let mut trial = Trial::new("unnamed", false, json!({}));
+    let job = trial.add("http://site.test/unnamed/a");
+    let saved = trial.until_saved(job);
+    assert_eq!(saved.path.extension().unwrap(), "mp4");
+}
+
+#[test]
+fn a_server_that_always_sends_too_little_is_told() {
+    let limits = Limits {
+        waits: vec![Duration::from_millis(50)],
+        ..Limits::default()
+    };
+    let mut trial = Trial::with("short", false, json!({}), limits);
+    let job = trial.add("http://site.test/short/a");
+    let problem = trial.until_failed(job);
+    assert!(matches!(problem, Problem::Other(why) if why.contains("less than it announces")));
 }
 
 #[test]

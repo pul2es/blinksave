@@ -278,9 +278,24 @@ impl Core {
     fn unreachable(&mut self, id: JobId, run: &Run, barrier: Barrier) {
         let got_through = self.got_through;
         let waits = self.limits.waits.clone();
+        let bytes = work_dir::bytes(&self.work_dir(id));
         let attempt = self.attempt_after(id, run);
         let is_the_site = match barrier {
             Barrier::Line => false,
+            Barrier::Short => {
+                // A line that breaks lets a little more through each time.
+                let (before, times) = attempt.short;
+                let times = if before == bytes { times + 1 } else { 1 };
+                attempt.short = (bytes, times);
+                if times > STUCK {
+                    let why = "the server sends less than it announces";
+                    return self.change(id, |job| {
+                        job.speed = None;
+                        job.state = State::Failed(Problem::Other(why.into()));
+                    });
+                }
+                false
+            }
             Barrier::Server | Barrier::Certificate => true,
             Barrier::Host => {
                 // Only what came since the last failure counts. The connection may have been back
@@ -300,7 +315,9 @@ impl Core {
                 Barrier::Certificate => {
                     Problem::Other("no secure connection to the site was possible".into())
                 }
-                Barrier::Line | Barrier::Host | Barrier::Server => Problem::Network,
+                Barrier::Line | Barrier::Short | Barrier::Host | Barrier::Server => {
+                    Problem::Network
+                }
             };
             return self.change(id, |job| {
                 job.speed = None;
