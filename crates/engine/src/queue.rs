@@ -83,7 +83,8 @@ pub struct Job {
     /// The format the first run began with, so that its part files are used again.
     #[serde(default)]
     pub format_id: Option<String>,
-    /// In bytes, like `total`.
+    /// In bytes, like `total`. In the header of a playlist both count thousandths of a video, so
+    /// that each video has the same share of the bar.
     #[serde(default)]
     pub done: u64,
     #[serde(default)]
@@ -316,6 +317,33 @@ impl Queue {
         self.changed();
     }
 
+    /// Adds jobs right behind another one.
+    pub fn insert_after(&mut self, id: JobId, jobs: impl IntoIterator<Item = Job>) {
+        let at = self.jobs.iter().position(|job| job.id == id);
+        let at = at.map_or(self.jobs.len(), |at| at + 1);
+        self.jobs.splice(at..at, jobs);
+        self.changed();
+    }
+
+    /// Like `change`, but the caller writes with `save_edits`, once for many of them.
+    pub fn edit(&mut self, id: JobId, change: impl FnOnce(&mut Job)) -> bool {
+        let job = self.jobs.iter_mut().find(|job| job.id == id);
+        self.saving.unsaved |= job.is_some();
+        job.map(change).is_some()
+    }
+
+    /// Writes what `edit` has changed, unless a write failed just before.
+    pub fn save_edits(&mut self) {
+        if self.saving.unsaved {
+            self.changed();
+        }
+    }
+
+    /// Whether the file holds jobs this version cannot read. Their work folders must stay.
+    pub fn has_unread(&self) -> bool {
+        !self.unread.is_empty()
+    }
+
     /// Gives the changed job, or None if it is not there.
     pub fn change(&mut self, id: JobId, change: impl FnOnce(&mut Job)) -> Option<&Job> {
         change(self.jobs.iter_mut().find(|job| job.id == id)?);
@@ -344,6 +372,16 @@ impl Queue {
         if let Some(at) = self.jobs.iter().position(|job| job.id == id) {
             let job = self.jobs.remove(at);
             self.jobs.insert(place.min(self.jobs.len()), job);
+            self.changed();
+        }
+    }
+
+    /// Brings the jobs into this order. Those it does not name come last.
+    pub fn set_order(&mut self, order: &[JobId]) {
+        let places: HashMap<JobId, usize> = order.iter().copied().zip(0..).collect();
+        let place = |job: &Job| places.get(&job.id).copied().unwrap_or(usize::MAX);
+        if !self.jobs.is_sorted_by_key(place) {
+            self.jobs.sort_by_key(place);
             self.changed();
         }
     }

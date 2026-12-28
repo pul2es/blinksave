@@ -1,0 +1,618 @@
+//! One run of a program for one job, on a thread of its own. It tells the engine what happens and
+//! decides nothing about the job.
+
+mod weigh;
+mod work_dir;
+
+use std::ffi::OsString;
+use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::place::place_unless;
+use crate::process::{Child, Line};
+use crate::queue::{SavedFile, Step};
+use crate::store::is_held;
+use crate::tools::Lease;
+use crate::ytdlp::{
+    DownloadSpec, Event, Kind, Media, Problem, SignIn, classify, download_args, probe_args,
+    read_line,
+};
+use weigh::Weigher;
+use work_dir::{Finished, KEPT};
+
+/// How often a run looks whether it has to stop or has ended.
+const TICK: Duration = Duration::from_millis(50);
+/// How often the disk is looked at.
+const LOOK: Duration = Duration::from_secs(1);
+/// Between two messages about progress, so that the window gets at most ten a second.
+const PROGRESS: Duration = Duration::from_millis(100);
+/// Lines of the error pipe that are kept to find the cause of a failure.
+const KEPT_LINES: usize = 400;
+
+/// How long things may take. Tests take short times.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// To read what a link holds.
+    pub reading: Duration,
+    /// Without any output or growth while downloading.
+    pub silence: Duration,
+    /// The same while joining or converting.
+    pub finishing: Duration,
+    /// Before a job tries again without a connection. The last one repeats.
+    pub waits: Vec<Duration>,
+    /// Free bytes below which nothing is downloaded.
+    pub least_free: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            reading: Duration::from_secs(180),
+            silence: Duration::from_secs(90),
+            finishing: Duration::from_secs(600),
+            waits: [10, 30, 60].map(Duration::from_secs).into(),
+            least_free: 100 * 1024 * 1024,
+        }
+    }
+}
+
+pub(crate) enum Work {
+    Probe {
+        url: String,
+        sign_in: SignIn,
+        playlist: bool,
+    },
+    Download {
+        spec: DownloadSpec,
+        target: Target,
+        /// What an earlier run came to.
+        done: u64,
+        total: Option<u64>,
+    },
+    /// Makes a file of a recording that was cut off.
+    Finish {
+        work_dir: PathBuf,
+        kind: Kind,
+        target: Target,
+    },
+}
+
+/// Where the file goes. Title and id count only if yt-dlp does not tell them.
+pub(crate) struct Target {
+    pub folder: PathBuf,
+    pub title: String,
+    pub id: String,
+}
+
+pub(crate) enum News {
+    /// The site has given everything, and the download begins.
+    Formats {
+        title: String,
+        format_id: String,
+    },
+    Progress {
+        done: u64,
+        total: Option<u64>,
+        speed: Option<f64>,
+    },
+    Step(Step),
+    /// Always the last one.
+    Ended(End),
+}
+
+pub(crate) enum End {
+    /// It was told to stop, and all its programs are gone.
+    Stopped,
+    Read(Box<Media>),
+    /// The file is in its place.
+    Saved(SavedFile),
+    /// A recording has ended without a finished file, but there is something to make one of.
+    Cut,
+    Failed(Problem),
+}
+
+/// Ends a run from outside.
+#[derive(Default)]
+pub(crate) struct Stop {
+    wanted: AtomicBool,
+    child: Mutex<Option<Arc<Child>>>,
+}
+
+impl Stop {
+    /// Returns at once. The run answers with `End::Stopped`, or with what it had already done.
+    pub fn ask(&self) {
+        self.wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends the programs from this thread, for a run that does not answer.
+    pub fn force(&self) {
+        let child = self.child().clone();
+        if let Some(child) = child {
+            child.stop();
+        }
+    }
+
+    fn is_wanted(&self) -> bool {
+        self.wanted.load(Ordering::Relaxed)
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Option<Arc<Child>>> {
+        self.child.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Starts the thread. The lease is given back when the run has ended.
+pub(crate) fn start(
+    work: Work,
+    lease: Lease,
+    limits: Limits,
+    stop: Arc<Stop>,
+    tell: impl Fn(News) + Send + 'static,
+) -> io::Result<()> {
+    let run = move || {
+        let run = Run {
+            lease,
+            limits,
+            stop,
+            tell: &tell,
+        };
+        let done = catch_unwind(AssertUnwindSafe(|| match work {
+            Work::Probe {
+                url,
+                sign_in,
+                playlist,
+            } => run.probe(&url, &sign_in, playlist),
+            Work::Download {
+                spec,
+                target,
+                done,
+                total,
+            } => run.download(spec, target, Weigher::new(done, total)),
+            Work::Finish {
+                work_dir,
+                kind,
+                target,
+            } => run.finish(&work_dir, kind, target),
+        }));
+        // Without an answer the job would hang for ever.
+        let end = match done {
+            Ok(Ok(end)) => end,
+            Ok(Err(problem)) => End::Failed(problem),
+            Err(_) => End::Failed(Problem::Other("an error in Blinksave itself".into())),
+        };
+        let end = match end {
+            End::Failed(_) | End::Cut if run.stop.is_wanted() => End::Stopped,
+            end => end,
+        };
+        drop(run);
+        tell(News::Ended(end));
+    };
+    thread::Builder::new().name("run".into()).spawn(run)?;
+    Ok(())
+}
+
+struct Run<'a> {
+    lease: Lease,
+    limits: Limits,
+    stop: Arc<Stop>,
+    tell: &'a dyn Fn(News),
+}
+
+/// How a program came to its end.
+enum Exit {
+    Code(i32),
+    Stopped,
+    Silent,
+    DiskFull,
+}
+
+/// What yt-dlp told during a download.
+struct Heard {
+    weigher: Weigher,
+    title: String,
+    id: String,
+    formats: bool,
+    progress: bool,
+    step: Option<Step>,
+    told: Option<Instant>,
+    file: Option<PathBuf>,
+    errors: Vec<String>,
+    /// More bytes are needed than the disk has.
+    too_large: bool,
+}
+
+impl Run<'_> {
+    fn probe(&self, url: &str, sign_in: &SignIn, playlist: bool) -> Result<End, Problem> {
+        let args = probe_args(&self.lease, url, sign_in, playlist);
+        let mut answer = String::new();
+        let mut errors = Vec::new();
+        let started = Instant::now();
+        let exit = self.watch(&self.lease.ytdlp, &args, |line| {
+            match line {
+                Some(Line::Out(text)) => answer.push_str(&text),
+                Some(Line::Err(text)) => keep(&mut errors, text),
+                None => {}
+            }
+            (started.elapsed() > self.limits.reading).then_some(Exit::Silent)
+        })?;
+        match exit {
+            Exit::Code(0) => Media::read(answer)
+                .map(|media| End::Read(Box::new(media)))
+                .ok_or_else(|| Problem::Other("the answer of yt-dlp cannot be read".into())),
+            Exit::Code(_) => Err(classify(&errors)),
+            Exit::Stopped => Ok(End::Stopped),
+            Exit::Silent => Err(Problem::Stuck),
+            Exit::DiskFull => Err(Problem::DiskFull),
+        }
+    }
+
+    fn download(
+        &self,
+        mut spec: DownloadSpec,
+        target: Target,
+        weigher: Weigher,
+    ) -> Result<End, Problem> {
+        let dir = spec.work_dir.clone();
+        // Without a format nothing of worth was fetched yet, or something else was chosen since.
+        let fresh = spec.format_id.is_none() && !spec.live;
+        work_dir::prepare(&dir, fresh).map_err(problem)?;
+        if let Some(finished) = Finished::read(&dir) {
+            return self.put(&dir, finished, &spec.choice, &target.folder);
+        }
+        if spec.live && work_dir::recording(&dir).is_some() {
+            return Ok(End::Cut);
+        }
+        // Better now than after the whole download.
+        std::fs::create_dir_all(&target.folder).map_err(|_| Problem::NoAccess)?;
+        if self.is_full(&dir, 0) {
+            return Err(Problem::DiskFull);
+        }
+
+        let mut heard = Heard {
+            weigher,
+            title: target.title,
+            id: target.id,
+            formats: false,
+            progress: false,
+            step: None,
+            told: None,
+            file: None,
+            errors: Vec::new(),
+            too_large: false,
+        };
+        let choice = spec.choice.clone();
+        loop {
+            if choice.kind == Kind::Audio && !spec.live {
+                work_dir::drop_half_converted(&dir, choice.container).map_err(problem)?;
+            }
+            heard.file = None;
+            heard.errors.clear();
+            let exit = self.fetch(&spec, &mut heard)?;
+            let cut = spec.live && work_dir::recording(&dir).is_some();
+            let failed = match exit {
+                Exit::Stopped => return Ok(End::Stopped),
+                Exit::Code(0) => {
+                    let Some(name) = heard.file.as_deref().and_then(|file| whole(file, &dir))
+                    else {
+                        let nothing = "yt-dlp ended without a file".into();
+                        return if cut {
+                            Ok(End::Cut)
+                        } else {
+                            Err(Problem::Other(nothing))
+                        };
+                    };
+                    if spec.live && choice.kind == Kind::Audio {
+                        // A recording is one stream, so the picture is still in it.
+                        return Ok(End::Cut);
+                    }
+                    let finished = Finished {
+                        file: name,
+                        title: heard.title,
+                        id: heard.id,
+                    };
+                    finished.write(&dir).map_err(problem)?;
+                    return self.put(&dir, finished, &choice, &target.folder);
+                }
+                Exit::Code(_) => {
+                    let refused = |line: &String| {
+                        line.starts_with("ERROR:")
+                            && line.contains("Unable to download video subtitles")
+                    };
+                    if !spec.choice.subs.is_empty() && heard.errors.iter().any(refused) {
+                        spec.choice.subs.clear();
+                        continue;
+                    }
+                    classify(&heard.errors)
+                }
+                Exit::Silent => Problem::Stuck,
+                Exit::DiskFull => Problem::DiskFull,
+            };
+            return if cut { Ok(End::Cut) } else { Err(failed) };
+        }
+    }
+
+    /// One start of yt-dlp that saves a file into the work folder.
+    fn fetch(&self, spec: &DownloadSpec, heard: &mut Heard) -> Result<Exit, Problem> {
+        let dir = &spec.work_dir;
+        let args = download_args(&self.lease, spec);
+        let mut last_sign = Instant::now();
+        let mut looked = Instant::now();
+        let mut bytes = work_dir::bytes(dir);
+        self.watch(&self.lease.ytdlp, &args, |line| {
+            if let Some(line) = line {
+                last_sign = Instant::now();
+                self.hear(line, spec, heard);
+                if heard.too_large {
+                    return Some(Exit::DiskFull);
+                }
+            }
+            if looked.elapsed() >= LOOK.min(self.limits.silence / 2) {
+                looked = Instant::now();
+                let now = work_dir::bytes(dir);
+                if now != bytes {
+                    bytes = now;
+                    last_sign = Instant::now();
+                }
+                if spec.live && heard.formats {
+                    // ffmpeg records, and it says nothing about its progress.
+                    (self.tell)(News::Progress {
+                        done: bytes,
+                        total: None,
+                        speed: None,
+                    });
+                }
+                if self.is_full(dir, 0) {
+                    return Some(Exit::DiskFull);
+                }
+            }
+            let limit = match heard.step {
+                Some(_) => self.limits.finishing,
+                None => self.limits.silence,
+            };
+            (last_sign.elapsed() > limit).then_some(Exit::Silent)
+        })
+    }
+
+    fn hear(&self, line: Line, spec: &DownloadSpec, heard: &mut Heard) {
+        let event = read_line(&line);
+        if let Line::Err(text) = line {
+            keep(&mut heard.errors, text);
+        }
+        match event {
+            Some(Event::Formats {
+                id,
+                title,
+                format_id,
+                parts,
+            }) => {
+                let joins = parts.len() > 1;
+                heard.weigher.expect(parts);
+                let present = work_dir::bytes(&spec.work_dir);
+                if let Some(size) = heard.weigher.expected().filter(|_| !spec.live) {
+                    // Joining makes a second copy.
+                    let copy = if joins { size } else { 0 };
+                    let missing = size.saturating_sub(present) + copy;
+                    heard.too_large = self.is_full(&spec.work_dir, missing);
+                }
+                if !title.is_empty() {
+                    heard.title.clone_from(&title);
+                }
+                if !id.is_empty() {
+                    heard.id = id;
+                }
+                heard.formats = true;
+                (self.tell)(News::Formats { title, format_id });
+            }
+            // Before the formats these are subtitles, which are too small to count.
+            Some(Event::Progress(progress)) if heard.formats && heard.step.is_none() => {
+                heard.progress = true;
+                let (done, total) = heard.weigher.take(&progress);
+                let is_due = heard.told.is_none_or(|told| told.elapsed() >= PROGRESS);
+                if !spec.live && (is_due || progress.finished) {
+                    heard.told = Some(Instant::now());
+                    (self.tell)(News::Progress {
+                        done,
+                        total,
+                        speed: progress.speed,
+                    });
+                }
+            }
+            Some(Event::Post {
+                name,
+                started: true,
+            }) if heard.formats => {
+                let step = match name.as_str() {
+                    "Merger" => Some(Step::Joining),
+                    "ExtractAudio" => Some(Step::Converting),
+                    "SubtitlesConvertor" if heard.progress => Some(Step::Subtitles),
+                    name if name.starts_with("Fixup") => Some(match spec.choice.kind {
+                        Kind::Video => Step::Joining,
+                        Kind::Audio => Step::Converting,
+                    }),
+                    _ => None,
+                };
+                if step.is_some() && step != heard.step {
+                    heard.step = step;
+                    step.map(News::Step).into_iter().for_each(self.tell);
+                }
+            }
+            Some(Event::Done(file)) => heard.file = Some(file),
+            _ => {}
+        }
+    }
+
+    fn finish(&self, dir: &Path, kind: Kind, target: Target) -> Result<End, Problem> {
+        let no_subs = Default::default();
+        if let Some(finished) = Finished::read(dir) {
+            return self.put(dir, finished, &no_subs, &target.folder);
+        }
+        let Some(recording) = work_dir::recording(dir) else {
+            return Err(Problem::Other("nothing was recorded".into()));
+        };
+        let kept = dir.join(KEPT);
+        let mut args: Vec<OsString> = ["-nostdin", "-y", "-i"].map(Into::into).into();
+        args.push(recording.into());
+        args.extend(["-c", "copy"].map(Into::into));
+        if kind == Kind::Audio {
+            args.push("-vn".into());
+        }
+        args.push(kept.clone().into());
+
+        let mut errors = Vec::new();
+        let mut last_sign = Instant::now();
+        let mut looked = Instant::now();
+        let mut bytes = 0;
+        let ffmpeg = self.lease.ffmpeg_dir.join("ffmpeg.exe");
+        let exit = self.watch(&ffmpeg, &args, |line| {
+            if let Some(Line::Err(text)) = line {
+                keep(&mut errors, text);
+            }
+            if looked.elapsed() >= LOOK {
+                looked = Instant::now();
+                let now = work_dir::size(&kept).unwrap_or(0);
+                if now != bytes {
+                    bytes = now;
+                    last_sign = Instant::now();
+                }
+            }
+            (last_sign.elapsed() > self.limits.finishing).then_some(Exit::Silent)
+        })?;
+        match exit {
+            Exit::Code(0) if work_dir::size(&kept).is_some_and(|size| size > 0) => {
+                let finished = Finished {
+                    file: KEPT.into(),
+                    title: target.title,
+                    id: target.id,
+                };
+                finished.write(dir).map_err(problem)?;
+                self.put(dir, finished, &no_subs, &target.folder)
+            }
+            Exit::Stopped => Ok(End::Stopped),
+            Exit::Code(_) => Err(match classify(&errors) {
+                Problem::DiskFull => Problem::DiskFull,
+                _ => Problem::Other("ffmpeg could not close the recording".into()),
+            }),
+            Exit::Silent => Err(Problem::Stuck),
+            Exit::DiskFull => Err(Problem::DiskFull),
+        }
+    }
+
+    /// Gives a whole file its final name. Only this makes a job `Saved`.
+    fn put(
+        &self,
+        dir: &Path,
+        finished: Finished,
+        choice: &crate::ytdlp::Choice,
+        folder: &Path,
+    ) -> Result<End, Problem> {
+        let file = dir.join(&finished.file);
+        let subs = work_dir::subtitles(dir);
+        let is_missing = |lang: &String| !subs.iter().any(|(there, _)| there == lang);
+        let mut chosen = choice.subs.iter().map(|sub| &sub.lang);
+        let without_subs = chosen.any(|lang| lang != "live_chat" && is_missing(lang));
+        let path = place_unless(
+            &self.stop.wanted,
+            &file,
+            &subs,
+            folder,
+            &finished.title,
+            &finished.id,
+        );
+        let path = match path {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(End::Stopped),
+            path => path.map_err(problem)?,
+        };
+        let bytes = work_dir::size(&path).filter(|bytes| *bytes > 0);
+        let bytes = bytes.ok_or_else(|| Problem::Other("the saved file is gone".into()))?;
+        Ok(End::Saved(SavedFile {
+            path,
+            bytes,
+            without_subs,
+        }))
+    }
+
+    /// Runs a program to its end. `step` gets each line, and a None now and then; what it returns
+    /// ends the program.
+    fn watch(
+        &self,
+        exe: &Path,
+        args: &[OsString],
+        mut step: impl FnMut(Option<Line>) -> Option<Exit>,
+    ) -> Result<Exit, Problem> {
+        let (send, lines) = mpsc::channel();
+        let child = Child::start(exe, args, move |line| {
+            // Fails only when the run is over.
+            let _ = send.send(line);
+        });
+        let child = Arc::new(child.map_err(|error| {
+            let name = exe.file_name().unwrap_or_default().to_string_lossy();
+            Problem::Other(format!("{name} does not start ({error})"))
+        })?);
+        *self.stop.child() = Some(child.clone());
+        let exit = loop {
+            let line = match lines.recv_timeout(TICK) {
+                Ok(line) => Some(line),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    // Both pipes are closed, so only the end of the process is left.
+                    child.wait(TICK);
+                    None
+                }
+            };
+            let is_idle = line.is_none();
+            let early = if self.stop.is_wanted() {
+                Some(Exit::Stopped)
+            } else {
+                step(line)
+            };
+            if let Some(exit) = early {
+                child.stop();
+                break exit;
+            }
+            // After this every line is in the channel.
+            if is_idle && let Some(code) = child.wait(Duration::ZERO) {
+                let early = lines.try_iter().find_map(|line| step(Some(line)));
+                break early.unwrap_or(Exit::Code(code));
+            }
+        };
+        *self.stop.child() = None;
+        Ok(exit)
+    }
+
+    /// Whether so many bytes and the reserve do not fit on the disk.
+    fn is_full(&self, dir: &Path, bytes: u64) -> bool {
+        let needed = bytes.saturating_add(self.limits.least_free);
+        work_dir::free_space(dir).is_some_and(|free| free < needed)
+    }
+}
+
+/// The name of the finished file, if it lies in the work folder and holds something.
+fn whole(file: &Path, dir: &Path) -> Option<String> {
+    let inside = file.parent()?.canonicalize().ok()? == dir.canonicalize().ok()?;
+    let holds = work_dir::size(file).is_some_and(|size| size > 0);
+    let name = file.file_name()?.to_str()?;
+    (inside && holds).then(|| name.to_owned())
+}
+
+fn keep(lines: &mut Vec<String>, line: String) {
+    if lines.len() >= KEPT_LINES {
+        // The first ones hold the warnings, the last ones the error.
+        lines.remove(KEPT_LINES / 2);
+    }
+    lines.push(line);
+}
+
+fn problem(error: io::Error) -> Problem {
+    match error.kind() {
+        io::ErrorKind::StorageFull => Problem::DiskFull,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => Problem::NoAccess,
+        _ if is_held(&error) => Problem::NoAccess,
+        _ => Problem::Other(error.to_string()),
+    }
+}

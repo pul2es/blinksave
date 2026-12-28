@@ -516,6 +516,7 @@ name = "blinksave-engine"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "image",
  "regex",
  "serde",
  "serde_json",

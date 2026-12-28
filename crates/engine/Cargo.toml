@@ -13,12 +13,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 async-channel = "2"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
@@ -35,6 +37,13 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 [[bin]]
 name = "engine-test-child"
 path = "tests/helper/child.rs"
+test = false
+doc = false
+
+# Plays yt-dlp and ffmpeg for the tests of the engine.
+[[bin]]
+name = "engine-test-ytdlp"
+path = "tests/helper/ytdlp.rs"
 test = false
 doc = false
 
