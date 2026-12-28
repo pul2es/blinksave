@@ -79,7 +79,9 @@ pub enum Update {
     /// The file of the settings was held by another program at the start and could be read now. The
     /// window takes all of it, or it would write its defaults over what the user has set.
     SettingsRead(Settings),
-    /// The answer to `HistoryCommand::DeleteFile`, one for each.
+    /// The answer to `HistoryCommand::DeleteFile`, one for each. After `InBin` and `ForGood` the
+    /// engine has taken the entry out of the history itself, and keeps it for `UndoRemove` with
+    /// the same id, for a window that brings the file back. A `Remove` for it then does nothing.
     FileDeleted {
         /// As in `HistoryEntry::id`.
         id: u64,
@@ -88,7 +90,7 @@ pub enum Update {
     Note(Note),
 }
 
-/// What became of a saved file. The entry leaves the history unless it is `Not`.
+/// What became of a saved file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deleted {
     InBin,

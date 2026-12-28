@@ -1,17 +1,22 @@
 //! The folder one job works in. Only files in it are ever deleted.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE,
+    GetDiskFreeSpaceExW, GetVolumePathNameW,
+};
 use windows::core::PCWSTR;
 
+use crate::queue::SavedFile;
 use crate::store::write_atomic;
-use crate::ytdlp::Container;
+use crate::ytdlp::{Choice, Container};
 
 /// Every file of yt-dlp begins like this, see `download_args`.
 const MEDIA: &str = "media.";
@@ -31,12 +36,43 @@ pub(super) struct Finished {
     pub file: String,
     pub title: String,
     pub id: String,
+    /// What it was made for. Another choice needs another file.
+    #[serde(default)]
+    pub choice: Choice,
+    #[serde(default)]
+    pub placing: Option<Placing>,
+}
+
+/// Written before each attempt to move the file to its place. The app can end right after the
+/// move, before the queue knows of it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Placing {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub bytes: u64,
+    pub without_subs: bool,
 }
 
 impl Finished {
-    pub fn read(dir: &Path) -> Option<Finished> {
-        let finished: Finished =
-            serde_json::from_slice(&fs::read(dir.join(FINISHED)).ok()?).ok()?;
+    fn open(dir: &Path, choice: &Choice) -> Option<Finished> {
+        let finished = fs::read(dir.join(FINISHED)).ok()?;
+        let finished: Finished = serde_json::from_slice(&finished).ok()?;
+        (finished.choice == *choice).then_some(finished)
+    }
+
+    /// The saved file, if an earlier run has moved it and could not tell.
+    pub fn placed(dir: &Path, choice: &Choice) -> Option<SavedFile> {
+        let placing = Finished::open(dir, choice)?.placing?;
+        let is_moved = !placing.from.exists() && size(&placing.to) == Some(placing.bytes);
+        is_moved.then_some(SavedFile {
+            path: placing.to,
+            bytes: placing.bytes,
+            without_subs: placing.without_subs,
+        })
+    }
+
+    pub fn read(dir: &Path, choice: &Choice) -> Option<Finished> {
+        let finished = Finished::open(dir, choice)?;
         let plain = Path::new(&finished.file).file_name()?.to_str()? == finished.file;
         let whole = plain && size(&dir.join(&finished.file)).is_some_and(|size| size > 0);
         whole.then_some(finished)
@@ -123,6 +159,34 @@ pub(super) fn free_space(dir: &Path) -> Option<u64> {
     // SAFETY: the text ends with a zero, and both it and `free` outlive the call.
     unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&mut free), None, None) }.ok()?;
     Some(free)
+}
+
+/// Makes a small file in the user's folder, which Windows deletes when it is closed.
+pub(super) fn try_folder(folder: &Path, job: &str) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    options.access_mode(FILE_GENERIC_WRITE.0 | DELETE.0);
+    options.attributes(FILE_ATTRIBUTE_HIDDEN.0);
+    options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+    options
+        .open(folder.join(format!(".blinksave-{job}.try")))?
+        .write_all(b"Blinksave")
+}
+
+/// Whether moving a file from one folder to the other has to copy it. If Windows does not tell,
+/// they count as one drive.
+pub(super) fn is_elsewhere(one: &Path, other: &Path) -> bool {
+    let drive = |path: &Path| {
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut drive = vec![0; path.len().max(260)];
+        // SAFETY: the text ends with a zero and outlives the call.
+        unsafe { GetVolumePathNameW(PCWSTR(path.as_ptr()), &mut drive) }.ok()?;
+        let drive = String::from_utf16_lossy(&drive);
+        Some(drive.trim_end_matches('\0').to_lowercase())
+    };
+    drive(one)
+        .zip(drive(other))
+        .is_some_and(|(one, other)| one != other)
 }
 
 fn files(dir: &Path) -> Vec<(String, PathBuf)> {

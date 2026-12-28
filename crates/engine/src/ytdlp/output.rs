@@ -21,6 +21,8 @@ pub enum Event {
         title: String,
         format_id: String,
         parts: Vec<Option<u64>>,
+        /// On air, which is not known before of a video in a playlist.
+        live: bool,
     },
     Progress(Progress),
     /// A step after the download, such as joining picture and sound.
@@ -164,6 +166,7 @@ struct RawVideo {
     id: Option<String>,
     title: Option<String>,
     format_id: Option<String>,
+    is_live: Option<bool>,
     #[serde(flatten)]
     size: Size,
 }
@@ -195,5 +198,6 @@ fn formats((video, parts): (RawVideo, Vec<Size>)) -> Event {
         } else {
             parts.into_iter().map(Size::bytes).collect()
         },
+        live: video.is_live == Some(true),
     }
 }

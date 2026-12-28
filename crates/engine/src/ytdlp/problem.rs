@@ -35,6 +35,30 @@ pub enum Problem {
     Other(String),
 }
 
+/// What stood in the way when `classify` gives `Network`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Barrier {
+    /// The connection itself, as far as one can tell.
+    Line,
+    /// The name of the site is not known, or no name can be looked up.
+    Host,
+    /// The server has answered, with an error of its own.
+    Server,
+    Certificate,
+}
+
+const BARRIERS: &[(Barrier, &[&str])] = &[
+    (Barrier::Server, &["http error 5"]),
+    (
+        Barrier::Certificate,
+        &["certificate_verify_failed", "[ssl:"],
+    ),
+    (
+        Barrier::Host,
+        &["getaddrinfo failed", "name resolution", "failed to resolve"],
+    ),
+];
+
 /// ffmpeg writes these too, without the word "ERROR", so every line is searched.
 const DISK_FULL: [&str; 4] = [
     "no space left",
@@ -204,6 +228,14 @@ pub fn classify(stderr: &[String]) -> Problem {
         return Problem::NeedsSignIn;
     }
     found.unwrap_or_else(|| Problem::Other(last_words(stderr)))
+}
+
+pub(crate) fn barrier(stderr: &[String]) -> Barrier {
+    let mut errors = stderr.iter().rev().map(|line| simplify(line));
+    let last = errors.find(|line| rule(line) == Some(Problem::Network));
+    let is_in = |words: &&str| last.as_ref().is_some_and(|line| line.contains(*words));
+    let found = BARRIERS.iter().find(|(_, words)| words.iter().any(is_in));
+    found.map_or(Barrier::Line, |(barrier, _)| *barrier)
 }
 
 fn rule(line: &str) -> Option<Problem> {

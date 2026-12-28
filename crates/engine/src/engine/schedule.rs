@@ -133,7 +133,7 @@ impl Core {
             },
             RunKind::Finish => Work::Finish {
                 work_dir,
-                kind: job.choice.kind,
+                choice: job.choice.clone(),
                 target,
             },
         }
@@ -153,12 +153,11 @@ impl Core {
         };
         let asked = self.attempts.get(&job.id).is_some_and(|a| a.firefox);
         match &job.sign_in {
-            // What worked before is kept.
-            SignIn::Firefox { .. } => job.sign_in.clone(),
-            SignIn::None if wanted || asked => SignIn::Firefox {
+            // That it needs Firefox is kept, but the profile is the one chosen now.
+            SignIn::None if !wanted && !asked => SignIn::None,
+            SignIn::None | SignIn::Firefox { .. } => SignIn::Firefox {
                 profile: profile.clone(),
             },
-            SignIn::None => SignIn::None,
         }
     }
 }

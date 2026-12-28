@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub use args::{DownloadSpec, download_args, is_web_address, probe_args};
 pub use media::{Entry, Media};
 pub use output::{Event, Progress, read_line};
+pub(crate) use problem::{Barrier, barrier};
 pub use problem::{Problem, classify, scrub};
 
 /// The programs of one job. They stay the same from its start to its end.

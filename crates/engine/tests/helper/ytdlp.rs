@@ -113,6 +113,11 @@ impl Run {
 
     fn probe(&self) {
         self.sign_in();
+        if self.script == "dead" {
+            self.fail(
+                "[generic] Unable to download webpage: HTTP Error 500: Internal Server Error",
+            );
+        }
         let mut answer = json!({
             "id": "x1",
             "title": "One title",
@@ -121,9 +126,11 @@ impl Run {
             "is_live": self.script == "live",
             "subtitles": {"en": []},
         });
-        if self.script == "list" {
+        // "list" alone holds ordinary videos, "listhidden" those that play "hidden".
+        if let Some(inner) = self.script.strip_prefix("list") {
+            let inner = if inner.is_empty() { "two" } else { inner };
             let video = |n: u32| {
-                let url = format!("http://site.test/two/{n}");
+                let url = format!("http://site.test/{inner}/{n}");
                 json!({"_type": "url", "url": url, "title": format!("Video {n}")})
             };
             // The last word of the address says how many.
@@ -135,7 +142,9 @@ impl Run {
     }
 
     fn formats(&self, id: &str, parts: &[u64]) {
-        let video = json!({"id": "x1", "title": "One title", "format_id": id});
+        let live = ["live", "hidden"].contains(&self.script.as_str());
+        let video = json!({"id": "x1", "title": "One title", "format_id": id,
+            "is_live": live});
         let parts: Vec<Value> = parts.iter().map(|n| json!({"filesize": n})).collect();
         println!("@@META {}", json!([video, parts]));
     }
@@ -196,7 +205,13 @@ impl Run {
                 self.fail("Postprocessing: something went wrong");
             }
             "convert" => self.convert(),
-            "live" => {
+            // Live, but its playlist does not say so.
+            "hidden" if !self.has("b[protocol^=m3u8]/b") => {
+                self.formats("22", &[]);
+                self.write("media.22.mp4.part", "not to be cut");
+                self.hang();
+            }
+            "live" | "hidden" => {
                 self.formats("91", &[]);
                 self.write("media.91.mp4.part", "recorded");
                 self.hang();
