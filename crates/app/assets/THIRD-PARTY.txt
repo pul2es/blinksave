@@ -1106,6 +1106,7 @@ Used by:
   windows-implement 0.60.2 - https://github.com/microsoft/windows-rs
   windows-interface 0.58.0 - https://github.com/microsoft/windows-rs
   windows-interface 0.59.3 - https://github.com/microsoft/windows-rs
+  windows-link 0.101.0 - https://github.com/microsoft/windows-rs
   windows-link 0.2.1 - https://github.com/microsoft/windows-rs
   windows-numerics 0.3.1 - https://github.com/microsoft/windows-rs
   windows-registry 0.6.1 - https://github.com/microsoft/windows-rs
@@ -1113,11 +1114,15 @@ Used by:
   windows-result 0.4.1 - https://github.com/microsoft/windows-rs
   windows-strings 0.1.0 - https://github.com/microsoft/windows-rs
   windows-strings 0.5.1 - https://github.com/microsoft/windows-rs
+  windows-sys 0.101.0 - https://github.com/microsoft/windows-rs
+  windows-sys 0.48.0 - https://github.com/microsoft/windows-rs
   windows-sys 0.61.2 - https://github.com/microsoft/windows-rs
+  windows-targets 0.48.5 - https://github.com/microsoft/windows-rs
   windows-targets 0.52.6 - https://github.com/microsoft/windows-rs
   windows-threading 0.2.1 - https://github.com/microsoft/windows-rs
   windows 0.58.0 - https://github.com/microsoft/windows-rs
   windows 0.62.2 - https://github.com/microsoft/windows-rs
+  windows_x86_64_msvc 0.48.5 - https://github.com/microsoft/windows-rs
   windows_x86_64_msvc 0.52.6 - https://github.com/microsoft/windows-rs
 
                                  Apache License
@@ -4533,7 +4538,7 @@ Used by:
   hash32 0.3.1 - https://github.com/japaric/hash32
   hashbrown 0.16.1 - https://github.com/rust-lang/hashbrown
   hashbrown 0.17.1 - https://github.com/rust-lang/hashbrown
-  heapless 0.9.3 - https://github.com/rust-embedded/heapless
+  heapless 0.9.4 - https://github.com/rust-embedded/heapless
   heck 0.5.0 - https://github.com/withoutboats/heck
   html5ever 0.27.0 - https://github.com/servo/html5ever
   httparse 1.10.1 - https://github.com/seanmonstar/httparse
