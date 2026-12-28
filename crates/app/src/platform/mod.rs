@@ -1,18 +1,22 @@
 //! What depends on the operating system.
 
 mod clock;
+mod handle;
 mod hands;
 mod motion;
 mod open;
 mod recycle_bin;
 mod rest;
 mod single_instance;
+mod taskbar;
 mod window_fit;
 
 pub use clock::{Day, Local};
+pub use handle::{give_way, handle_of, say};
 pub use motion::animations_enabled;
 pub use open::{Outcome, open_file, show_in_folder};
 pub use recycle_bin::restore_file;
 pub use rest::{frame_drawn, gesture_goes_on, rest_when_idle};
 pub use single_instance::{Instance, InstanceGuard, claim_instance, leaving, say_already_running};
+pub use taskbar::{Progress, Taskbar};
 pub use window_fit::{DisplayArea, SavedWindow, fit_window, placement_area};

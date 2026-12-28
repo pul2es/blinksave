@@ -147,6 +147,7 @@ impl Shell {
                     .flex_none()
                     .children(tabs),
             )
+            .children(self.restart_button(window, cx))
             .child(handle().flex_1().min_w_0())
             .child(caption_buttons(&self.palette, window))
     }
@@ -198,10 +199,26 @@ impl Shell {
             .when(ringed, |d| {
                 d.border_2().border_color(rgb(mix(p.accent, p.shell, 0.8)))
             });
+        // There is no room for a button beside the tabs.
+        let dotted = tab == Tab::Settings && self.layout() == Layout::Tiny && self.update_ready();
+        let dot = dotted.then(|| {
+            div()
+                .absolute()
+                .left(px(28.))
+                .top(px(7.))
+                .size(px(6.))
+                .rounded_full()
+                .bg(rgb(p.accent))
+        });
+        let spoken = if dotted {
+            "Settings, a new version is ready"
+        } else {
+            name
+        };
         sign.pressed_with(div().id(name))
             .group(name)
             .role(Role::Tab)
-            .aria_label(name)
+            .aria_label(spoken)
             .aria_selected(on)
             .track_focus(&focus.clone().tab_index(0).tab_stop(true))
             .relative()
@@ -223,6 +240,7 @@ impl Shell {
             .when(on, |d| d.child(spot(&self.tab_at)))
             .child(chip)
             .child(beside_words(sign))
+            .children(dot)
             .when(named, |d| d.child(name))
             .children(count)
     }

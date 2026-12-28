@@ -62,21 +62,38 @@ pub struct Options {
 
 impl Engine {
     /// The window keeps the updater too, for the restart into a new version.
-    pub fn start(paths: Paths, sources: Sources, updater: Arc<AppUpdater>) -> Engine {
-        Engine::with(Options {
+    ///
+    /// With `go` it touches nothing before something arrives there, and nothing at all if the
+    /// sender is dropped. Commands wait meanwhile.
+    pub fn start(
+        paths: Paths,
+        sources: Sources,
+        updater: Arc<AppUpdater>,
+        go: Option<Receiver<()>>,
+    ) -> Engine {
+        let options = Options {
             paths,
             sources,
             firefox: firefox::places(),
             limits: Limits::default(),
             updater: Some(updater),
-        })
+        };
+        Engine::when(go, options)
     }
 
     pub fn with(options: Options) -> Engine {
+        Engine::when(None, options)
+    }
+
+    fn when(go: Option<Receiver<()>>, options: Options) -> Engine {
         let (inbox, messages) = mpsc::channel();
         let (window, updates) = async_channel::unbounded();
         let own = inbox.clone();
-        let run = move || Core::open(options, own, window).run(&messages);
+        let run = move || {
+            if go.is_none_or(|go| go.recv_blocking().is_ok()) {
+                Core::open(options, own, window).run(&messages);
+            }
+        };
         thread::Builder::new()
             .name("engine".into())
             .spawn(run)

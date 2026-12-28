@@ -27,14 +27,17 @@ pub mod parts;
 mod pickers;
 pub mod picture;
 mod places;
+mod restart;
 mod row;
 mod settings;
 mod tabs;
+mod telling;
 mod theme_tiles;
 pub mod toast;
 pub mod words;
 
 pub use keys::{SHORTCUTS, bind_keys};
+pub use restart::Updating;
 
 use std::{
     cell::RefCell,
@@ -74,8 +77,10 @@ use licences::Licences;
 use menu::OpenMenu;
 use parts::{Spot, motion, spot};
 use picture::Pictures;
+use restart::Restart;
 use settings::SettingsPage;
 use tabs::Gliding;
+use telling::Telling;
 use toast::{Action, Toast};
 
 pub struct Shell {
@@ -98,6 +103,12 @@ pub struct Shell {
     settings_page: SettingsPage,
     /// What the updater of the app has told last.
     app_update: Option<AppUpdateState>,
+    /// When it said that a new version is ready.
+    ready_since: Option<Instant>,
+    /// `None` in a scene.
+    updating: Option<Updating>,
+    restart: Restart,
+    telling: Telling,
     tab_focus: [FocusHandle; 3],
     /// The field was reached by key, so it shows that it has the keyboard.
     ringed: bool,
@@ -144,6 +155,7 @@ impl Drop for Shell {
 impl Shell {
     pub fn new(
         backend: Box<dyn Backend>,
+        updating: Option<Updating>,
         settings: Settings,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -153,6 +165,7 @@ impl Shell {
             cx.set_reduce_motion(!animations_enabled());
             this.downloads.look_for_files();
             this.history_page.look_again();
+            this.window_activated(window, cx);
             // The user can come back from a file of a theme.
             if window.is_window_active() && themes::reload() {
                 this.show_theme(cx);
@@ -201,6 +214,10 @@ impl Shell {
             history_page: HistoryPage::new(cx),
             settings_page: SettingsPage::new(cx),
             app_update: None,
+            ready_since: None,
+            updating,
+            restart: Restart::No,
+            telling: Telling::default(),
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             ringed: false,
             downloads: Downloads::new(cx.focus_handle()),
@@ -244,6 +261,8 @@ impl Shell {
                     while let Ok(next) = updates.try_recv() {
                         this.apply(next, window, cx);
                     }
+                    this.show_in_taskbar(window);
+                    this.restart_if_done(cx);
                     cx.notify();
                 });
                 if heard.is_err() {
@@ -322,8 +341,7 @@ impl Shell {
             ),
             Note::AlreadyThere(id) => self.show_job(id, window, cx),
             Note::NotALink => self.not_a_link(cx),
-            // Nothing in the window answers it yet.
-            Note::AllDone(_) => {}
+            Note::AllDone(saved) => Self::tell_all_done(saved, window, cx),
         }
     }
 

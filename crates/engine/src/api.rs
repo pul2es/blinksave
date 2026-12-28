@@ -1,5 +1,7 @@
 //! What the window and the engine say to each other.
 
+use std::sync::Arc;
+
 use async_channel::{Receiver, Sender};
 
 use crate::app_update::AppUpdateState;
@@ -135,4 +137,15 @@ pub trait Backend: Send {
     fn send(&self, command: Command);
     /// All updates from now on. One reader only: each update is given out once.
     fn updates(&self) -> Receiver<Update>;
+}
+
+/// For a window that is not the last to need the engine.
+impl<B: Backend + Sync> Backend for Arc<B> {
+    fn send(&self, command: Command) {
+        self.as_ref().send(command);
+    }
+
+    fn updates(&self) -> Receiver<Update> {
+        self.as_ref().updates()
+    }
 }

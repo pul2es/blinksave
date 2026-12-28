@@ -15,16 +15,23 @@ pub mod themes;
 pub mod zoom;
 
 use std::{
+    cell::OnceCell,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
-    time::{Duration, SystemTime},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
+use async_channel::{Receiver, Sender, TryRecvError};
 use blinksave_engine::{
-    api::{Backend, Command, Update},
+    api::{Backend, Command},
+    app_update::{AppUpdater, Next, Setup, Started, how_started, settle},
+    engine::Engine,
+    net::Net,
     paths::Paths,
-    settings::{Settings, SettingsFile},
+    settings::Settings,
+    tools::Sources,
 };
 use gpui::{
     App, AppContext as _, DisplayId, Focusable as _, Global, Pixels, Size, TitlebarOptions,
@@ -36,12 +43,15 @@ use platform::{
     DisplayArea, Instance, InstanceGuard, SavedWindow, animations_enabled, claim_instance,
     fit_window, placement_area, rest_when_idle, say_already_running,
 };
-use shell::Shell;
+use shell::{Shell, Updating};
 
 pub const NAME: &str = "Blinksave";
 
 /// How long the caret of a field blinks after the last key.
 const CARET_RESTS: Duration = Duration::from_secs(5);
+
+/// The engine answers within 1.5 s.
+pub(crate) const SHUTDOWN: Duration = Duration::from_secs(2);
 
 const USUAL: Size<Pixels> = size(px(980.), px(720.));
 const LEAST: Size<Pixels> = size(px(400.), px(360.));
@@ -53,18 +63,28 @@ impl Global for OnlyInstance {}
 
 /// The whole life of the app, in the order in which things must start.
 pub fn run() {
+    let exe = std::env::current_exe().expect("Windows names the running program");
+    let started = how_started(std::env::args_os().skip(1));
     let paths = Paths::from_env();
+    // First of all, as this may be a new version that fails a moment later.
+    if settle(&paths, &exe, &started, &Setup::default()) == Next::Leave {
+        return;
+    }
     // Without the folder the app still opens; only the crash note is lost.
     let _ = fs::create_dir_all(&paths.roaming);
     write_panics_to(paths.roaming.join("crash.txt"));
-    let guard = match claim_instance(&paths.roaming) {
-        Instance::First(guard) => guard,
-        Instance::Second { called: true } => return,
-        Instance::Second { called: false } => return say_already_running(),
-    };
-    themes::use_folder_in(&paths.roaming);
+    let Some(guard) = claim(&paths) else { return };
     let (settings, _) = Settings::open(&paths.roaming);
+    let updater = Arc::new(AppUpdater::open(&paths, Arc::new(Net::new())));
+    let updating = Updating { updater, exe };
+    let Some(guard) = put_in_waiting(&updating, &started, &settings, guard, &paths) else {
+        return;
+    };
+
+    themes::use_folder_in(&paths.roaming);
     let settings = for_trials(settings);
+    let engine = Rc::new(OnceCell::new());
+    let to_stop = engine.clone();
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
@@ -78,9 +98,56 @@ pub fn run() {
             });
             shell::bind_keys(cx);
             cx.set_reduce_motion(!animations_enabled());
-            open_window(backend(paths.roaming, &settings), settings, cx);
+            let (go, wait) = async_channel::bounded(1);
+            // The version before may still take this one back, together with the queue.
+            let wait = matches!(started, Started::AfterUpdate(_)).then_some(wait);
+            let backend = backend(paths, &settings, &updating, wait, &engine);
+            open_window(backend, settings, updating, started, go, cx);
             come_forward_when_asked(guard, cx);
         });
+    // The window is gone. The process must not end before the queue is written.
+    if let Some(engine) = to_stop.get() {
+        shut_down(engine);
+    }
+}
+
+/// The right to be the only one with this data. Without it another copy runs, and the user has
+/// been told.
+fn claim(paths: &Paths) -> Option<InstanceGuard> {
+    match claim_instance(&paths.roaming) {
+        Instance::First(guard) => return Some(guard),
+        Instance::Second { called: true } => {}
+        Instance::Second { called: false } => say_already_running(),
+    }
+    None
+}
+
+/// Puts in an update that has waited for this start. The process ends in here if there is one, so
+/// what is given back is the guard for going on as this version.
+fn put_in_waiting(
+    Updating { updater, exe }: &Updating,
+    started: &Started,
+    settings: &Settings,
+    guard: InstanceGuard,
+    paths: &Paths,
+) -> Option<InstanceGuard> {
+    let wanted = *started == Started::Normally && settings.app_updates && !is_scene();
+    if !wanted || updater.ready().is_none() || updater.prepare(exe).is_err() {
+        return Some(guard);
+    }
+    guard.release();
+    // It comes back only if nothing could be started, not even this version again.
+    updater.swap_and_restart();
+    claim(paths)
+}
+
+fn shut_down(engine: &Engine) {
+    let (answer, done) = async_channel::bounded(1);
+    engine.send(Command::Shutdown(answer));
+    let end = Instant::now() + SHUTDOWN;
+    while done.try_recv() == Err(TryRecvError::Empty) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A release build has no console, so a panic would leave no trace.
@@ -138,48 +205,43 @@ fn for_trials(settings: Settings) -> Settings {
     settings
 }
 
-fn backend(data: PathBuf, settings: &Settings) -> Box<dyn Backend> {
+/// The engine is also left in `kept`, for its end.
+fn backend(
+    paths: Paths,
+    settings: &Settings,
+    updating: &Updating,
+    go: Option<Receiver<()>>,
+    kept: &OnceCell<Arc<Engine>>,
+) -> Box<dyn Backend> {
     #[cfg(debug_assertions)]
     if let Ok(scene) = std::env::var("BLINKSAVE_SCENE") {
         return Box::new(fake::FakeBackend::new(&scene, settings.clone()));
     }
     let _ = settings;
-    Box::new(NoEngine::new(&data))
+    let updater = updating.updater.clone();
+    let start = || Arc::new(Engine::start(paths, Sources::default(), updater, go));
+    Box::new(kept.get_or_init(start).clone())
 }
 
-/// Holds the place of the engine until the two are joined. It keeps the
-/// settings and does nothing else.
-struct NoEngine {
-    settings: Mutex<SettingsFile>,
-    updates: async_channel::Receiver<Update>,
-    _open: async_channel::Sender<Update>,
+#[cfg(debug_assertions)]
+fn is_scene() -> bool {
+    std::env::var_os("BLINKSAVE_SCENE").is_some()
 }
 
-impl NoEngine {
-    fn new(data: &Path) -> Self {
-        let (_open, updates) = async_channel::unbounded();
-        Self {
-            settings: Mutex::new(SettingsFile::open(data).0),
-            updates,
-            _open,
-        }
-    }
+#[cfg(not(debug_assertions))]
+fn is_scene() -> bool {
+    false
 }
 
-impl Backend for NoEngine {
-    fn send(&self, command: Command) {
-        if let Command::Set(settings) = command {
-            let file = self.settings.lock();
-            file.unwrap_or_else(PoisonError::into_inner).set(settings);
-        }
-    }
-
-    fn updates(&self) -> async_channel::Receiver<Update> {
-        self.updates.clone()
-    }
-}
-
-fn open_window(backend: Box<dyn Backend>, settings: Settings, cx: &mut App) {
+/// `go` hears when the first frame was drawn.
+fn open_window(
+    backend: Box<dyn Backend>,
+    settings: Settings,
+    updating: Updating,
+    started: Started,
+    go: Sender<()>,
+    cx: &mut App,
+) {
     let place = settings.window_place.as_deref();
     let (place, usual) = wanted_size(place.and_then(SavedWindow::from_text));
     let (ids, areas): (Vec<_>, Vec<_>) = displays(cx).into_iter().unzip();
@@ -201,11 +263,32 @@ fn open_window(backend: Box<dyn Backend>, settings: Settings, cx: &mut App) {
         ..Default::default()
     };
     cx.open_window(options, |window, cx| {
-        let shell = cx.new(|cx| Shell::new(backend, settings, window, cx));
+        let real = (!is_scene()).then(|| updating.clone());
+        let shell = cx.new(|cx| Shell::new(backend, real, settings, window, cx));
         shell.focus_handle(cx).focus(window, cx);
+        if let Started::UpdateFailed(why) = &started {
+            shell.update(cx, |shell, cx| shell.show_toast(why.clone(), None, cx));
+        }
+        // The first of these comes before the frame is on the screen.
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |_, _| after_first_frame(updating, started, go));
+        });
         cx.new(|cx| Root::new(shell, window, cx))
     })
     .expect("the window could not be opened");
+}
+
+/// From here on this version counts as one that works. It touches files, so not on the thread of
+/// the window.
+fn after_first_frame(Updating { updater, exe }: Updating, started: Started, go: Sender<()>) {
+    let tell = move || {
+        updater.first_frame(&exe, &started);
+        let _ = go.try_send(());
+    };
+    let thread = std::thread::Builder::new().name("first-frame".into());
+    thread
+        .spawn(tell)
+        .expect("Windows gives the app its first threads");
 }
 
 /// Debug builds take the size from `BLINKSAVE_WINDOW`, such as 980x720.

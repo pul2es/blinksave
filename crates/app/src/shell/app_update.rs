@@ -17,6 +17,7 @@ use super::{
     controls::{Size, button, segmented},
     days,
     parts::tabular,
+    restart::Restart,
     settings::{Row, app_named, change},
     words::size_of,
 };
@@ -41,14 +42,13 @@ pub(super) struct Asked {
 
 impl Shell {
     pub(super) fn set_app_update(&mut self, state: AppUpdateState, cx: &mut Context<Self>) {
+        let was_ready = self.update_ready();
         self.app_update = Some(state);
+        if self.update_ready() && !was_ready {
+            self.ready_since = Some(cx.background_executor().now());
+        }
         self.settings_page.app_asked = None;
         cx.notify();
-    }
-
-    fn restart_to_update(&mut self, cx: &mut Context<Self>) {
-        // The updater is joined to the window together with the engine.
-        self.show_toast("Couldn't restart: there is no updater yet", None, cx);
     }
 
     pub(super) fn update_rows(
@@ -136,11 +136,14 @@ impl Shell {
         let slow = is_slow(&self.settings_page.app_asked);
         let (row, control) = match &self.app_update {
             Some(AppUpdateState::Ready(new)) => {
-                let row = row("Without a restart it is put in at the next start".into())
-                    .named(format!("{} is ready", app_named(&new.version)));
-                let restart = button("restart", "Restart to update", false, p)
+                let about = match self.restart {
+                    Restart::AfterDownloads => "Blinksave restarts when the downloads are done",
+                    _ => "Without a restart it is put in at the next start",
+                };
+                let row = row(about.into()).named(format!("{} is ready", app_named(&new.version)));
+                let restart = button("restart", self.restart_label(), false, p)
                     .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)));
-                (row, restart)
+                (row, waiting(restart, self.restart == Restart::Now))
             }
             Some(AppUpdateState::Downloading { done, total }) => {
                 let about = format!("Getting a newer version, {}", size_of(*done, *total));

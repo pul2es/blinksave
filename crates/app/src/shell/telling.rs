@@ -1,0 +1,112 @@
+//! What the app tells outside of its window: how far the downloads are, in the taskbar, and that
+//! they are done, in a notification of Windows.
+
+use std::collections::HashSet;
+
+use blinksave_engine::queue::{Job, JobId, State};
+use gpui::{App, Context, SystemNotification, Window};
+
+use super::{Shell, line::progress};
+use crate::platform::{Progress, Taskbar, handle_of};
+
+/// The name of the one notification. A new one replaces it.
+const DONE: &str = "all-done";
+
+#[derive(Default)]
+pub(super) struct Telling {
+    taskbar: Taskbar,
+    /// The rows that were under way since nothing was. One that is saved still counts, or the
+    /// progress would go back.
+    together: HashSet<JobId>,
+}
+
+/// Something is being done for it, or will be without the user.
+pub(super) fn is_under_way(state: &State) -> bool {
+    match state {
+        State::Waiting
+        | State::Starting
+        | State::Running
+        | State::Pausing
+        | State::Live
+        | State::Finishing(_)
+        | State::Offline { .. } => true,
+        State::Reading | State::Ready | State::Paused | State::Saved(_) | State::Failed(_) => false,
+    }
+}
+
+impl Shell {
+    pub(super) fn show_in_taskbar(&mut self, window: &Window) {
+        let progress = self.progress();
+        if let Some(window) = handle_of(window) {
+            self.telling.taskbar.show(window, progress);
+        }
+    }
+
+    fn progress(&mut self) -> Progress {
+        let under_way = self.rows().filter(|job| is_under_way(&job.state));
+        let under_way: Vec<JobId> = under_way.map(|job| job.id).collect();
+        if under_way.is_empty() {
+            self.telling.together.clear();
+            return Progress::None;
+        }
+        self.telling.together.extend(under_way);
+        let (mut done, mut all, mut known) = (0., 0., false);
+        for job in self.rows() {
+            if !self.telling.together.contains(&job.id) {
+                continue;
+            }
+            let weight = videos_of(job);
+            let part = match job.state {
+                State::Saved(_) | State::Finishing(_) => 1.,
+                // A recording has no end that could be known, and the others wait for the user.
+                State::Live | State::Paused | State::Failed(_) => continue,
+                _ => f64::from(progress(job)),
+            };
+            known |= job.total.is_some();
+            done += weight * part;
+            all += weight;
+        }
+        if all == 0. {
+            Progress::None
+        } else if known {
+            Progress::Part((done / all * 100.) as u8)
+        } else {
+            Progress::Unknown
+        }
+    }
+
+    /// Only if the user is elsewhere.
+    pub(super) fn tell_all_done(saved: usize, window: &Window, cx: &App) {
+        if window.is_window_active() {
+            return;
+        }
+        let title = if saved == 1 {
+            "1 download saved".into()
+        } else {
+            format!("{saved} downloads saved")
+        };
+        cx.show_system_notification(SystemNotification {
+            tag: DONE.into(),
+            title: title.into(),
+            body: "".into(),
+            actions: Vec::new(),
+        });
+    }
+
+    /// Who is in the window needs no notification about it.
+    pub(super) fn window_activated(&self, window: &Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            cx.dismiss_system_notification(DONE);
+        }
+    }
+}
+
+/// How much of the whole a row is.
+fn videos_of(job: &Job) -> f64 {
+    let entries = job.media.as_ref().map_or(0, |media| media.entries.len());
+    match job.total {
+        // Of a playlist only the chosen videos count, in thousandths.
+        Some(total) if entries > 0 => total as f64 / 1000.,
+        _ => 1.,
+    }
+}
