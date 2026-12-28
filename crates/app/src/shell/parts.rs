@@ -8,11 +8,11 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, Context, Div, Element,
-    FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, Render, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, Svg,
-    TextRun, Window, WindowControlArea, black, canvas, div, ease_out_quint, font, point,
-    prelude::FluentBuilder as _, relative, rgb, size, svg,
+    AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, Context, Div, Element, ElementId,
+    FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, Point, Render, SharedString, Size, Stateful, StatefulInteractiveElement,
+    Styled, Svg, TextRun, Window, WindowControlArea, black, canvas, div, ease_out_quint, font,
+    point, prelude::FluentBuilder as _, relative, rgb, size, svg,
 };
 use gpui_component::{
     FocusTrapElement as _,
@@ -128,6 +128,62 @@ where
             }
         })
         .child(bar)
+}
+
+/// Scrolls `list` so far that `row` is seen whole, when the keyboard comes to
+/// the row or to something in it. The mouse never moves the list this way.
+/// `key` is the row's own in this list.
+pub fn follow_focus<H>(
+    row: Stateful<Div>,
+    key: impl Into<ElementId>,
+    list: &H,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div>
+where
+    H: ScrollbarHandle + Clone,
+{
+    let state = window.use_keyed_state(key, cx, |_, cx| {
+        (cx.focus_handle(), Rc::new(Cell::new(false)))
+    });
+    let (focus, had) = state.read(cx).clone();
+    let list = list.clone();
+    row.relative()
+        .track_focus(&focus)
+        // A click beside its buttons leaves the keyboard where it was.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .child(
+            canvas(
+                move |row, window, cx| {
+                    let has = focus.contains_focused(window, cx);
+                    if has && !had.replace(has) && window.last_input_was_keyboard() {
+                        bring_into_view(&list, row, window);
+                    }
+                    had.set(has);
+                },
+                |_, _, _, _| (),
+            )
+            .absolute()
+            .inset_0(),
+        )
+}
+
+fn bring_into_view(list: &impl ScrollbarHandle, row: Bounds<Pixels>, window: &mut Window) {
+    let (view, was, margin) = (list.viewport_bounds(), list.offset(), px(8.));
+    let above = view.top() + margin - row.top();
+    let below = row.bottom() - (view.bottom() - margin);
+    // The top counts more if it does not fit.
+    let by = if above > gpui::px(0.) {
+        above
+    } else {
+        -below.max(gpui::px(0.)).min(-above)
+    };
+    let most = (list.content_size().height - view.size.height).max(gpui::px(0.));
+    let y = (was.y + by).clamp(-most, gpui::px(0.));
+    if y != was.y {
+        list.set_offset(point(was.x, y));
+        window.request_animation_frame();
+    }
 }
 
 pub fn icon(name: &str, colour: u32) -> Svg {

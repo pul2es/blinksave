@@ -116,18 +116,21 @@ pub enum Size {
     Settings,
 }
 
-/// Opens a menu, and shows what is chosen there. `open`: the menu is there.
+/// Opens a menu, and shows the `value` that is chosen there. `name` says of
+/// what, for screen readers. `open`: the menu is there.
 pub fn list_button(
     id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
+    name: impl Into<SharedString>,
+    value: impl Into<SharedString>,
     size: Size,
     open: bool,
     p: &Palette,
 ) -> Stateful<Div> {
-    let label = label.into();
+    let value = value.into();
     let (hover, pressed) = (p.over(if open { PRESSED } else { HOVER }), p.over(PRESSED));
-    let button = control(id, Role::Button, rgb(mix(p.accent, p.page, 0.8)))
-        .aria_label(label.clone())
+    let button = control(id, Role::ComboBox, rgb(mix(p.accent, p.page, 0.8)))
+        .aria_label(name)
+        .aria_value(value.clone())
         .aria_expanded(open)
         .rounded(px(8.))
         .bg(p.over(if open { PRESSED } else { REST }))
@@ -144,7 +147,7 @@ pub fn list_button(
         Size::Settings => button.h(px(34.)).pl(px(12.)).pr(px(10.)).gap(px(8.)),
     };
     button
-        .child(label)
+        .child(value)
         .child(icon("caret-down", p.on_page(0.6)).size(px(12.)))
 }
 
@@ -196,24 +199,28 @@ fn toggled(on: bool) -> Toggled {
 }
 
 /// A value between a minus and a plus. `least` and `most`: it is at that end.
-/// `step` gets -1 or 1.
+/// `name` says of what, for screen readers. `step` gets -1 or 1.
 pub fn stepper(
     id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
     value: impl Into<SharedString>,
     least: bool,
     most: bool,
     p: &Palette,
     step: impl Fn(i32, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let (name, value) = (name.into(), value.into());
     let step = std::rc::Rc::new(step);
-    let end = |id: &'static str, name, label: &'static str, way: i32, off: bool| {
+    let end = |id: &'static str, sign, word: &str, way: i32, off: bool| {
         let step = step.clone();
+        let label = SharedString::from(format!("{name}: {word}"));
         let shade = if off { 0.28 } else { 0.74 };
-        let sign = Lively::new(icon(name, p.on_page(shade)).size(px(14.)));
+        let sign = Lively::new(icon(sign, p.on_page(shade)).size(px(14.)));
         if off {
             // It keeps its place, and the keyboard if it had it.
             return control(id, Role::Button, rgb(p.on_page(0.6)))
                 .aria_label(label)
+                .aria_value(value.clone())
                 .size(px(28.))
                 .rounded(px(5.))
                 .cursor_default()
@@ -221,17 +228,21 @@ pub fn stepper(
         }
         small_button_with(id, sign, p)
             .aria_label(label)
+            .aria_value(value.clone())
             .rounded(px(5.))
             .on_click(move |_: &ClickEvent, window, cx| step(way, window, cx))
     };
-    let value = tabular(div())
+    let shown = tabular(div())
         .min_w(px(48.))
         .flex()
         .justify_center()
         .font_weight(FontWeight::MEDIUM)
-        .child(value.into());
+        .child(value.clone());
     div()
         .id(id)
+        .role(Role::SpinButton)
+        .aria_label(name.clone())
+        .aria_value(value.clone())
         .h(px(34.))
         .p(px(3.))
         .rounded(px(8.))
@@ -239,9 +250,9 @@ pub fn stepper(
         .flex_none()
         .items_center()
         .bg(p.over(REST))
-        .child(end("less", "minus", "Less", -1, least))
-        .child(value)
-        .child(end("more", "plus", "More", 1, most))
+        .child(end("less", "minus", "less", -1, least))
+        .child(shown)
+        .child(end("more", "plus", "more", 1, most))
 }
 
 /// How many of the things that a checkbox stands for are taken.
