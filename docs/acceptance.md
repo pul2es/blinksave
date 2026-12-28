@@ -17,6 +17,17 @@ each time (`BLINKSAVE_DATA`, debug and release builds know it).
 | Close during a download | The same | The process ended in less than 0.5 s, and no yt-dlp, ffmpeg or Deno was left |
 | Open again | The same | The row was `Paused`, and `Resume` finished the file |
 
+## Faults on the way
+
+The real engine and the real yt-dlp against local servers that misbehave on purpose. Saved files
+were compared with the source by their decoded pictures and sound.
+
+| Tried | Outcome |
+|---|---|
+| Line cut for 1 s to for ever, with pauses, kills and closing, in 124 random runs | All 298 saved files were identical to the source |
+| Sign-in pages in the middle, error answers, servers that tell no size, in 200 random runs | No damaged file was saved |
+| 140 kills aimed at the start of a program | No program and no temporary folder left |
+
 ## Updates of the app
 
 Debug builds of four versions, a local server and a key pair made for this only.
@@ -72,6 +83,13 @@ behind.
 
 - Windows loads four DLLs from the folder of the program before the app can prevent it, see above.
 - Deno keeps its cache in Blinksave's own folder, and uninstalling removes it.
+- A site that always breaks off a piece of a stream exactly between two packets looks like a site
+  with a gap of its own. Such a video is saved with the gap.
+- A sign-in page of a public network that lasts longer than about 13 s ends the download with a
+  reason. `Retry` goes on with the good pieces.
+- When another program makes the window repaint many times at once, as some screenshot tools do, a
+  single picture can be plain grey. In 43,000 looks at the screen during usual scrolling it never
+  was.
 
 ## Not tried
 
