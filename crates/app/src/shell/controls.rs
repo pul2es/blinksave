@@ -14,6 +14,10 @@ use crate::{
     zoom::px,
 };
 
+/// In the settings a control is at least this wide, so that their left edges
+/// are in one line too.
+pub const LEAST: f32 = 116.;
+
 /// The ground of a control at rest, under the mouse, and pressed or open.
 const REST: f32 = 0.08;
 const HOVER: f32 = 0.13;
@@ -209,7 +213,13 @@ pub fn list_button(
             .pr(px(7.))
             .gap(px(6.))
             .text_size(px(13.)),
-        Size::Settings => button.h(px(34.)).pl(px(12.)).pr(px(10.)).gap(px(8.)),
+        Size::Settings => button
+            .h(px(34.))
+            .min_w(px(LEAST))
+            .justify_between()
+            .pl(px(12.))
+            .pr(px(10.))
+            .gap(px(8.)),
     };
     button
         .child(div().min_w_0().truncate().child(value))
@@ -235,7 +245,8 @@ pub fn segmented(
             .rounded(px(5.))
             .map(|d| match size {
                 Size::Row => d.h(px(24.)).px(px(8.)).text_size(px(13.)),
-                Size::Settings => d.h(px(28.)).px(px(11.)),
+                // Two short ones share the least width equally.
+                Size::Settings => d.h(px(28.)).px(px(11.)).min_w(px((LEAST - 9.) / 2.)),
             })
             .map(|d| match on {
                 true => d.bg(p.over(0.16)).text_color(rgb(p.ink)),
@@ -244,6 +255,7 @@ pub fn segmented(
                     .hover(move |d| d.bg(hover))
                     .active(move |d| d.bg(pressed)),
             })
+            .flex_grow_1()
             .child(label)
             .on_click(move |_, window, cx| pick(ix, window, cx))
     };
@@ -254,6 +266,7 @@ pub fn segmented(
         .flex_none()
         .p(px(3.))
         .gap(px(if size == Size::Row { 2. } else { 3. }))
+        .when(size == Size::Settings, |d| d.min_w(px(LEAST)))
         .rounded(px(8.))
         .bg(p.over(REST))
         .children(options.iter().enumerate().map(option))
@@ -309,11 +322,13 @@ pub fn stepper(
         .aria_label(name.clone())
         .aria_value(value.clone())
         .h(px(34.))
+        .min_w(px(LEAST))
         .p(px(3.))
         .rounded(px(8.))
         .flex()
         .flex_none()
         .items_center()
+        .justify_between()
         .bg(p.over(REST))
         .child(end("less", "minus", "less", -1, least))
         .child(shown)

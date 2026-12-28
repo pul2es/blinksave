@@ -17,10 +17,10 @@ use blinksave_engine::{
     app_update::AppUpdateState,
     history::HistoryEntry,
     paths::Paths,
-    queue::{Job, JobId, SavedFile, State, Step},
+    queue::{Job, JobId, SavedFile, State, Step, Unprepared},
     settings::Settings,
     tools::{Busy, ToolStatus},
-    ytdlp::Container,
+    ytdlp::{Container, Kind},
 };
 
 pub use scenes::SCENES;
@@ -28,8 +28,13 @@ pub use scenes::SCENES;
 /// Nothing changes more often than this.
 const TICK: Duration = Duration::from_millis(100);
 
+/// How many ticks it takes to prepare a video for editing.
+const PREPARING: f64 = 120.;
+
 /// How far the header of a playlist is, is told in such parts of a video.
 const SHARE: u64 = 1000;
+/// And how far one is whose download is whole.
+const DOWNLOAD: u64 = 900;
 
 pub struct FakeBackend {
     commands: Sender<Command>,
@@ -216,6 +221,10 @@ impl World {
                     false => State::Ready,
                 }
             }
+            // It was paused while it was prepared.
+            State::Starting if ticks > 8 && job.done > 0 && job.total == Some(job.done) => {
+                State::Finishing(Step::Preparing)
+            }
             State::Starting if ticks > 8 => match job.is_live() {
                 true => State::Live,
                 false => State::Running,
@@ -237,11 +246,27 @@ impl World {
                 }
             }
             State::Pausing if ticks > 5 => State::Paused,
-            State::Finishing(Step::Joining) if ticks > 12 => match job.choice.subs.is_empty() {
-                true => State::Saved(saved(job)),
-                false => State::Finishing(Step::Subtitles),
-            },
-            State::Finishing(_) if ticks > 12 => State::Saved(saved(job)),
+            State::Finishing(Step::Preparing) => {
+                // The first number and the guess take a moment.
+                let share = f64::from(ticks) / PREPARING;
+                job.prepared = (ticks > 5).then_some(share);
+                let left = TICK.mul_f64(PREPARING * (1. - share).max(0.));
+                job.left = (ticks > 30).then_some(left);
+                if share < 1. {
+                    let job = job.clone();
+                    return self.tell(Update::Job(job));
+                }
+                State::Saved(saved(job, true))
+            }
+            State::Finishing(Step::Joining) if ticks > 12 && !job.choice.subs.is_empty() => {
+                State::Finishing(Step::Subtitles)
+            }
+            State::Finishing(_) if ticks > 12 => {
+                match self.settings.prepare_for_editing && job.choice.kind == Kind::Video {
+                    true => State::Finishing(Step::Preparing),
+                    false => State::Saved(saved(job, false)),
+                }
+            }
             State::Offline { again_at } if SystemTime::now() >= *again_at => State::Running,
             _ => return,
         };
@@ -253,6 +278,7 @@ impl World {
         row.ticks = 0;
         row.held = false;
         row.job.speed = None;
+        (row.job.prepared, row.job.left) = (None, None);
         row.job.state = state;
         let job = row.job.clone();
         if let State::Saved(file) = &job.state {
@@ -288,7 +314,7 @@ impl World {
                 continue;
             }
             let mut job = header.job.clone();
-            job.state = together(&videos, &job);
+            job.state = together(&videos);
             job.total = Some(videos.len() as u64 * SHARE);
             job.done = videos.iter().map(|video| share(video)).sum();
             let speed: f64 = videos.iter().filter_map(|video| video.speed).sum();
@@ -366,8 +392,17 @@ impl World {
                 let ids: Vec<_> = self.rows.iter().map(|row| row.job.id).collect();
                 ids.into_iter().for_each(|id| self.each_with(id, pause));
             }
-            // Nothing is prepared here yet.
-            Command::SkipPreparing(_) => {}
+            Command::SkipPreparing(id) => {
+                for ix in 0..self.rows.len() {
+                    let job = &self.rows[ix].job;
+                    let meant = job.id == id || job.group == Some(id);
+                    if meant && job.state == State::Finishing(Step::Preparing) {
+                        let mut file = saved(job, false);
+                        file.unprepared = Some(Unprepared::Skipped);
+                        self.turn(ix, State::Saved(file));
+                    }
+                }
+            }
             Command::StopAndKeep(id) => {
                 self.each_with(id, |_| Some(State::Finishing(Step::Joining)));
             }
@@ -554,7 +589,7 @@ impl World {
 
 fn pause(state: &State) -> Option<State> {
     match state {
-        State::Running => Some(State::Pausing),
+        State::Running | State::Finishing(Step::Preparing) => Some(State::Pausing),
         State::Starting | State::Waiting | State::Offline { .. } => Some(State::Paused),
         _ => None,
     }
@@ -577,7 +612,7 @@ fn goes_on(state: &State) -> bool {
 }
 
 /// The first state that one of the videos has decides.
-fn together(videos: &[&Job], header: &Job) -> State {
+fn together(videos: &[&Job]) -> State {
     let find = |fits: fn(&State) -> bool| {
         let mut states = videos.iter().map(|video| &video.state);
         states.find(|state| fits(state)).cloned()
@@ -595,11 +630,14 @@ fn together(videos: &[&Job], header: &Job) -> State {
         .or_else(|| find(|state| *state == State::Ready))
         .unwrap_or_else(|| {
             State::Saved(SavedFile {
-                path: header.folder.clone(),
+                path: scenes::made_folder(),
                 bytes: videos.iter().map(|video| video.done).sum(),
                 without_subs: false,
                 height: None,
-                unprepared: None,
+                unprepared: videos.iter().find_map(|video| match &video.state {
+                    State::Saved(file) => file.unprepared.clone(),
+                    _ => None,
+                }),
             })
         })
 }
@@ -607,7 +645,7 @@ fn together(videos: &[&Job], header: &Job) -> State {
 fn share(video: &Job) -> u64 {
     match (&video.state, video.total) {
         (State::Saved(_), _) => SHARE,
-        (_, Some(total)) if total > 0 => video.done * SHARE / total,
+        (_, Some(total)) if total > 0 => video.done * DOWNLOAD / total,
         _ => 0,
     }
 }
@@ -616,12 +654,13 @@ fn is_header(job: &Job, rows: &[Row]) -> bool {
     rows.iter().any(|row| row.job.group == Some(job.id))
 }
 
-fn saved(job: &Job) -> SavedFile {
+fn saved(job: &Job, prepared: bool) -> SavedFile {
     let title = job.media.as_ref().map_or("Video", |media| &media.title);
     let others = job.media.as_ref().map(|media| &media.other_endings);
     let height = job.choice.height.unwrap_or(2160);
     let other = others.is_some_and(|others| others.iter().any(|(other, _)| *other == height));
     let container = match job.choice.container {
+        _ if prepared => Container::Mp4,
         Container::Mp4 if other => Container::Mkv,
         container => container,
     };

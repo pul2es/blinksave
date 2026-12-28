@@ -376,6 +376,11 @@ impl Shell {
         }
     }
 
+    /// Whether files are prepared for editing.
+    fn editing(&self) -> bool {
+        self.settings.prepare_for_editing
+    }
+
     /// The rows of Downloads from top to bottom. A playlist is one.
     pub fn rows(&self) -> impl Iterator<Item = &Job> {
         let jobs = self.order.iter().filter_map(|id| self.jobs.get(id));

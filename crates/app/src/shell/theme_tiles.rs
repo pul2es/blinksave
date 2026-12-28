@@ -14,17 +14,23 @@ use crate::{
     zoom::{Layout, px},
 };
 
+/// How high the drawing of a window is, and the picture that shows it.
 const HEIGHT: f32 = 88.;
+const SHOWN: f32 = 56.;
 
 impl Shell {
     pub(super) fn theme_tiles(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let tiny = self.layout() == Layout::Tiny;
-        // No theme is alone in the last row.
-        let columns = match self.width {
-            width if width < 280. => 1,
-            _ if tiny => 2,
-            _ => 4,
+        let most = match self.layout() {
+            _ if self.width < 280. => 1,
+            _ if self.width < 340. => 2,
+            Layout::Tiny => 3,
+            Layout::Narrow => 4,
+            Layout::Wide => 6,
         };
+        // No theme is alone in the last row, also when the user has added some.
+        let many = themes().len();
+        let columns = (2..=most).rev().find(|columns| many % columns != 1);
+        let columns = columns.unwrap_or(most);
         let now = self.settings.theme.as_deref();
         let on = themes().iter().position(|theme| Some(theme.name) == now);
         let on = on.unwrap_or(0);
@@ -60,18 +66,20 @@ impl Shell {
             .role(Role::RadioGroup)
             .track_focus(&page.themes)
             .on_key_down(keys)
-            .mt(px(7.))
+            .pt(px(12.))
+            .pb(px(14.))
             // The ring of a tile stands out by this much.
             .mx(px(-5.))
             .grid()
             .grid_cols(columns as u16)
-            .gap(px(if tiny { 12. } else { 16. }))
+            .gap_x(px(8.))
+            .gap_y(px(12.))
             .children(tiles);
         let problems = themes::problems();
         div().child(tiles).when(!problems.is_empty(), |d| {
             d.child(
                 div()
-                    .pt(px(12.))
+                    .pb(px(14.))
                     .text_size(px(13.))
                     .line_height(px(19.))
                     .text_color(rgb(self.palette.warning()))
@@ -88,10 +96,10 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let p = &self.palette;
-        let name = theme.name;
+        let (name, ground) = (theme.name, p.card());
         let (edge, hover) = match on {
             true => (p.accent, p.accent),
-            false => (p.page, p.on_page(0.2)),
+            false => (ground, p.on_page(0.2)),
         };
         div()
             .id(name)
@@ -107,8 +115,8 @@ impl Shell {
                     .p(px(3.))
                     .border_2()
                     .border_color(rgb(edge))
-                    .bg(rgb(p.page))
-                    .when(on && focused, |d| d.shadow(ring_beside(p.page, p)))
+                    .bg(rgb(ground))
+                    .when(on && focused, |d| d.shadow(ring_beside(ground, p)))
                     .group_hover(name, move |d| d.border_color(rgb(hover)))
                     .child(small_window(theme)),
             )
@@ -120,6 +128,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(name)
                     .when(on, |d| d.child(icon("check", p.accent).size(px(15.)))),
@@ -156,8 +165,14 @@ fn reveal(scroll: ScrollHandle, id: &'static str) -> impl IntoElement {
     .inset_0()
 }
 
+/// A length in the drawing.
+fn drawn(length: f32) -> Pixels {
+    px(length * SHOWN / HEIGHT)
+}
+
 /// A row with a download, under the field and a tab, in the colours of `t`.
 fn small_window(t: &'static Palette) -> Div {
+    let px = drawn;
     let bar = |left: f32, top: f32, height: f32, colour: u32| {
         div()
             .absolute()
@@ -170,7 +185,7 @@ fn small_window(t: &'static Palette) -> Div {
         .relative()
         .h(px(HEIGHT))
         .w_full()
-        .rounded(px(8.))
+        .rounded(crate::zoom::px(8.))
         .overflow_hidden()
         .bg(rgb(t.shell))
         .child(
@@ -224,7 +239,7 @@ fn small_window(t: &'static Palette) -> Div {
 /// The sheet with its tab. It runs out of the picture at the right and at the
 /// bottom, where only the corner of the picture itself is round.
 fn sheet(picture: Bounds<Pixels>) -> Option<Path<Pixels>> {
-    let origin = picture.origin;
+    let (origin, px) = (picture.origin, drawn);
     let to = |(x, y): (f32, f32)| {
         (
             origin.x.as_f32() + px(x).as_f32(),

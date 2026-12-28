@@ -3,8 +3,8 @@
 use std::time::SystemTime;
 
 use blinksave_engine::{
-    queue::{Job, State, Step},
-    ytdlp::{Choice, Container, Kind, Problem},
+    queue::{Job, SavedFile, State, Step, Unprepared},
+    ytdlp::{Container, Kind, Problem},
 };
 
 use super::words::{
@@ -64,16 +64,25 @@ impl Line {
 }
 
 /// How far the videos of a playlist are.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Together {
     pub all: usize,
     pub saved: usize,
     pub failed: usize,
+    /// How many of the saved ones are not prepared for editing.
+    pub unprepared: usize,
+    /// Some are being prepared, and none is on its way here.
+    pub prepares: bool,
+    /// Nothing will be on its way here after that either.
+    pub only_prepares: bool,
+    /// The format that all saved files have.
+    pub format: Option<String>,
     /// How many bytes are still to come, as far as one can guess.
     pub left: Option<f64>,
 }
 
 /// What the line depends on besides the job.
+#[derive(Default)]
 pub struct Around {
     /// For the header of a playlist.
     pub videos: Option<Together>,
@@ -82,6 +91,10 @@ pub struct Around {
     /// There is little room, and even less.
     pub tiny: bool,
     pub slim: bool,
+    /// So little that the longest words do not fit beside their button.
+    pub tight: bool,
+    /// The longest words have no room for more after them.
+    pub narrow: bool,
     /// The choices of a ready row that no button beside it shows.
     pub hidden: Option<String>,
     /// The state has lasted long enough to be told.
@@ -92,6 +105,10 @@ pub struct Around {
     pub missing: bool,
     /// Nothing can begin before the tools are there.
     pub no_tools: bool,
+    /// Files are prepared for editing.
+    pub editing: bool,
+    /// It is paused, and only its preparing is left.
+    pub prepares: bool,
 }
 
 fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
@@ -100,12 +117,15 @@ fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
 }
 
 const AGAIN: &str = "Trying again";
+const PREPARING: &str = "Preparing for editing";
+/// Where there is little room.
+const PREPARING_SHORT: &str = "Preparing";
 
 /// None: the state is too young to be told.
 pub fn line(job: &Job, around: &Around) -> Option<Line> {
     let tiny = around.tiny;
     let wide = |text: String| (!tiny).then_some(text);
-    let what = || what(job);
+    let what = || what(job, around.editing);
     // The file came whole but wrong, so the bar begins once more. That takes
     // room, so the speed gives way, and in a tiny row the time.
     let again = job.refused.is_some();
@@ -130,9 +150,16 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
         }
         State::Ready => Line::plain(joined([Some(site(job)), around.hidden.clone()])),
         State::Waiting => {
-            let size = wanted(job).filter(|_| around.videos.is_none());
+            let size = wanted(job, around.editing).filter(|_| around.videos.is_none());
             let size = size.map(self::size).and_then(wide);
             Line::plain(joined([Some("Waiting".into()), Some(what()), size]))
+        }
+        State::Running if around.videos.as_ref().is_some_and(|v| v.prepares) => {
+            let videos = around.videos.as_ref();
+            Line::plain(joined([
+                videos.map(|videos| format!("{} of {}", videos.saved, videos.all)),
+                Some(if tiny { PREPARING_SHORT } else { PREPARING }.into()),
+            ]))
         }
         State::Running => Line::figures(match (&around.videos, job.total) {
             (Some(videos), _) => joined([
@@ -155,6 +182,10 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
                 around.speed.map(speed).and_then(beside),
             ]),
         }),
+        State::Paused if around.prepares => Line::plain(joined([
+            Some("Paused".into()),
+            Some(if tiny { PREPARING_SHORT } else { PREPARING }.into()),
+        ])),
         State::Paused => Line::plain(joined([
             Some("Paused".into()),
             match (&around.videos, job.total) {
@@ -168,16 +199,28 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             Some("Recording live".into()),
             Some(size(job.done)),
         ])),
+        State::Finishing(Step::Preparing) => Line::figures(joined([
+            Some(match around.tight {
+                true => PREPARING_SHORT.into(),
+                false => PREPARING.into(),
+            }),
+            job.prepared
+                .map(|share| format!("{}%", whole_percent(share))),
+            job.left
+                .map(|left| time_left(left.as_secs_f64()))
+                .and_then(wide),
+        ])),
         State::Finishing(step) => Line::plain(match step {
-            _ if job.is_live() && *step != Step::Preparing => "Closing the recording...",
+            Step::Converting if job.is_live() && to_wav(job) => "Changing to WAV...",
+            _ if job.is_live() => "Closing the recording...",
             _ if tiny => "Finishing...",
             Step::Joining => "Putting video and sound together...",
             // The site has all others itself, as a rule. Then they are not changed.
             Step::Converting if job.choice.container == Container::Mp3 => "Changing to MP3...",
-            Step::Converting if job.choice.container == Container::Wav => "Changing to WAV...",
+            Step::Converting if to_wav(job) => "Changing to WAV...",
             Step::Converting => "Finishing the sound...",
             Step::Subtitles => "Adding subtitles...",
-            Step::Preparing => "Preparing for editing...",
+            Step::Preparing => PREPARING,
         }),
         State::Offline { again_at } => {
             let left = again_at
@@ -192,12 +235,31 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
         }
         State::Saved(_) if around.missing => Line::plain(MISSING),
         State::Saved(file) => {
-            let what = match around.videos {
+            let what = match &around.videos {
                 // It names the folder of its videos.
-                Some(_) => what(),
+                Some(videos) => match &videos.format {
+                    Some(format) => what_of(job, format),
+                    None => what(),
+                },
                 None => what_file(job.choice.kind, file, height(job)),
             };
             let what = Some(what).filter(|what| !what.is_empty());
+            if let Some(why) = &file.unprepared {
+                // Those of a playlist can differ.
+                let what = what.filter(|_| around.videos.is_none());
+                let words = unprepared(job, file, around.videos.as_ref(), tiny);
+                let mut whole = why_unprepared(job, file, why);
+                let rest = joined([what, Some(size(file.bytes))]);
+                // With the subtitles it is so long that the end can be cut.
+                if around.narrow || file.without_subs {
+                    whole = format!("{whole}\n{rest}");
+                }
+                let words = match around.narrow {
+                    true => words,
+                    false => joined([Some(words), Some(rest)]),
+                };
+                return Some(Line::checked(words).but_whole(whole));
+            }
             Line::checked(if file.without_subs {
                 let words = Some("Saved without subtitles".into());
                 joined([words, what.and_then(wide), wide(size(file.bytes))])
@@ -205,7 +267,7 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
                 joined([Some("Saved".into()), what, wide(size(file.bytes))])
             })
         }
-        State::Failed(problem) => match around.videos {
+        State::Failed(problem) => match &around.videos {
             Some(videos) if videos.saved > 0 => {
                 Line::bad(format!("{} saved, {} failed", videos.saved, videos.failed))
             }
@@ -235,11 +297,24 @@ pub fn video_line(job: &Job, tiny: bool, missing: bool) -> Line {
         State::Reading | State::Starting => Line::plain("Starting"),
         State::Waiting => Line::plain("Waiting"),
         State::Pausing | State::Paused => Line::plain("Paused"),
+        State::Finishing(Step::Preparing) => match job.prepared {
+            Some(share) if !tiny => {
+                Line::figures(format!("{PREPARING_SHORT}{DOT}{}%", whole_percent(share)))
+            }
+            _ => Line::plain(PREPARING_SHORT),
+        },
         State::Finishing(_) => Line::plain("Finishing"),
         State::Offline { .. } => Line::plain("No connection"),
         State::Saved(_) if missing => Line::plain(MISSING),
-        State::Saved(file) if file.without_subs && !tiny => Line::plain("Saved without subtitles"),
-        State::Saved(_) => Line::plain("Saved"),
+        State::Saved(file) => match &file.unprepared {
+            Some(why) => Line::plain(match tiny {
+                true => "Not prepared",
+                false => "Saved, not prepared",
+            })
+            .but_whole(why_unprepared(job, file, why)),
+            None if file.without_subs && !tiny => Line::plain("Saved without subtitles"),
+            None => Line::plain("Saved"),
+        },
         State::Failed(problem) => {
             let (_, short) = reason(job, problem);
             let text = if tiny { "Failed".into() } else { short };
@@ -274,10 +349,22 @@ pub fn progress(job: &Job) -> f32 {
     }
 }
 
-/// It is not done before it is done.
 fn percent(job: &Job) -> u32 {
-    let percent = (f64::from(progress(job)) * 100. + 1e-3).floor();
-    (percent as u32).min(99)
+    whole_percent(progress(job).into())
+}
+
+/// It is not done before it is done.
+fn whole_percent(share: f64) -> u32 {
+    ((share * 100. + 1e-3).floor() as u32).min(99)
+}
+
+/// It rests, and all of it is here: when it goes on, it is prepared from the
+/// beginning. `editing`: files are prepared for that.
+pub fn prepares_anew(job: &Job, editing: bool) -> bool {
+    // Other sound than this may be left as it is.
+    let changes = job.choice.kind == Kind::Video || job.choice.container == Container::Opus;
+    let rests = matches!(job.state, State::Paused | State::Waiting | State::Starting);
+    editing && changes && rests && job.done > 0 && job.total == Some(job.done)
 }
 
 pub fn site(job: &Job) -> String {
@@ -293,55 +380,118 @@ pub fn title(job: &Job) -> String {
         .unwrap_or_else(|| host(&job.url).into())
 }
 
-/// The picture that this choice brings: the largest on offer that is not
+/// The heights on offer, the largest first, with the sizes of what will come.
+/// `editing`: files are prepared for that.
+pub fn heights(job: &Job, editing: bool) -> Vec<(u32, Option<u64>)> {
+    let Some(media) = &job.media else {
+        return Vec::new();
+    };
+    let size = |(height, usual): &(u32, Option<u64>)| {
+        let mut others = media.sizes_for_editing.iter().filter(|_| editing);
+        let other = others.find(|(other, _)| other == height);
+        (*height, other.map_or(*usual, |(_, size)| *size))
+    };
+    media.heights.iter().map(size).collect()
+}
+
+/// The picture that the choice brings: the largest on offer that is not
 /// larger than wanted.
-fn offer(job: &Job, choice: &Choice) -> Option<(u32, Option<u64>)> {
-    let heights = &job.media.as_ref()?.heights;
-    let fits = |(height, _): &&(u32, _)| choice.height.is_none_or(|most| *height <= most);
+fn offer(job: &Job, editing: bool) -> Option<(u32, Option<u64>)> {
+    let heights = heights(job, editing);
+    let wanted = job.choice.height;
+    let fits = |(height, _): &&(u32, _)| wanted.is_none_or(|most| *height <= most);
     heights.iter().find(fits).or(heights.last()).copied()
 }
 
 /// The height that the video will have.
 pub fn height(job: &Job) -> Option<u32> {
-    let offer = offer(job, &job.choice).map(|(height, _)| height);
+    let offer = offer(job, false).map(|(height, _)| height);
     offer.or(job.choice.height)
 }
 
-/// The ending that the site has for this height instead of the wanted MP4.
-pub fn other_ending(job: &Job, height: Option<u32>) -> Option<String> {
-    let mp4 = job.choice.kind == Kind::Video && job.choice.container == Container::Mp4;
+/// The ending that the site has for this height instead of the wanted MP4. What
+/// is prepared for `editing` is an MP4 in the end.
+pub fn other_ending(job: &Job, height: Option<u32>, editing: bool) -> Option<String> {
+    let mp4 = !editing && job.choice.kind == Kind::Video && job.choice.container == Container::Mp4;
     let others = &job.media.as_ref().filter(|_| mp4)?.other_endings;
     let other = others.iter().find(|(other, _)| Some(*other) == height)?;
     Some(format_of(&other.1))
 }
 
 /// The format that the file will have.
-pub fn format(job: &Job) -> String {
-    let other = other_ending(job, height(job));
-    other.unwrap_or_else(|| container(job.choice.container).into())
+pub fn format(job: &Job, editing: bool) -> String {
+    let wanted = match (job.choice.kind, job.choice.container) {
+        (Kind::Video, _) if editing => Container::Mp4,
+        // The programs for that do not open it.
+        (Kind::Audio, Container::Opus) if editing => Container::Wav,
+        (_, wanted) => wanted,
+    };
+    let other = other_ending(job, height(job), editing);
+    other.unwrap_or_else(|| container(wanted).into())
 }
 
 /// "1080p MP4", or "M4A" for sound only.
-pub fn what(job: &Job) -> String {
+pub fn what(job: &Job, editing: bool) -> String {
+    what_of(job, &format(job, editing))
+}
+
+fn what_of(job: &Job, format: &str) -> String {
     match job.choice.kind {
-        Kind::Audio => format(job),
-        Kind::Video => format!("{} {}", quality(height(job)), format(job)),
+        Kind::Audio => format.into(),
+        Kind::Video => format!("{} {format}", quality(height(job))),
     }
 }
 
+fn to_wav(job: &Job) -> bool {
+    job.choice.kind == Kind::Audio && job.choice.container == Container::Wav
+}
+
+/// Of a file that is saved as it was downloaded.
+fn unprepared(job: &Job, file: &SavedFile, videos: Option<&Together>, tiny: bool) -> String {
+    if let Some(videos) = videos.filter(|videos| videos.unprepared < videos.all) {
+        let some = format!("Saved, {} not prepared", videos.unprepared);
+        return if tiny { some } else { some + " for editing" };
+    }
+    match (to_wav(job), file.without_subs) {
+        // Only the sound of a recording is made into one by Blinksave.
+        (true, _) if tiny => "Saved, not as WAV",
+        (true, _) => "Saved, but not changed to WAV",
+        (false, _) if tiny => "Saved, not prepared",
+        (false, true) => "Saved without subtitles, not prepared for editing",
+        (false, false) => "Saved, but not prepared for editing",
+    }
+    .into()
+}
+
+fn why_unprepared(job: &Job, file: &SavedFile, why: &Unprepared) -> String {
+    let what = match to_wav(job) {
+        true => "Not changed to WAV",
+        false => "Not prepared for editing",
+    };
+    let why = match why {
+        Unprepared::Skipped => "it was skipped",
+        Unprepared::Failed(why) => why,
+    };
+    let subs = match file.without_subs {
+        true => ". The subtitles are missing.",
+        false => "",
+    };
+    format!("{what}: {why}{subs}")
+}
+
 /// How large the file will be, as far as it is known before.
-fn wanted(job: &Job) -> Option<u64> {
+fn wanted(job: &Job, editing: bool) -> Option<u64> {
     job.total.or_else(|| {
         let video = job.choice.kind == Kind::Video;
-        offer(job, &job.choice).filter(|_| video)?.1
+        offer(job, editing).filter(|_| video)?.1
     })
 }
 
 /// How large it is or will be, to add it up.
-pub fn weight(job: &Job) -> Option<u64> {
+pub fn weight(job: &Job, editing: bool) -> Option<u64> {
     match &job.state {
         State::Saved(file) => Some(file.bytes),
-        _ => wanted(job),
+        _ => wanted(job, editing),
     }
 }
 
@@ -424,4 +574,117 @@ fn reason(job: &Job, problem: &Problem) -> (String, String) {
         }
     };
     (long.into(), short.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use blinksave_engine::{
+        queue::JobId,
+        ytdlp::{Choice, Media},
+    };
+
+    use super::*;
+
+    fn job(kind: Kind, container: Container) -> Job {
+        let choice = Choice {
+            kind,
+            height: None,
+            container,
+            subs: Vec::new(),
+        };
+        let mut job = Job::new(JobId(1), "https://a.example/1".into(), choice, "C:/".into());
+        job.media = Some(Media {
+            heights: vec![(2160, Some(4_000_000_000)), (1080, Some(1_000_000_000))],
+            other_endings: vec![(2160, "webm".into())],
+            sizes_for_editing: vec![(2160, Some(3_000_000_000))],
+            ..Media::default()
+        });
+        job
+    }
+
+    fn text(job: &Job, around: &Around) -> String {
+        line(job, around).unwrap().text.to_string()
+    }
+
+    #[test]
+    fn what_comes_for_editing_is_an_mp4_with_the_size_in_sdr() {
+        let video = job(Kind::Video, Container::Mp4);
+        assert_eq!(what(&video, false), "2160p WebM");
+        assert_eq!(weight(&video, false), Some(4_000_000_000));
+        assert_eq!(what(&video, true), "2160p MP4");
+        assert_eq!(weight(&video, true), Some(3_000_000_000));
+        // A chosen format holds only while files are not prepared.
+        assert_eq!(what(&job(Kind::Video, Container::Mkv), true), "2160p MP4");
+        assert_eq!(what(&job(Kind::Audio, Container::Opus), true), "WAV");
+        assert_eq!(what(&job(Kind::Audio, Container::Mp3), true), "MP3");
+    }
+
+    #[test]
+    fn preparing_tells_only_what_is_known() {
+        let mut video = job(Kind::Video, Container::Mp4);
+        video.state = State::Finishing(Step::Preparing);
+        let (wide, tiny) = (
+            Around::default(),
+            Around {
+                tiny: true,
+                ..Around::default()
+            },
+        );
+        assert_eq!(text(&video, &wide), "Preparing for editing");
+        video.prepared = Some(0.999);
+        assert_eq!(text(&video, &wide), "Preparing for editing  ·  99%");
+        video.prepared = Some(0.43);
+        video.left = Some(Duration::from_secs(120));
+        let whole = "Preparing for editing  ·  43%  ·  2 min left";
+        assert_eq!(text(&video, &wide), whole);
+        assert_eq!(text(&video, &tiny), "Preparing for editing  ·  43%");
+    }
+
+    #[test]
+    fn only_what_is_changed_is_prepared_anew() {
+        let mut video = job(Kind::Video, Container::Mp4);
+        (video.done, video.total, video.state) = (5, Some(5), State::Paused);
+        assert!(prepares_anew(&video, true));
+        assert!(!prepares_anew(&video, false));
+        video.done = 4;
+        assert!(!prepares_anew(&video, true));
+        let mut sound = job(Kind::Audio, Container::Mp3);
+        (sound.done, sound.total, sound.state) = (5, Some(5), State::Paused);
+        assert!(!prepares_anew(&sound, true));
+    }
+
+    #[test]
+    fn a_file_that_is_not_prepared_says_so_and_why() {
+        let mut video = job(Kind::Video, Container::Mp4);
+        let file = |ending: &str, why| SavedFile {
+            path: format!("C:/a.{ending}").into(),
+            bytes: 1_900_000_000,
+            without_subs: false,
+            height: Some(2160),
+            unprepared: Some(why),
+        };
+        video.state = State::Saved(file("webm", Unprepared::Skipped));
+        let said = line(&video, &Around::default()).unwrap();
+        let words = "Saved, but not prepared for editing  ·  2160p WebM  ·  1.9 GB";
+        assert_eq!(said.text, words);
+        let why = "Not prepared for editing: it was skipped";
+        assert_eq!(said.whole.as_deref(), Some(why));
+        let narrow = Around {
+            narrow: true,
+            ..Around::default()
+        };
+        let whole = line(&video, &narrow).unwrap().whole.unwrap();
+        assert!(whole.ends_with("2160p WebM  ·  1.9 GB"));
+
+        // A recording of which only the sound was wanted.
+        let mut sound = job(Kind::Audio, Container::Wav);
+        let full = Unprepared::Failed("the disk is full".into());
+        sound.state = State::Saved(file("mkv", full));
+        let said = line(&sound, &Around::default()).unwrap();
+        assert!(said.text.starts_with("Saved, but not changed to WAV"));
+        let why = "Not changed to WAV: the disk is full";
+        assert_eq!(said.whole.as_deref(), Some(why));
+    }
 }

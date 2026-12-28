@@ -90,12 +90,11 @@ impl Shell {
                 (Key::All(header), _) => self.tick_all(header, cx),
                 (_, Some(job)) => match (job.group, &job.state) {
                     (Some(_), State::Ready) => self.tick(job.id, cx),
-                    (_, State::Running | State::Starting | State::Paused | State::Pausing) => {
-                        if let Some(act) = self.main_act(&job) {
+                    _ => {
+                        if let Some(act) = self.turning_act(&job) {
                             self.act(job.id, act, cx);
                         }
                     }
-                    _ => {}
                 },
                 _ => {}
             },

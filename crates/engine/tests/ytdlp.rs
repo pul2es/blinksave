@@ -382,6 +382,25 @@ fn mkv_comes_only_where_mp4_cannot_have_the_height() {
 }
 
 #[test]
+fn for_editing_the_size_is_that_of_the_picture_in_sdr() {
+    let film = |ext, codec, range, height, bytes| {
+        json!({"ext": ext, "vcodec": codec, "acodec": "none", "dynamic_range": range,
+            "width": height * 16 / 9, "height": height, "protocol": "https", "filesize": bytes})
+    };
+    let formats = json!([
+        {"ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "protocol": "https", "filesize": 7},
+        film("mp4", "avc1.640028", "SDR", 1080_u32, 100),
+        film("mp4", "av01.0.09M.10", "HDR10", 1080, 120),
+        film("webm", "vp9", "SDR", 2160, 300),
+        film("mp4", "av01.0.13M.10", "HDR10", 2160, 400),
+    ]);
+    let media = Media::read(json!({"id": "a", "formats": formats}).to_string()).unwrap();
+    assert_eq!(media.heights, [(2160, Some(407)), (1080, Some(107))]);
+    // The other one is an SDR picture either way.
+    assert_eq!(media.sizes_for_editing, [(2160, Some(307))]);
+}
+
+#[test]
 fn files_for_editing_are_asked_for_in_their_own_way() {
     let after = |kind, container, for_editing, live, name: &str| -> Vec<String> {
         let mut spec = spec(None);

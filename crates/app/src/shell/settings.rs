@@ -7,18 +7,19 @@ use blinksave_engine::{
     ytdlp::Container,
 };
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions, Pixels, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Window, div, point,
+    Anchor, AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
+    PathPromptOptions, Pixels, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point,
     prelude::FluentBuilder as _, rgb,
 };
 
 use super::{
     SHORTCUTS, Shell,
     app_update::Asked,
-    controls::{Size, button, list_button, segmented, stepper},
+    controls::{LEAST, Size, button, list_button, segmented, stepper},
     menu::{Entry, Menu},
-    parts::{bar_beside, follow_focus, heading, long_tip, text_width},
+    parts::{bar_beside, follow_focus, long_card, long_tip, text_width},
     words::{container, quality, short_path},
 };
 use crate::{
@@ -52,6 +53,10 @@ const FIREFOX: [(FirefoxMode, &str); 3] = [
     (FirefoxMode::Never, "Never"),
 ];
 
+/// What else there is to know of it.
+const SIGN_IN: &str = "Blinksave does not save your cookies. While recording a live stream with \
+                       your sign-in, other programs on this computer could read it.";
+
 /// What the sheet remembers for itself.
 pub(super) struct SettingsPage {
     pub focus: FocusHandle,
@@ -81,10 +86,12 @@ pub(super) struct Row {
     id: &'static str,
     name: SharedString,
     about: SharedString,
-    /// All of it, if that is not.
+    /// What there is no room for. It shows under the mouse, and while the
+    /// keyboard is on the control.
     whole: Option<SharedString>,
     problem: SharedString,
     wide: bool,
+    alone: bool,
 }
 
 impl Row {
@@ -96,6 +103,7 @@ impl Row {
             whole: None,
             problem: SharedString::default(),
             wide: false,
+            alone: false,
         }
     }
 
@@ -104,7 +112,7 @@ impl Row {
         self
     }
 
-    /// A tooltip says this of it.
+    /// A tooltip says this, unless it is there already.
     pub fn whole(mut self, text: impl Into<SharedString>) -> Self {
         self.whole = Some(text.into()).filter(|whole| *whole != self.about);
         self
@@ -113,6 +121,12 @@ impl Row {
     /// What went wrong, below the rest.
     pub fn problem(mut self, text: impl Into<SharedString>) -> Self {
         self.problem = text.into();
+        self
+    }
+
+    /// It has no control.
+    pub fn alone(mut self) -> Self {
+        self.alone = true;
         self
     }
 
@@ -129,25 +143,25 @@ impl Shell {
         let top = if self.layout() == Layout::Tiny {
             20.
         } else {
-            24.
+            26.
         };
+        let zoom = self.zoom_row(window, cx).child(self.rule());
+        let look = [self.theme_tiles(window, cx), div().child(zoom)];
         let content = self
             .column()
             .pb(px(48.))
-            .child(heading("Downloads").pt(px(top)).pb(px(6.)))
-            .children(self.download_rows(window, cx))
+            .child(section("Downloads").pt(px(top)))
+            .child(self.card(self.download_rows(window, cx)))
             .child(section("Firefox sign-in"))
-            .children(self.firefox_rows(window, cx))
-            .child(section("Theme"))
-            .child(self.theme_tiles(window, cx))
-            .child(section("Zoom"))
-            .child(self.zoom_row(window, cx))
+            .child(self.card(self.firefox_rows(window, cx)))
+            .child(section("Appearance"))
+            .child(self.group().children(look))
             .child(section("Updates"))
-            .children(self.update_rows(window, cx))
+            .child(self.card(self.update_rows(window, cx)))
             .child(section("Shortcuts"))
-            .child(self.shortcuts())
+            .child(self.group().py(px(8.)).child(self.shortcuts()))
             .child(section("About"))
-            .child(self.about_row(window, cx));
+            .child(self.group().child(self.about_row(window, cx)));
         div().child(
             div()
                 .relative()
@@ -188,30 +202,83 @@ impl Shell {
         cx.notify();
     }
 
+    /// The ground on which the settings of a section stand together.
+    fn group(&self) -> Div {
+        div()
+            .px(px(self.inset()))
+            .rounded(px(12.))
+            .bg(rgb(self.palette.card()))
+    }
+
+    fn inset(&self) -> f32 {
+        match self.layout() {
+            Layout::Tiny => 14.,
+            _ => 16.,
+        }
+    }
+
+    /// Rows with lines between them.
+    fn card<const N: usize>(&self, rows: [Stateful<Div>; N]) -> Div {
+        let rows = rows.into_iter().enumerate();
+        self.group()
+            .children(rows.map(|(ix, row)| row.when(ix > 0, |d| d.child(self.rule()))))
+    }
+
+    /// The line above a row.
+    fn rule(&self) -> Div {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(1.))
+            .bg(rgb(self.palette.on_page(0.09)))
+    }
+
     // ---- The parts ----
 
-    fn download_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> [Stateful<Div>; 5] {
+    fn download_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> [Stateful<Div>; 6] {
         let p = &self.palette;
         let settings = &self.settings;
         let folder = button("folder", "Change...", false, p)
+            .min_w(px(LEAST))
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
         let path = settings.folder.display().to_string();
-        let room = self.column_width()
-            - match self.width < SLIM {
-                true => 0.,
-                false => {
-                    20. + 30.
-                        + text_width(&"Change...".into(), 14., FontWeight::MEDIUM, window).as_f32()
-                            / ui_scale()
-                }
-            };
+        let room = self.column_width() - 2. * self.inset();
+        let room = match self.width < SLIM {
+            true => room,
+            false => {
+                let label =
+                    text_width(&"Change...".into(), 14., FontWeight::MEDIUM, window).as_f32();
+                room - 20. - LEAST.max(30. + label / ui_scale())
+            }
+        };
         let short = short_path(&path, |text| {
             let text = text.to_owned().into();
             text_width(&text, 13., FontWeight::NORMAL, window) < px(room)
         });
-        let format = FORMATS
-            .iter()
-            .find(|(format, ..)| *format == settings.video_container);
+        let format = if settings.prepare_for_editing {
+            let row = Row::new("Format", "Always MP4 while files are prepared for editing").alone();
+            self.setting(row, div(), window, cx)
+        } else {
+            let chosen = settings.video_container;
+            let about = FORMATS.iter().find(|(format, ..)| *format == chosen);
+            self.setting(
+                Row::new("Format", about.map_or("", |(.., about)| about)),
+                self.list_setting("format", "Format", container(chosen), format_menu, cx),
+                window,
+                cx,
+            )
+        };
+        let prepare = self.on_off(
+            "prepare",
+            "Prepare for editing",
+            settings.prepare_for_editing,
+            cx,
+            |settings, on| {
+                settings.prepare_for_editing = on;
+            },
+        );
         let many = settings.at_once;
         let step = change(cx, |this, way, _, cx| {
             this.change_settings(
@@ -255,15 +322,14 @@ impl Shell {
                 window,
                 cx,
             ),
+            format,
             self.setting(
-                Row::new("Format", format.map_or("", |(.., about)| about)),
-                self.list_setting(
-                    "format",
-                    "Format",
-                    container(settings.video_container),
-                    format_menu,
-                    cx,
+                Row::new(
+                    "Prepare for editing",
+                    "Videos open in DaVinci Resolve and After Effects, with simple names like \
+                     My\u{2011}video.mp4. Some take longer to\u{a0}save.",
                 ),
+                prepare,
                 window,
                 cx,
             ),
@@ -339,16 +405,15 @@ impl Shell {
         let mode = self.setting(
             Row::new(
                 "Use my sign-in",
-                "Used when a site asks you to sign in. Blinksave does not save your cookies. \
-                 A site may limit an account that downloads a lot. While recording a live stream \
-                 with your sign-in, other programs on this computer could read it.",
+                "For videos that need an account. A site may limit an account that downloads a lot.",
             )
+            .whole(SIGN_IN)
             .wide(),
             mode,
             window,
             cx,
         );
-        let status = |about: &'static str| Row::new("Firefox", about);
+        let status = |about: &'static str| Row::new("Firefox", about).alone();
         let found = match &self.firefox {
             None => self.setting(status("Looking for Firefox..."), div(), window, cx),
             Some(FirefoxStatus::Missing) => {
@@ -396,7 +461,7 @@ impl Shell {
             &self.palette,
             step,
         );
-        let row = Row::new("Interface", "Ctrl + and Ctrl - change it anywhere");
+        let row = Row::new("Zoom", "Ctrl + and Ctrl - change it anywhere");
         self.setting(row, steps, window, cx)
     }
 
@@ -438,7 +503,8 @@ impl Shell {
                         .children(keys),
                 )
         });
-        let columns = if self.layout() == Layout::Tiny { 1 } else { 2 };
+        // Below this the longest name would be cut beside its keys.
+        let columns = if self.width < 600. { 1 } else { 2 };
         div()
             .grid()
             .grid_cols(columns)
@@ -448,6 +514,7 @@ impl Shell {
 
     fn about_row(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let licences = button("licences", "Licences", false, &self.palette)
+            .min_w(px(LEAST))
             .on_click(cx.listener(|this, _, window, cx| this.show_licences(window, cx)));
         let row = Row::new("About", "Free and open, MIT or Apache-2.0")
             .named(app_named(env!("CARGO_PKG_VERSION")));
@@ -477,31 +544,75 @@ impl Shell {
             .min_w_0()
             .max_w_full()
             .when(!under, |d| d.flex_1())
-            .child(div().font_weight(FontWeight::MEDIUM).child(row.name))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(row.name.clone()),
+            )
             .when(!row.about.is_empty(), |d| {
-                let about = small(row.about, p.page_small());
-                d.child(match row.whole {
-                    Some(whole) => about
-                        .id("whole")
-                        .tooltip(long_tip(p, whole))
-                        .into_any_element(),
-                    None => about.into_any_element(),
-                })
+                d.child(small(row.about, p.small_on(p.card())))
             })
             .when(!row.problem.is_empty(), |d| {
                 d.child(small(row.problem, p.warning()))
             });
+        let key = (ElementId::from("control"), row.id);
+        let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle());
+        let focus = focus.read(cx).clone();
+        // The same for screen readers.
+        let control = div()
+            .id("control")
+            .when_some(row.whole.clone(), |d, whole| {
+                d.role(Role::Group)
+                    .aria_label(row.name.clone())
+                    .aria_description(whole)
+            })
+            .child(control);
+        let words = match row.whole {
+            None => words.into_any_element(),
+            Some(whole) => {
+                let keys = focus.contains_focused(window, cx) && window.last_input_was_keyboard();
+                let card = keys.then(|| {
+                    // It must not hide the control.
+                    let (anchor, spot) = match under {
+                        true => (Anchor::BottomLeft, div().top_0()),
+                        false => (Anchor::TopLeft, div().bottom_0()),
+                    };
+                    let card = div().py(px(6.)).child(long_card(whole.clone(), p, window));
+                    let card = anchored()
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(gpui::px(8.))
+                        .child(card);
+                    spot.absolute().left_0().size_0().child(deferred(card))
+                });
+                words
+                    .relative()
+                    .children(card)
+                    .id("words")
+                    .when(!keys, |d| d.tooltip(long_tip(p, whole)))
+                    .into_any_element()
+            }
+        };
         let line = div()
             .id(row.id)
-            .min_h(px(58.))
-            .py(px(9.))
+            .min_h(px(60.))
+            .py(px(10.))
             .flex()
             .map(|d| match under {
-                true => d.flex_col().items_start().gap(px(10.)),
+                true => d
+                    .flex_col()
+                    .items_start()
+                    .when(!row.alone, |d| d.gap(px(10.))),
                 false => d.items_center().gap(px(20.)),
             })
             .child(words)
-            .child(div().flex_none().max_w_full().child(control));
+            .child(
+                control
+                    .track_focus(&focus)
+                    // A click between two buttons is for neither.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .flex_none()
+                    .max_w_full(),
+            );
         follow_focus(
             line,
             (ElementId::from("setting"), row.id),
@@ -561,7 +672,13 @@ pub(super) fn change<T: 'static>(
 }
 
 fn section(name: &'static str) -> Div {
-    heading(name).pt(px(32.)).pb(px(6.))
+    div()
+        .pt(px(28.))
+        .pb(px(10.))
+        .text_size(px(15.))
+        .line_height(px(20.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(name)
 }
 
 // ---- Menus ----

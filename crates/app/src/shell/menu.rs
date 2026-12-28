@@ -166,6 +166,12 @@ impl Menu {
         }
     }
 
+    /// Another name than it was made with.
+    pub fn named(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = name.into();
+        self
+    }
+
     /// Ends flush with the right edge of its button.
     pub fn right(mut self) -> Self {
         self.right = true;

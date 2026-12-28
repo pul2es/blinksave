@@ -167,6 +167,7 @@ impl Job {
         if let (State::Saved(_), Some(media)) = (&self.state, &mut self.media) {
             media.subs = Vec::new();
             media.heights = Vec::new();
+            media.sizes_for_editing = Vec::new();
         }
     }
 

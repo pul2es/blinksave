@@ -7,7 +7,7 @@ use std::{
 };
 
 use blinksave_engine::{
-    queue::{Job, State},
+    queue::{Job, State, Step},
     ytdlp::Problem,
 };
 use gpui::App;
@@ -40,6 +40,14 @@ pub struct Look {
     /// It was saved. A playlist can begin again after that.
     done: bool,
     pub since: Instant,
+    /// It is being prepared for editing, or was before its present state. The bar
+    /// is that of the preparing then.
+    pub prepares: bool,
+    /// When it goes on, it is prepared from the beginning. The bar is empty.
+    pub anew: bool,
+    /// A recording has no bar until it is prepared, and since when it has one.
+    bare: bool,
+    pub gets_bar: Option<Instant>,
     pub bar: Bar,
     /// Whether the bar has the colour of something that stands still.
     pub rest: Way,
@@ -57,6 +65,10 @@ impl Look {
             state: discriminant(&job.state),
             done: matches!(job.state, State::Saved(_)),
             since: now,
+            prepares: false,
+            anew: false,
+            bare: false,
+            gets_bar: None,
             bar: Bar::default(),
             rest: Way::done(rests(&job.state)),
             speed: None,
@@ -97,7 +109,30 @@ impl Look {
     }
 
     fn take(&mut self, job: &Job, now: Instant) {
+        let preparing = job.state == State::Finishing(Step::Preparing);
+        if !preparing {
+            self.gets_bar = None;
+        } else if self.bare {
+            self.gets_bar = Some(now);
+        }
+        let ends = matches!(job.state, State::Live | State::Finishing(_));
+        self.bare = job.is_live() && ends && !preparing;
+        if preparing && (!self.prepares || job.prepared.is_none()) {
+            self.bar.restart();
+        }
+        let waits = matches!(
+            job.state,
+            State::Pausing | State::Paused | State::Waiting | State::Starting
+        );
+        let saved = matches!(job.state, State::Saved(_));
+        self.prepares = preparing || self.prepares && (waits || saved);
         match job.state {
+            State::Finishing(Step::Preparing) => {
+                self.bar.aim(job.prepared.unwrap_or_default() as f32);
+            }
+            // It stays where it was, though all of the download is there.
+            State::Pausing if self.prepares => {}
+            _ if waits && self.anew => {}
             State::Reading | State::Ready | State::Failed(_) => self.bar.restart(),
             State::Waiting | State::Starting if job.done == 0 => self.bar.restart(),
             State::Finishing(_) | State::Saved(_) => self.bar.aim(1.),
@@ -110,6 +145,17 @@ impl Look {
             }
             None => (new, now),
         });
+    }
+
+    /// Empties the bar when it is prepared `anew`, and fills it again if it is
+    /// not after all, because the setting was changed.
+    pub fn begin_anew(&mut self, job: &Job, anew: bool) {
+        if anew && !self.anew {
+            self.bar.restart();
+        } else if self.anew && !anew && job.state == State::Paused {
+            self.bar.aim(progress(job));
+        }
+        self.anew = anew;
     }
 
     pub fn speed(&self) -> Option<f64> {

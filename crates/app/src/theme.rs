@@ -133,6 +133,11 @@ impl Palette {
         self.on_page(0.07)
     }
 
+    /// The ground of a group of settings.
+    pub fn card(&self) -> u32 {
+        self.on_page(0.045)
+    }
+
     /// Behind what floats over the page.
     pub fn floating_ground(&self) -> u32 {
         if self.dark {

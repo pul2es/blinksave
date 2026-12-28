@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use blinksave_engine::{
-    queue::{Job, JobId, State},
+    queue::{Job, JobId, State, Step},
     ytdlp::{Kind, Problem, SignIn},
 };
 use gpui::{
@@ -23,7 +23,7 @@ use super::{
     line::{Line, begun, title},
     look::LEARNS,
     look::Look,
-    parts::{cut_line, cut_title, icon, small_line, tabular, tip},
+    parts::{cut_line, cut_title, icon, small_line, tabular, text_width, tip},
     pickers::in_row,
     picture::{Frame, length_label},
     places::{Fold, Key, part},
@@ -32,6 +32,7 @@ use super::{
 };
 use crate::{
     lively::Lively,
+    scale::ui_scale,
     theme::Palette,
     zoom::{Layout, px},
 };
@@ -67,6 +68,8 @@ pub enum Act {
     Download,
     Pause,
     Resume,
+    /// Saves it without preparing it for editing.
+    Skip,
     StartNow,
     RetryNow,
     StopAndKeep,
@@ -83,6 +86,7 @@ impl Act {
             Act::Download => "Download",
             Act::Pause => "Pause",
             Act::Resume => "Resume",
+            Act::Skip => "Skip",
             Act::StartNow => "Start now",
             Act::RetryNow => "Retry now",
             Act::StopAndKeep => "Stop and keep",
@@ -94,11 +98,20 @@ impl Act {
         }
     }
 
+    /// Its label where the words of the row do not stand beside it.
+    pub fn spoken(self) -> &'static str {
+        match self {
+            Act::Skip => "Skip preparing",
+            act => act.label(),
+        }
+    }
+
     pub fn icon(self) -> &'static str {
         match self {
             Act::Download => "download-simple",
             Act::Pause => "pause",
             Act::Resume | Act::StartNow => "play",
+            Act::Skip => "skip-forward",
             Act::StopAndKeep => "stop",
             Act::Folder | Act::ChangeFolder => "folder-open",
             Act::RetryNow | Act::Retry | Act::Nightly | Act::Again => "arrow-clockwise",
@@ -116,7 +129,7 @@ impl Act {
     /// Whether its button has a word and not only a sign.
     fn in_words(self, tiny: bool, slim: bool) -> bool {
         match self {
-            Act::Download => true,
+            Act::Download | Act::Skip => true,
             Act::Retry => !slim,
             Act::Nightly | Act::ChangeFolder | Act::Again => !tiny,
             _ => false,
@@ -149,6 +162,7 @@ impl Shell {
 
     pub(super) fn main_act(&self, job: &Job) -> Option<Act> {
         Some(match &job.state {
+            State::Finishing(Step::Preparing) => Act::Skip,
             State::Reading | State::Finishing(_) => return None,
             State::Ready => Act::Download,
             // Nothing can begin yet.
@@ -156,6 +170,7 @@ impl Shell {
             State::Waiting => Act::StartNow,
             // A recording cannot go on later.
             State::Starting if job.is_live() => return None,
+            State::Running if self.together(job.id).is_some_and(|v| v.only_prepares) => Act::Skip,
             State::Starting | State::Running => Act::Pause,
             State::Pausing | State::Paused => Act::Resume,
             State::Live => Act::StopAndKeep,
@@ -168,6 +183,16 @@ impl Shell {
             }
             State::Failed(_) => Act::Retry,
         })
+    }
+
+    /// What Space does: it pauses, or goes on.
+    pub(super) fn turning_act(&self, job: &Job) -> Option<Act> {
+        match self.main_act(job)? {
+            // A recording cannot go on later.
+            Act::Skip => (!job.is_live()).then_some(Act::Pause),
+            act @ (Act::Pause | Act::Resume) => Some(act),
+            _ => None,
+        }
     }
 
     /// The ground that all lines share: where it is, and that it can be
@@ -237,6 +262,10 @@ impl Shell {
 
         let side = if tiny { 12. } else { 14. };
         let (before, after) = if slim { (0., 8.) } else { (side, side) };
+        let (main, ends_with_sign) = self.main_button(job, shown, cx);
+        let preparing = job.state == State::Finishing(Step::Preparing);
+        // Its words need the room, and the sign for the mouse leaves some.
+        let after = if preparing && tiny { 3. } else { after };
         let words = if ready && !tiny {
             div()
                 .mt(px(6.))
@@ -254,7 +283,15 @@ impl Shell {
             .map(|fill| {
                 let rest = look.rest.draw(window, cx);
                 let bar = bar(name.clone(), fill, rest, &self.palette);
-                div().mt(px(11.)).opacity(bar_left).child(bar)
+                // It keeps its length when a sign takes the place of `Skip`.
+                let more = if look.prepares && ends_with_sign {
+                    let given = if tiny { after - 3. } else { 0. };
+                    skip_width(window) - 23. - given
+                } else {
+                    0.
+                };
+                let bar = div().mt(px(11.)).mr(px(more)).child(bar);
+                bar.opacity(bar_left)
             });
         let body = div()
             .relative()
@@ -280,7 +317,6 @@ impl Shell {
                 .tooltip(tip(&self.palette, "Remove", "Delete"))
                 .on_click(cx.listener(move |this, e, _, cx| this.remove_clicked(id, e, cx)))
         };
-        let (main, ends_with_sign) = self.main_button(job, shown, cx);
         // The sign, not its hover ground, ends where the column ends.
         let ends_with_sign = ends_with_sign || two_lines;
         let mut buttons = div()
@@ -559,7 +595,21 @@ impl Shell {
             let none = none_button(in_row("main", id), act.label(), p);
             return none.aria_label(label).child(number(0)).into_any_element();
         }
-        row_button(in_row("main", id), act.label(), main, p)
+        let button = row_button(in_row("main", id), act.label(), main, p);
+        if act == Act::Skip {
+            let says = match self.is_playlist(id) {
+                true => "Save them as downloaded",
+                false => "Save it as downloaded",
+            };
+            return button
+                .aria_label(act.spoken())
+                .aria_description(says)
+                .tooltip(tip(p, says, act.key()))
+                .tab_stop(shown.current)
+                .on_click(run)
+                .into_any_element();
+        }
+        button
             .aria_label(label)
             .when(!main, |d| d.tab_stop(shown.current))
             .when_some(count, |d, count| d.child(number(count)))
@@ -577,7 +627,8 @@ impl Shell {
     ) -> Option<Fill> {
         let shown = look.bar.shown();
         match &job.state {
-            State::Finishing(_) if job.is_live() => None,
+            _ if look.anew => Some(Fill::Nothing),
+            State::Finishing(step) if job.is_live() && *step != Step::Preparing => None,
             State::Starting | State::Running if shown == 0. && !begun(job, look.settled(now)) => {
                 Some(Fill::Nothing)
             }
@@ -669,12 +720,13 @@ impl Shell {
         let end = (!choosing && !slim).then(|| {
             let act = match &job.state {
                 State::Saved(_) if !self.downloads.missing.contains(&id) => Some(Act::Folder),
+                State::Finishing(Step::Preparing) => Some(Act::Skip),
                 _ => None,
             };
             let button = match act {
                 Some(act) => small_button(in_row("main", id), act.icon(), p)
-                    .aria_label(act.label())
-                    .tooltip(tip(p, act.label(), act.key()))
+                    .aria_label(act.spoken())
+                    .tooltip(tip(p, act.spoken(), act.key()))
                     .on_click(cx.listener(move |this, e, _, cx| this.clicked(id, act, e, cx))),
                 None => small_button(in_row("remove", id), "x", p)
                     .aria_label("Remove")
@@ -832,6 +884,12 @@ impl Shell {
     }
 }
 
+/// How wide the button is that skips the preparing.
+fn skip_width(window: &Window) -> f32 {
+    let label = Act::Skip.label().into();
+    text_width(&label, 14., FontWeight::MEDIUM, window).as_f32() / ui_scale() + 26.
+}
+
 /// The words of a line, and all that there is to say in a tooltip.
 fn told(words: Stateful<Div>, line: &Line, p: &Palette) -> Stateful<Div> {
     let whole = line.whole.clone().map(Into::into);
@@ -843,7 +901,8 @@ fn number(count: usize) -> Div {
     div().ml(px(6.5)).child(count.to_string())
 }
 
-/// How a row goes from its last step to saved: when the check comes, the
+/// How a row goes from its last step to saved, and how a recording gets a bar
+/// before that: when the check comes, the
 /// words of now, how much of the bar is left and how far the text is from the
 /// middle.
 fn finishing(
@@ -855,6 +914,15 @@ fn finishing(
 ) -> (Option<Instant>, Line, f32, f32) {
     let saved = look.saved.as_ref().filter(|_| !cx.reduce_motion());
     let Some((since, before)) = saved else {
+        if let Some(since) = look.gets_bar.filter(|_| !cx.reduce_motion()) {
+            let t = part(Some(since), TO_MIDDLE, now);
+            if t < 1. {
+                window.request_animation_frame();
+            }
+            let t = ease_out_quint()(t);
+            // The bar has its room from the first frame.
+            return (None, look.line(), t.max(0.001), HALF_BAR * (1. - t));
+        }
         let bar = f32::from(u8::from(!matches!(job.state, State::Saved(_))));
         return (None, look.line(), bar, 0.);
     };
@@ -872,8 +940,9 @@ fn finishing(
     if t < 1. {
         window.request_animation_frame();
     }
-    // A recording had no bar at the end.
-    let way = if job.is_live() { 0. } else { HALF_BAR };
+    // A recording had no bar at the end, unless it was prepared.
+    let no_bar = job.is_live() && !look.prepares;
+    let way = if no_bar { 0. } else { HALF_BAR };
     (
         Some(check),
         look.line(),

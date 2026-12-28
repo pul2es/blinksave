@@ -1,8 +1,10 @@
 //! What the buttons of the rows do.
 
+use std::collections::HashSet;
+
 use blinksave_engine::{
     api::{Command, HistoryCommand},
-    queue::{Job, JobId, State},
+    queue::{Job, JobId, State, Step},
     settings::Tab,
 };
 use gpui::{ClickEvent, Context, PathPromptOptions};
@@ -12,6 +14,7 @@ use super::{
     line::{Together, title, weight},
     row::Act,
     toast::Action,
+    words::format_of,
 };
 
 impl Shell {
@@ -56,6 +59,7 @@ impl Shell {
             Act::Download | Act::StartNow => self.send(Command::Start(id)),
             Act::Pause => self.send(Command::Pause(id)),
             Act::Resume => self.send(Command::Resume(id)),
+            Act::Skip => self.send(Command::SkipPreparing(id)),
             Act::RetryNow | Act::Retry => self.send(Command::Retry(id)),
             Act::StopAndKeep => self.send(Command::StopAndKeep(id)),
             Act::Nightly => self.send(Command::TryNightly(id)),
@@ -152,14 +156,33 @@ impl Shell {
             ..Together::default()
         };
         let seconds = |job: &Job| job.media.as_ref().and_then(|media| media.seconds);
+        let editing = self.editing();
         let (mut bytes, mut length) = (0., 0.);
+        let (mut preparing, mut coming, mut waiting) = (false, false, false);
+        let mut endings = HashSet::new();
         for job in &videos {
+            match &job.state {
+                State::Finishing(Step::Preparing) => preparing = true,
+                State::Saved(file) => {
+                    sum.unprepared += usize::from(file.unprepared.is_some());
+                    endings.extend(file.path.extension());
+                }
+                State::Waiting | State::Offline { .. } => waiting = true,
+                State::Paused | State::Failed(_) => {}
+                _ => coming = true,
+            }
             sum.saved += usize::from(matches!(job.state, State::Saved(_)));
             sum.failed += usize::from(matches!(job.state, State::Failed(_)));
-            if let (Some(weight), Some(seconds)) = (weight(job), seconds(job)) {
+            if let (Some(weight), Some(seconds)) = (weight(job, editing), seconds(job)) {
                 bytes += weight as f64;
                 length += seconds as f64;
             }
+        }
+        sum.prepares = preparing && !coming;
+        sum.only_prepares = sum.prepares && !waiting;
+        if endings.len() == 1 {
+            let mut endings = endings.iter();
+            sum.format = endings.next().map(|it| format_of(&it.to_string_lossy()));
         }
         // Those that have not begun are taken to weigh as much a second.
         let rest = videos.iter().filter(|job| {
@@ -169,10 +192,12 @@ impl Shell {
             )
         });
         let left = |job: &&Job| {
-            let weight = weight(job).map(|weight| weight as f64).or_else(|| {
-                let seconds = seconds(job).filter(|_| length > 0.)?;
-                Some(seconds as f64 * bytes / length)
-            });
+            let weight = weight(job, editing)
+                .map(|weight| weight as f64)
+                .or_else(|| {
+                    let seconds = seconds(job).filter(|_| length > 0.)?;
+                    Some(seconds as f64 * bytes / length)
+                });
             weight.map(|weight| (weight - job.done as f64).max(0.))
         };
         sum.left = rest.map(left).sum();
