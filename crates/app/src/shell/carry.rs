@@ -139,6 +139,7 @@ impl Shell {
             return;
         };
         let under = self.downloads.in_list(e.position).y - grab;
+        self.dragged = true;
         self.downloads.hold = Hold::Carried(Carry {
             id,
             grab,
