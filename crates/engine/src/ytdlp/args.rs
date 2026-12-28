@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use super::height::room;
 use super::output::{DONE, LIVE, META, POST, PROGRESS};
 use super::{Choice, Container, Kind, LONGEST_TEXT, SignIn, SubChoice, ToolSet};
 
@@ -74,7 +75,12 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
     args.output(&job.work_dir);
     if job.live {
         // One stream, so that a recording cut short is still a file that plays.
-        args.add(["-f", &format!("b[protocol^=m3u8]/{BOTH}")]);
+        let mut formats: Vec<String> = boxes(job.choice.height)
+            .iter()
+            .map(|fits| format!("b[protocol^=m3u8]{fits}"))
+            .collect();
+        formats.push(format!("b[protocol^=m3u8]/{BOTH}"));
+        args.add(["-f", &formats.join("/")]);
         args.add(["-S", &resolution(job.choice.height)]);
     } else {
         match job.choice.kind {
@@ -93,6 +99,33 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
 const BOTH: &str = "b[protocol!^=rtmp]";
 /// The same for each alone, then for both.
 const PAIR: &str = "bv*[protocol!^=rtmp]+ba[protocol!^=rtmp]/b[protocol!^=rtmp]";
+/// At one height MP4 comes before WebM, because then the file can be an MP4: H.264, or else AV1. The
+/// way of sending is there for VP9, which YouTube also sends in pieces of MP4. `offer` counts on
+/// this order.
+const MP4_ORDER: &str = "vext,proto,vcodec:h264,acodec:aac";
+
+/// Filters for a picture of this height, for an upright one and for a wide one. yt-dlp's own `res`
+/// goes by the shorter side, and would take a film of 2560x1072 for 1080p.
+fn boxes(height: Option<u32>) -> Vec<String> {
+    let Some((long, short)) = height.map(room) else {
+        return Vec::new();
+    };
+    vec![
+        format!("[aspect_ratio<1][width<=?{short}][height<=?{long}]"),
+        // A shape that is not known passes here.
+        format!("[aspect_ratio>=?1][width<=?{long}][height<=?{short}]"),
+    ]
+}
+
+/// The best pair in each of the boxes. `more` is one more filter for all.
+fn pairs(height: Option<u32>, more: &str) -> String {
+    let pair = |fits: String| {
+        format!(
+            "bv*[protocol!^=rtmp]{more}{fits}+ba[protocol!^=rtmp]{more}/b[protocol!^=rtmp]{more}{fits}/"
+        )
+    };
+    boxes(height).into_iter().map(pair).collect()
+}
 
 struct Args(Vec<OsString>);
 
@@ -167,21 +200,21 @@ impl Args {
 
     fn video(&mut self, choice: &Choice, format_id: Option<&str>) {
         let res = resolution(choice.height);
+        let any = format!("{}{PAIR}", pairs(choice.height, ""));
         let (formats, sort, merge): (String, _, _) = match choice.container {
-            Container::Mp4 => (
-                PAIR.into(),
-                format!("{res},vcodec:h264,acodec:aac"),
-                Some("mp4/mkv"),
-            ),
-            Container::Mkv => (PAIR.into(), format!("{res},fps"), Some("mkv")),
+            Container::Mp4 => (any, format!("{res},{MP4_ORDER}"), Some("mp4/mkv")),
+            Container::Mkv => (any, format!("{res},fps"), Some("mkv")),
             Container::Webm => (
-                format!("bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/{PAIR}"),
+                format!(
+                    "{}bv*[ext=webm]+ba[ext=webm]/b[ext=webm]/{any}",
+                    pairs(choice.height, "[ext=webm]")
+                ),
                 format!("{res},fps"),
                 Some("webm/mkv"),
             ),
             // The sound containers belong to `Kind::Audio`; here they ask for nothing special.
             Container::M4a | Container::Mp3 | Container::Opus | Container::Original => {
-                (PAIR.into(), format!("{res},fps"), None)
+                (any, format!("{res},fps"), None)
             }
         };
         self.add(["-f", &resuming(format_id, &formats)]);
@@ -236,7 +269,7 @@ impl Args {
 /// `res` is the smaller side in yt-dlp too. It is always named: without it the codec would come
 /// first, and a small H.264 picture would beat a large one.
 fn resolution(height: Option<u32>) -> String {
-    height.map_or_else(|| "res".into(), |height| format!("res:{height}"))
+    height.map_or_else(|| "res".into(), |height| format!("res:{}", room(height).1))
 }
 
 /// Asks for the format of the earlier run first. An id that the format language would read as

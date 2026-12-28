@@ -9,6 +9,7 @@ use blinksave_engine::ytdlp::{
     Choice, DownloadSpec, Event, Media, Problem, Progress, SignIn, SubChoice, ToolSet, classify,
     download_args, read_line,
 };
+use serde_json::json;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
@@ -343,6 +344,41 @@ fn media_keeps_no_cookies() {
     };
     assert_eq!(items(Some(3)).as_deref(), Some("3"));
     assert_eq!(items(None), None);
+}
+
+#[test]
+fn mkv_comes_only_where_mp4_cannot_have_the_height() {
+    let film = |ext, codec, width, height, protocol| {
+        json!({"ext": ext, "vcodec": codec, "acodec": "none", "width": width, "height": height,
+            "protocol": protocol, "filesize": u64::from(width) * 10})
+    };
+    let sound = |ext, codec| json!({"ext": ext, "vcodec": "none", "acodec": codec, "protocol": "https", "filesize": 7});
+    // As YouTube has it, the best one last.
+    let formats = json!([
+        sound("m4a", "mp4a.40.2"),
+        sound("webm", "opus"),
+        film("mp4", "avc1.4D401E", 640_u32, 268, "https"),
+        film("webm", "vp9", 640, 268, "https"),
+        film("mp4", "vp09.00.40.0", 1920, 804, "m3u8_native"),
+        film("mp4", "avc1.640028", 1920, 804, "https"),
+        film("webm", "vp9", 1920, 804, "https"),
+        film("mp4", "av01.0.08M.0", 1920, 804, "https"),
+        film("webm", "vp9", 2560, 1072, "https"),
+        film("mp4", "av01.0.12M.0", 2560, 1072, "https"),
+        film("webm", "vp9", 3840, 1608, "https"),
+    ]);
+    let media = Media::read(json!({"id": "a", "formats": formats}).to_string()).unwrap();
+    let size = |width: u64| Some(width * 10 + 7);
+    assert_eq!(
+        media.heights,
+        [
+            (2160, size(3840)),
+            (1440, size(2560)),
+            (1080, size(1920)),
+            (360, size(640))
+        ]
+    );
+    assert_eq!(media.other_endings, [(2160, "mkv".to_owned())]);
 }
 
 fn tools() -> ToolSet {

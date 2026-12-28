@@ -6,6 +6,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use super::offer::{Codec, Stream, offers};
 use super::output::Size;
 use super::{LONGEST_TEXT, Problem, SubChoice, is_web_address, shorten};
 
@@ -25,7 +26,7 @@ pub struct Media {
     #[serde(skip_serializing_if = "is_signed")]
     pub thumbnail: Option<String>,
     /// The heights on offer by their usual names, the largest first, each with the likely size of
-    /// the whole file. A wide film of 1920x804 is 1080 here, as an upright one of 1080x1920 is.
+    /// the whole MP4 with its sound, if the site tells enough. A wide film of 1920x804 is 1080 here, as an upright one of 1080x1920 is.
     pub heights: Vec<(u32, Option<u64>)>,
     /// Those of `heights` that do not come as MP4 when MP4 is chosen, with the ending they get, such
     /// as (2160, "mkv").
@@ -121,6 +122,10 @@ struct RawFormat {
     vcodec: Option<String>,
     acodec: Option<String>,
     #[serde(default, deserialize_with = "loose")]
+    ext: Option<String>,
+    #[serde(default, deserialize_with = "loose")]
+    preference: Option<f64>,
+    #[serde(default, deserialize_with = "loose")]
     protocol: Option<String>,
     #[serde(default, deserialize_with = "loose")]
     width: Option<f64>,
@@ -142,10 +147,39 @@ fn loose<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Opti
     Ok(serde_json::from_value(Value::deserialize(from)?).ok())
 }
 
+impl From<RawFormat> for Stream {
+    fn from(raw: RawFormat) -> Stream {
+        let codec = |name: Option<String>| match name.as_deref() {
+            Some("none") => Codec::Missing,
+            None | Some("") => Codec::Unknown,
+            Some(name) => Codec::Named(name.to_ascii_lowercase()),
+        };
+        let side = |side: Option<f64>| side.filter(|side| *side >= 1.0).map(|side| side as u32);
+        Stream {
+            vcodec: codec(raw.vcodec),
+            acodec: codec(raw.acodec),
+            ext: raw.ext.unwrap_or_default(),
+            protocol: raw.protocol.unwrap_or_default(),
+            width: side(raw.width),
+            height: side(raw.height),
+            preference: raw.preference.map_or(-1, |preference| preference as i64),
+            bytes: raw.size.bytes(),
+        }
+    }
+}
+
 impl From<Raw> for Media {
     fn from(raw: Raw) -> Media {
         let page = raw.page().unwrap_or_default();
         let is_list = raw.entries.is_some();
+        let formats = raw.formats.unwrap_or_default();
+        let language = language(raw.language, &formats);
+        let streams: Vec<Stream> = formats
+            .into_iter()
+            .filter(|format| format.has_drm != Some(Value::Bool(true)))
+            .map(Stream::from)
+            .collect();
+        let offers = offers(&streams);
         let mut found = Vec::new();
         collect(
             raw.entries.unwrap_or_default(),
@@ -164,9 +198,13 @@ impl From<Raw> for Media {
             seconds: seconds(raw.duration),
             live: raw.is_live == Some(true),
             thumbnail: picture(raw.thumbnail, raw.thumbnails),
-            heights: heights(raw.formats.as_deref().unwrap_or_default()),
-            other_endings: Vec::new(),
-            language: language(raw.language, raw.formats.as_deref().unwrap_or_default()),
+            heights: offers.iter().map(|o| (o.height, o.bytes)).collect(),
+            other_endings: offers
+                .into_iter()
+                .filter(|offer| offer.ending != "mp4" && !offer.ending.is_empty())
+                .map(|offer| (offer.height, shorten(offer.ending)))
+                .collect(),
+            language,
             subs: subs(raw.subtitles, raw.automatic_captions),
             in_playlist: !is_list && raw.original_url.is_some_and(|url| names_playlist(&url)),
             entries: entries(found),
@@ -326,56 +364,6 @@ fn subs(
             .map(move |lang| SubChoice { lang, auto })
     };
     list(normal, false).chain(list(auto, true)).collect()
-}
-
-/// The sizes are those of H.264 with AAC where a site has them, since MP4 is the usual choice.
-fn heights(formats: &[RawFormat]) -> Vec<(u32, Option<u64>)> {
-    let usable = || {
-        formats
-            .iter()
-            .filter(|format| format.has_drm != Some(Value::Bool(true)))
-    };
-    let is = |codec: &Option<String>, names: [&str; 2]| {
-        codec
-            .as_deref()
-            .is_some_and(|codec| names.iter().any(|name| codec.starts_with(name)))
-    };
-    let none = |codec: &Option<String>| codec.as_deref() == Some("none");
-
-    // yt-dlp puts the best format last, and `max_by_key` takes the last of equals.
-    let sound = usable()
-        .filter(|format| none(&format.vcodec) && !none(&format.acodec))
-        .max_by_key(|format| is(&format.acodec, ["mp4a", "aac"]))
-        .and_then(|format| format.size.bytes());
-
-    let mut found: BTreeMap<u32, (bool, Option<u64>)> = BTreeMap::new();
-    for format in usable().filter(|format| !none(&format.vcodec)) {
-        let Some(side) = short_side(format) else {
-            continue;
-        };
-        let h264 = is(&format.vcodec, ["avc", "h264"]);
-        if found.get(&side).is_some_and(|(better, _)| *better && !h264) {
-            continue;
-        }
-        let missing_sound = sound.filter(|_| none(&format.acodec)).unwrap_or(0);
-        let size = format.size.bytes().map(|size| size + missing_sound);
-        found.insert(side, (h264, size));
-    }
-    found
-        .into_iter()
-        .rev()
-        .map(|(side, (_, size))| (side, size))
-        .collect()
-}
-
-/// The smaller of width and height, or the one that is known, as yt-dlp's `res` has it.
-fn short_side(format: &RawFormat) -> Option<u32> {
-    [format.width, format.height]
-        .into_iter()
-        .flatten()
-        .filter(|side| *side >= 1.0)
-        .min_by(f64::total_cmp)
-        .map(|side| side as u32)
 }
 
 /// yt-dlp does not tell that it left a playlist aside, so the address has to. YouTube is where

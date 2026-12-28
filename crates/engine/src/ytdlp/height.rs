@@ -27,6 +27,18 @@ pub(crate) fn usual_height(width: u32, height: u32) -> u32 {
     }
 }
 
+/// The longest and the shortest side that a picture of this name can have.
+pub(super) fn room(name: u32) -> (u32, u32) {
+    let wide = u64::from(name) * 16 * 103 / 900;
+    let cinema = CINEMA.iter().find(|(_, height)| *height == name);
+    let wide = u32::try_from(wide).unwrap_or(u32::MAX);
+    let long = cinema.map_or(wide, |(cinema, _)| wide.max(*cinema));
+    (
+        long,
+        name.saturating_add(name / 100 * 3 + name % 100 * 3 / 100),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::usual_height;

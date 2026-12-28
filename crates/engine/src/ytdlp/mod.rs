@@ -4,6 +4,7 @@ mod args;
 mod height;
 mod language;
 mod media;
+mod offer;
 mod output;
 mod problem;
 
