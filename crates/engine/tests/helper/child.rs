@@ -26,6 +26,15 @@ fn main() {
             exit(7);
         }
         Some("sleep") => sleep(Duration::from_secs(60)),
+        // Stands for a tool that is started for the first time. The archive says if it works.
+        _ if args.last().is_some_and(|arg| arg.ends_with("-version")) => {
+            let this = std::env::current_exe().expect("own path");
+            exit(if this.with_file_name("broken").exists() {
+                3
+            } else {
+                0
+            });
+        }
         _ => exit(2),
     }
 }

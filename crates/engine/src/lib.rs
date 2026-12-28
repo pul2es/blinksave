@@ -2,7 +2,11 @@
 
 pub mod api;
 pub mod history;
+pub mod net;
+pub mod paths;
 pub mod process;
 pub mod queue;
 pub mod settings;
+pub mod store;
+pub mod tools;
 pub mod ytdlp;
