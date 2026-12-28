@@ -46,7 +46,7 @@ impl Core {
                     self.queue.edit(id, |job| {
                         (job.done, job.total, job.speed) = (done, total, speed);
                     });
-                    self.outbox.job(id);
+                    self.outbox.progress(id);
                     let group = self.queue.get(id).and_then(|job| job.group);
                     self.changed_groups.extend(group);
                 }

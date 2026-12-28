@@ -395,6 +395,8 @@ impl Core {
             self.ticked = Instant::now();
             self.tick();
         }
+        // Before the queue is written, since a slow disk can take its time.
+        self.outbox.flush(&self.queue, &self.history);
         if self.unsaved && self.saved_at.is_none_or(|at| at.elapsed() >= SAVE) {
             self.unsaved = false;
             self.queue.save_edits();
@@ -467,8 +469,12 @@ impl Core {
     fn show_headers(&mut self) {
         let changed = std::mem::take(&mut self.changed_groups);
         if !changed.is_empty() {
-            for id in groups::refresh(&mut self.queue, &changed) {
-                self.outbox.job(id);
+            for (id, new_state) in groups::refresh(&mut self.queue, &changed) {
+                if new_state {
+                    self.outbox.job(id);
+                } else {
+                    self.outbox.progress(id);
+                }
             }
         }
     }

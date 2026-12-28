@@ -83,8 +83,9 @@ pub(super) fn move_to(queue: &mut Queue, id: JobId, place: usize) {
     tidy_order(queue);
 }
 
-/// Brings the headers of these jobs up to date and gives those that changed.
-pub(super) fn refresh(queue: &mut Queue, changed: &HashSet<JobId>) -> Vec<JobId> {
+/// Brings the headers of these jobs up to date. Gives those that changed, and whether that was
+/// more than progress.
+pub(super) fn refresh(queue: &mut Queue, changed: &HashSet<JobId>) -> Vec<(JobId, bool)> {
     let mut told = Vec::new();
     for id in changed {
         let videos: Vec<&Job> = (queue.jobs().iter())
@@ -98,14 +99,14 @@ pub(super) fn refresh(queue: &mut Queue, changed: &HashSet<JobId>) -> Vec<JobId>
         let speeds = || videos.iter().filter_map(|job| job.speed);
         let speed = speeds().next().is_some().then(|| speeds().sum());
         let state = state(header, &videos, done);
-        let same = header.state == state
-            && (header.done, header.total, header.speed) == (done, total, speed);
+        let new_state = header.state != state;
+        let same = !new_state && (header.done, header.total, header.speed) == (done, total, speed);
         if !same {
             queue.edit(*id, |header| {
                 (header.done, header.total, header.speed) = (done, total, speed);
                 header.state = state;
             });
-            told.push(*id);
+            told.push((*id, new_state));
         }
     }
     told
