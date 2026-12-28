@@ -1,14 +1,16 @@
 //! Settings, queue and history, as they come back from the disk.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use blinksave_engine::history::{History, HistoryEntry};
 use blinksave_engine::queue::{Job, JobId, Queue, SavedFile, State, Step};
-use blinksave_engine::settings::Settings;
-use blinksave_engine::store::Recovered;
-use blinksave_engine::ytdlp::{Choice, Media};
+use blinksave_engine::settings::{Settings, SettingsFile};
+use blinksave_engine::store::{Recovered, Waits};
+use blinksave_engine::ytdlp::{Choice, Media, SubChoice};
 use serde_json::{Value, json};
 
 struct Folder(PathBuf);
@@ -47,6 +49,40 @@ fn saved() -> State {
         bytes: 7,
         without_subs: false,
     })
+}
+
+fn entry(title: &str) -> HistoryEntry {
+    HistoryEntry {
+        id: 0,
+        page: "https://example.com/v".into(),
+        item: None,
+        title: title.into(),
+        site: "example.com".into(),
+        choice: Choice::default(),
+        file: SavedFile {
+            path: PathBuf::from("C:\\Videos\\v.mp4"),
+            bytes: 7,
+            without_subs: false,
+        },
+        when: SystemTime::now(),
+        thumbnail: None,
+    }
+}
+
+fn titles(history: &History) -> Vec<&str> {
+    let entries = history.entries().iter();
+    entries.map(|entry| entry.title.as_str()).collect()
+}
+
+const SHORT: Waits = Waits {
+    held: Duration::from_millis(20),
+    again: Duration::from_millis(60),
+};
+
+/// Opens the file as a program that shares it only for this. 0: for nothing.
+fn hold(path: &Path, share: u32) -> File {
+    let mut options = OpenOptions::new();
+    options.read(true).share_mode(share).open(path).unwrap()
 }
 
 /// Adds a job in this state and gives its id.
@@ -159,6 +195,140 @@ fn clearing_takes_only_what_is_wholly_saved() {
     let left = [half[0], half[1], half[2], ready];
     assert_eq!(queue.order(), left);
     assert_eq!(Queue::open(&folder.0).0.order(), left);
+
+    // A header without videos goes too, but not before: its videos can still be put back.
+    let last = queue.remove(&[half[2]]);
+    let first = queue.remove(&[half[1]]);
+    queue.put_back(first);
+    queue.put_back(last);
+    assert_eq!(queue.get(half[2]).unwrap().group, Some(half[0]));
+    assert!(queue.clear_saved().is_empty());
+    queue.remove(&[half[1]]);
+    queue.remove(&[half[2]]);
+    let (mut queue, _) = Queue::open(&folder.0);
+    assert_eq!(queue.order(), [half[0], ready]);
+    queue.clear_saved();
+    assert_eq!(queue.order(), [ready]);
+}
+
+#[test]
+fn a_saved_job_forgets_what_could_be_chosen() {
+    let folder = Folder::new("slim");
+    let (mut queue, _) = Queue::open(&folder.0);
+    let id = add(&mut queue, State::Running, false);
+    queue.change(id, |job| {
+        let media = job.media.as_mut().unwrap();
+        media.title = "kept".into();
+        media.heights = vec![(1080, None)];
+        media.subs = vec![SubChoice::default()];
+    });
+    let media = |queue: &Queue| queue.get(id).unwrap().media.clone().unwrap();
+    assert_eq!(media(&queue).heights.len(), 1);
+    queue.change(id, |job| job.state = saved());
+    let left = media(&queue);
+    assert_eq!(left.title, "kept");
+    assert!(left.heights.is_empty() && left.subs.is_empty());
+}
+
+#[test]
+fn a_held_queue_file_is_read_later_and_not_lost() {
+    let folder = Folder::new("held");
+    let file = folder.file("queue.json");
+    let (mut queue, _) = Queue::open(&folder.0);
+    let [kept, removed, newest] = [(); 3].map(|()| add(&mut queue, State::Ready, false));
+
+    let holder = hold(&file, 0);
+    // While writing is known to fail, changes do not wait for the file.
+    let held = Duration::from_millis(300);
+    let again = Duration::from_secs(60);
+    let (mut queue, _) = Queue::open_with(&folder.0, Waits { held, again });
+    let started = Instant::now();
+    queue.change(kept, |job| job.state = State::Waiting);
+    queue.move_to(kept, 1);
+    assert!(started.elapsed() < held);
+
+    let (mut queue, opened) = Queue::open_with(&folder.0, SHORT);
+    assert_eq!(opened.recovered, Recovered::Unreadable);
+    // The backup does not know the newest yet.
+    assert_eq!(queue.order(), [kept, removed]);
+    queue.change(kept, |job| job.state = State::Paused);
+    queue.remove(&[removed]);
+    let id = queue.new_id();
+    let url = "https://example.com/new".into();
+    queue.add([Job::new(id, url, Choice::default(), PathBuf::from("C:\\"))]);
+    queue.save();
+    queue.save();
+    assert!(queue.problem().is_some() && !queue.reread());
+    drop(holder);
+    thread::sleep(SHORT.again);
+    queue.save_if_due();
+    assert!(queue.problem().is_none() && queue.reread());
+
+    let (queue, opened) = Queue::open(&folder.0);
+    assert!(opened.is_fine());
+    assert_eq!(queue.order(), [kept, newest, id]);
+    assert_eq!(queue.get(kept).unwrap().state, State::Paused);
+}
+
+#[test]
+fn a_file_that_stays_unreadable_is_moved_and_not_replaced() {
+    const FILE_SHARE_DELETE: u32 = 4;
+    let folder = Folder::new("moved");
+    let file = folder.file("queue.json");
+    let (mut queue, _) = Queue::open(&folder.0);
+    add(&mut queue, State::Ready, false);
+    add(&mut queue, State::Ready, false);
+    let bytes = fs::read(&file).unwrap();
+
+    let holder = hold(&file, FILE_SHARE_DELETE);
+    let (mut queue, _) = Queue::open_with(&folder.0, SHORT);
+    queue.save();
+    queue.save();
+    assert!(queue.problem().is_none());
+    drop(holder);
+    let kept = fs::read_dir(&folder.0).unwrap().find_map(|entry| {
+        let path = entry.unwrap().path();
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        name.starts_with("queue.damaged-").then_some(path)
+    });
+    assert_eq!(fs::read(kept.unwrap()).unwrap(), bytes);
+}
+
+#[test]
+fn held_settings_and_history_are_read_later() {
+    let folder = Folder::new("held-more");
+    let (mut settings, _) = SettingsFile::open(&folder.0);
+    let mut stored = settings.get().clone();
+    stored.zoom = 130;
+    stored.theme = Some("Sage".into());
+    settings.set(stored.clone());
+    let mut history = History::open(&folder.0);
+    history.add(entry("one"));
+    history.add(entry("two"));
+
+    let holders = ["settings.json", "history.jsonl"].map(|name| hold(&folder.file(name), 0));
+    let (mut settings, recovered) = SettingsFile::open_with(&folder.0, SHORT);
+    assert_eq!(recovered, Recovered::Unreadable);
+    let mut changed = settings.get().clone();
+    changed.zoom = 90;
+    settings.set(changed);
+    let mut history = History::open_with(&folder.0, SHORT);
+    let three = history.add(entry("three"));
+    history.save();
+    assert!(settings.problem().is_some() && history.problem().is_some());
+    drop(holders);
+    thread::sleep(SHORT.again);
+    settings.save_if_due();
+    history.save_if_due();
+    assert!(settings.reread() && history.reread());
+
+    stored.zoom = 90;
+    assert_eq!(settings.get(), &stored);
+    assert_eq!(Settings::open(&folder.0).0, stored);
+    assert_eq!(titles(&history), ["one", "two", "three"]);
+    assert_eq!(history.entries()[2].id, three);
+    history.remove(1);
+    assert_eq!(titles(&History::open(&folder.0)), ["two", "three"]);
 }
 
 #[test]
@@ -168,6 +338,8 @@ fn a_queue_of_a_newer_version_loads() {
     let (mut queue, _) = Queue::open(&folder.0);
     let known = add(&mut queue, State::Ready, false);
     let odd = add(&mut queue, State::Ready, false);
+    let video = add(&mut queue, State::Ready, false);
+    queue.change(video, |job| job.group = Some(odd));
     change_json(&file, |value| {
         value["mood"] = json!("new");
         value["jobs"][0]["mood"] = json!({ "new": true });
@@ -176,15 +348,19 @@ fn a_queue_of_a_newer_version_loads() {
 
     let (mut queue, opened) = Queue::open(&folder.0);
     assert_eq!((opened.recovered, opened.put_aside), (Recovered::No, 1));
-    assert_eq!(queue.order(), [known]);
-    // It outlives the next writes, is reported once, and comes back when it can be read.
+    assert_eq!(queue.order(), [known, video]);
+    // Its header is not on the list, so it has to stand alone for now.
+    assert_eq!(queue.get(video).unwrap().group, None);
+    // The odd one outlives the next writes, is reported once, and comes back when it can be read.
     queue.save();
     queue.save();
     assert!(Queue::open(&folder.0).1.is_fine());
     change_json(&file, |value| {
         value["unread"][0]["state"] = json!("Paused");
     });
-    assert_eq!(Queue::open(&folder.0).0.order(), [known, odd]);
+    let (queue, _) = Queue::open(&folder.0);
+    assert_eq!(queue.order(), [known, video, odd]);
+    assert_eq!(queue.get(video).unwrap().group, Some(odd));
 }
 
 #[test]
@@ -215,25 +391,6 @@ fn a_bad_setting_costs_only_itself() {
 #[test]
 fn half_a_line_of_history_costs_only_itself() {
     let folder = Folder::new("history");
-    let entry = |title: &str| HistoryEntry {
-        id: 0,
-        page: "https://example.com/v".into(),
-        item: None,
-        title: title.into(),
-        site: "example.com".into(),
-        choice: Choice::default(),
-        file: SavedFile {
-            path: PathBuf::from("C:\\Videos\\v.mp4"),
-            bytes: 7,
-            without_subs: false,
-        },
-        when: SystemTime::now(),
-        thumbnail: None,
-    };
-    let titles = |history: &History| -> Vec<String> {
-        let entries = history.entries().iter();
-        entries.map(|entry| entry.title.clone()).collect()
-    };
     let mut history = History::open(&folder.0);
     history.add(entry("one"));
     history.add(entry("two"));
