@@ -20,6 +20,7 @@ use super::{
     Shell,
     controls::{row_button, small_button, small_menu_button},
     history_lines::{DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What},
+    lead::Lead,
     looking::Looking,
     menu::{Entry, Menu},
     parts::{bar_beside, heading, tip},
@@ -61,8 +62,9 @@ pub(super) struct HistoryPage {
     mouse: bool,
     /// The row that was lit in the last frame.
     lit: Cell<Option<u64>>,
-    /// The list has the keyboard, but the mouse has left it and no row shows.
-    hidden: Cell<bool>,
+    lead: Lead,
+    /// Comes back into sight with `Undo`, as soon as it is there.
+    wanted: Option<u64>,
     looking: Looking,
     /// Their files are on the way to the Recycle Bin.
     deleting: Vec<Deleting>,
@@ -129,7 +131,8 @@ impl HistoryPage {
             picked: None,
             mouse: false,
             lit: Cell::default(),
-            hidden: Cell::default(),
+            lead: Lead::default(),
+            wanted: None,
             looking,
             deleting: Vec::new(),
             _clock: clock,
@@ -261,8 +264,10 @@ impl Shell {
             }
             Do::Remove => {
                 let text = format!("{} removed", quoted(&entry.title));
-                let undo = Action::undo(move |this, _, _| {
+                let undo = Action::undo(move |this, window, cx| {
                     this.send(Command::History(HistoryCommand::UndoRemove(id)));
+                    this.show_tab(Tab::History, false, window, cx);
+                    this.history_page.wanted = Some(id);
                 });
                 self.leave_row(id, window, cx);
                 tell(self, HistoryCommand::Remove(id));
@@ -305,7 +310,11 @@ impl Shell {
         let Deleting { title, file, .. } = deleting.remove(ix);
         let (text, undo) = match outcome {
             Deleted::InBin => {
-                let undo = Action::undo(move |this, _, cx| this.undo_delete(id, file.clone(), cx));
+                let undo = Action::undo(move |this, window, cx| {
+                    this.show_tab(Tab::History, false, window, cx);
+                    this.history_page.wanted = Some(id);
+                    this.undo_delete(id, file.clone(), cx);
+                });
                 (format!("{title} moved to the Recycle Bin"), Some(undo))
             }
             Deleted::ForGood => (format!("{title} deleted"), None),
@@ -382,9 +391,7 @@ impl Shell {
         let many = (((view.end - view.start) / ROW) as isize - 1).max(1);
         // On a button of the row, these keys are for the button.
         let on_row = page.focus.is_focused(window);
-        // These keys only bring a hidden row back. It was drawn again for the
-        // key itself, before the user could see it.
-        let shows = !page.hidden.replace(false);
+        let shows = page.lead.shows();
         let next = match e.keystroke.key.as_str() {
             "enter" | "delete" if on_row && !shows => Some(picked),
             "down" => lines.step(picked, 1),
@@ -441,15 +448,11 @@ impl Shell {
         }
     }
 
-    /// While the list has the keyboard, the row that the mouse lights is the one
-    /// that the keys act on.
     fn follow_mouse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.history_page.focus.clone();
-        if window.last_input_was_keyboard() || !focus.contains_focused(window, cx) {
-            return;
-        }
         let lit = self.lit_row(window, cx);
-        if lit.is_some() && lit != self.history_page.picked {
+        let page = &self.history_page;
+        let focus = page.focus.clone();
+        if page.lead.follow(lit.is_some(), &focus, window, cx) && lit != page.picked {
             self.history_page.picked = lit;
             // A button of the other row may have had it.
             focus.focus(window, cx);
@@ -499,6 +502,12 @@ impl Shell {
                 _ => None,
             });
         }
+        if let Some(id) = page.wanted
+            && page.lines.top_of(id).is_some()
+        {
+            (page.wanted, page.picked) = (None, Some(id));
+            self.reveal_row(id, window);
+        }
         self.follow_mouse(window, cx);
         let page = &mut self.history_page;
         let view = page.view(window);
@@ -544,9 +553,6 @@ impl Shell {
         let page = &self.history_page;
         let lit = self.lit_row(window, cx);
         page.lit.set(lit);
-        if !window.last_input_was_keyboard() {
-            page.hidden.set(lit.is_none());
-        }
         let view = page.view(window);
         let more = if page.moving.is_some() { FARTHEST } else { 0. };
         let mut drawn = Vec::new();
@@ -594,11 +600,14 @@ impl Shell {
                     .on_key_down(cx.listener(Self::history_key))
                     // A press leaves the caret in the field.
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                    .on_hover(cx.listener(|this, over: &bool, window, cx| {
                         this.history_page.mouse = *over;
+                        this.follow_mouse(window, cx);
                         cx.notify();
                     }))
                     .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, window, cx| {
+                        this.history_page.mouse = true;
+                        this.follow_mouse(window, cx);
                         let lit = this.lit_row(window, cx);
                         if lit != this.history_page.lit.get() {
                             cx.notify();
@@ -769,7 +778,12 @@ impl Shell {
             let run = change(cx, move |this, _: (), window, cx| {
                 this.do_with_entry(id, what, window, cx);
             });
-            move |_: &ClickEvent, window: &mut Window, cx: &mut App| run((), window, cx)
+            move |e: &ClickEvent, window: &mut Window, cx: &mut App| {
+                // The second click of two may meet another row.
+                if e.click_count() == 1 {
+                    run((), window, cx);
+                }
+            }
         };
         let (again_click, show) = (act(Do::Again), act(Do::ShowInFolder));
         let more = if lit {

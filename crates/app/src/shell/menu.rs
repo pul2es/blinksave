@@ -114,7 +114,7 @@ impl<T> Item<T> {
         }
     }
 
-    fn map<U>(self, change: impl Fn(T) -> U) -> Item<U> {
+    pub fn map<U>(self, change: impl Fn(T) -> U) -> Item<U> {
         match self {
             Item::Heading(text) => Item::Heading(text),
             Item::Choices(all, chosen) => {
@@ -363,6 +363,32 @@ impl Shell {
         let back = self.menu.close(cx).and_then(|menu| menu.back.take());
         self.give_back(back, window, cx);
         cx.notify();
+    }
+
+    /// What the open menu offers may have changed. The same thing stays picked,
+    /// wherever it is now.
+    pub(super) fn renew_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(make) = self.menu.as_ref().map(|open| open.menu.make.clone()) else {
+            return;
+        };
+        let items = make(self);
+        let label = |item: &Item<Run>| match item {
+            Item::Row(entry) => Some(entry.label.clone()),
+            _ => None,
+        };
+        if let Some(open) = self.menu.as_mut() {
+            let picked = open
+                .picked
+                .and_then(|ix| open.items.get(ix))
+                .and_then(label);
+            open.picked = picked.and_then(|old| {
+                items
+                    .iter()
+                    .position(|item| label(item) == Some(old.clone()))
+            });
+            open.items = items;
+            cx.notify();
+        }
     }
 
     fn run_from_menu(&mut self, run: &Run, window: &mut Window, cx: &mut Context<Self>) {

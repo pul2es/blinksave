@@ -19,6 +19,8 @@ pub struct Line {
     pub figures: bool,
     /// A check stands before it.
     pub check: bool,
+    /// All that there is to say, if the text says less.
+    pub whole: Option<String>,
 }
 
 impl Line {
@@ -49,6 +51,11 @@ impl Line {
             ..Self::plain(text)
         }
     }
+
+    fn but_whole(self, whole: String) -> Self {
+        let whole = Some(whole).filter(|whole| *whole != self.text);
+        Self { whole, ..self }
+    }
 }
 
 /// How far the videos of a playlist are.
@@ -67,8 +74,11 @@ pub struct Around {
     pub videos: Option<Together>,
     /// Bytes a second, without the quick ups and downs.
     pub speed: Option<f64>,
-    /// There is little room.
+    /// There is little room, and even less.
     pub tiny: bool,
+    pub slim: bool,
+    /// The choices of a ready row that no button beside it shows.
+    pub hidden: Option<String>,
     /// The state has lasted long enough to be told.
     pub slow: bool,
     /// The saved file is not where it was.
@@ -82,17 +92,21 @@ fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
     parts.join(DOT)
 }
 
-pub fn line(job: &Job, around: &Around) -> Line {
+/// None: the state is too young to be told.
+pub fn line(job: &Job, around: &Around) -> Option<Line> {
     let tiny = around.tiny;
     let wide = |text: String| (!tiny).then_some(text);
     let what = || what(&job.choice, height(job));
-    match &job.state {
+    Some(match &job.state {
         State::Reading if around.slow => Line::plain("Reading the link..."),
         State::Starting if around.slow => Line::plain("Starting..."),
         State::Pausing if around.slow => Line::plain("Pausing..."),
-        State::Reading | State::Starting | State::Pausing => Line::default(),
+        State::Reading | State::Starting | State::Pausing => return None,
         // The choices stand there, or in a small window below it.
-        State::Ready => Line::plain(site(job)),
+        State::Ready if around.slim && around.hidden.is_some() => {
+            Line::plain(around.hidden.clone().unwrap_or_default())
+        }
+        State::Ready => Line::plain(joined([Some(site(job)), around.hidden.clone()])),
         State::Waiting if around.no_tools => Line::plain("Waiting for the tools"),
         State::Waiting => {
             let size = wanted(job).filter(|_| around.videos.is_none());
@@ -143,8 +157,12 @@ pub fn line(job: &Job, around: &Around) -> Line {
                 .unwrap_or_default();
             let left = left.as_secs_f64().ceil();
             let again = if tiny { "Retry" } else { "Trying again" };
-            Line::figures(format!("No connection. {again} in {left} s"))
+            Line::figures(match around.slim {
+                true => format!("Offline. {again} in {left} s"),
+                false => format!("No connection. {again} in {left} s"),
+            })
         }
+        State::Saved(_) if around.missing && around.slim => Line::plain("File is gone"),
         State::Saved(_) if around.missing => Line::plain("File was moved or deleted"),
         State::Saved(file) => {
             let what = match around.videos {
@@ -167,13 +185,11 @@ pub fn line(job: &Job, around: &Around) -> Line {
             Some(videos) if videos.failed > 1 => Line::bad(format!("{} failed", videos.failed)),
             _ => {
                 let (long, short) = reason(problem);
-                Line::bad(match tiny {
-                    true => short,
-                    false => format!("Couldn't download: {long}"),
-                })
+                let long = format!("Couldn't download: {long}");
+                Line::bad(if tiny { short } else { long }).but_whole(whole(problem))
             }
         },
-    }
+    })
 }
 
 /// The word at the right end of a video of a playlist.
@@ -194,7 +210,8 @@ pub fn video_line(job: &Job, tiny: bool, missing: bool) -> Line {
         State::Saved(_) => Line::plain("Saved"),
         State::Failed(problem) => {
             let (_, short) = reason(problem);
-            Line::bad(if tiny { "Failed".into() } else { short })
+            let text = if tiny { "Failed".into() } else { short };
+            Line::bad(text).but_whole(whole(problem))
         }
     }
 }
@@ -213,8 +230,10 @@ pub fn progress(job: &Job) -> f32 {
     }
 }
 
+/// It is not done before it is done.
 fn percent(job: &Job) -> u32 {
-    (f64::from(progress(job)) * 100. + 1e-3).floor() as u32
+    let percent = (f64::from(progress(job)) * 100. + 1e-3).floor();
+    (percent as u32).min(99)
 }
 
 pub fn site(job: &Job) -> String {
@@ -258,6 +277,18 @@ pub fn weight(job: &Job) -> Option<u64> {
         State::Saved(file) => Some(file.bytes),
         _ => wanted(job),
     }
+}
+
+/// All that is known of why it failed.
+fn whole(problem: &Problem) -> String {
+    let why = match problem {
+        Problem::Other(message) if !message.trim().is_empty() => {
+            // A program can say a lot.
+            message.trim().chars().take(600).collect()
+        }
+        _ => reason(problem).0,
+    };
+    format!("Couldn't download: {why}")
 }
 
 /// Why it failed, after a colon, and alone where there is little room.

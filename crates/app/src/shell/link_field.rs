@@ -8,7 +8,10 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent};
 
-use super::{Shell, controls::button};
+use super::{
+    Shell,
+    controls::{button, small_button},
+};
 use crate::{
     fading::Stage,
     theme::mix,
@@ -34,13 +37,20 @@ impl Shell {
             shown: filled.draw(window, cx),
             live: filled.on,
         };
-        // Its room is always kept, or the text would jump.
-        let add = button("add", "Add", true, &self.palette)
+        // In the smallest window it is a sign, and takes room only if needed.
+        let small = self.stacks();
+        let add = match small {
+            true => small_button("add", "plus", &self.palette).aria_label("Add"),
+            false => button("add", "Add", true, &self.palette),
+        };
+        let add = add
             .tab_stop(filled.on)
             .on_click(cx.listener(|this, _, window, cx| this.add_typed(window, cx)));
-        let add = stage.picture(add.opacity(stage.shown));
+        // Elsewhere its room is always kept.
+        let shows = !small || stage.live || stage.shown > 0.;
+        let add = shows.then(|| stage.picture(add.opacity(stage.shown)));
         self.field("link", "link", text, &self.link, window, cx)
-            .child(add)
+            .children(add)
     }
 
     /// At the right end of the line below the field.

@@ -154,6 +154,8 @@ pub struct Leaving {
     pub row: Row,
     /// Set for a video of this playlist.
     pub of: Option<JobId>,
+    /// How much of it showed when it began to leave.
+    from: f32,
     since: Instant,
 }
 
@@ -164,7 +166,8 @@ pub struct Places {
     rows: Option<Vec<Row>>,
     seen: HashMap<Key, f32>,
     slides: HashMap<Key, (f32, Instant)>,
-    arrivals: HashMap<Key, Instant>,
+    /// How much of them showed at first, and since when they come.
+    arrivals: HashMap<Key, (f32, Instant)>,
     pub leaving: Vec<Leaving>,
 }
 
@@ -178,7 +181,7 @@ impl Places {
         self.slides
             .retain(|_, (_, since)| now.saturating_duration_since(*since) < SLIDE);
         self.arrivals
-            .retain(|_, since| now.saturating_duration_since(*since) < SLIDE);
+            .retain(|_, (_, since)| now.saturating_duration_since(*since) < SLIDE);
         let old = self.rows.replace(rows.to_vec());
         if let Some(old) = old
             && !still
@@ -206,6 +209,7 @@ impl Places {
                 gone.push(Leaving {
                     row,
                     of: None,
+                    from: self.arrival(key, now).0,
                     since: now,
                 });
                 continue;
@@ -222,6 +226,7 @@ impl Places {
                     gone.push(Leaving {
                         row,
                         of: key.job(),
+                        from: self.arrival(video.key, now).0,
                         since: now,
                     });
                 }
@@ -235,7 +240,10 @@ impl Places {
         self.leaving.extend(gone);
         for slot in lines(rows) {
             let Some(seen) = self.seen.get(&slot.key) else {
-                self.arrivals.insert(slot.key, now);
+                // One that still fades comes back from what is left of it.
+                let fading = self.leaving.iter().find(|gone| gone.has(slot.key));
+                let left = fading.map_or(0., |gone| gone.rest(now).0);
+                self.arrivals.insert(slot.key, (left, now));
                 continue;
             };
             let way = (seen - slot.top).clamp(-LONGEST_WAY, LONGEST_WAY);
@@ -292,8 +300,10 @@ impl Places {
 
     /// How much of a new line shows, and how far above its place it is.
     pub fn arrival(&self, key: Key, now: Instant) -> (f32, f32) {
-        let since = self.arrivals.get(&key).copied();
-        let t = ease_out_quint()(part(since, SLIDE, now));
+        let Some((from, since)) = self.arrivals.get(&key).copied() else {
+            return (1., 0.);
+        };
+        let t = from + (1. - from) * ease_out_quint()(part(Some(since), SLIDE, now));
         (t, -SMALL_WAY * (1. - t))
     }
 
@@ -303,9 +313,14 @@ impl Places {
 }
 
 impl Leaving {
+    fn has(&self, key: Key) -> bool {
+        let mut videos = self.row.videos.iter();
+        self.row.slot.key == key || videos.any(|video| video.key == key)
+    }
+
     /// The same for one that leaves.
     pub fn rest(&self, now: Instant) -> (f32, f32) {
-        let left = (1. - part(Some(self.since), LEAVING, now)).powi(2);
+        let left = self.from * (1. - part(Some(self.since), LEAVING, now)).powi(2);
         (left, -SMALL_WAY * (1. - left))
     }
 }

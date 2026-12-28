@@ -8,8 +8,8 @@ use blinksave_engine::{
     ytdlp::{Kind, Problem, SignIn},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
-    MouseDownEvent, ParentElement as _, Role, SharedString, Stateful,
+    AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement as _,
+    MouseButton, MouseDownEvent, ParentElement as _, Role, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Toggled, Window, div, ease_out_quint,
     prelude::FluentBuilder as _, rgb, transparent_black,
 };
@@ -17,18 +17,21 @@ use gpui::{
 use super::{
     Shell,
     bar::{CROSSING_STILL, Fill, bar, crossing},
+    calm::SOON,
     carry::OPEN_HAND,
-    controls::{Ticked, checkbox, row_button, small_button},
+    controls::{Ticked, checkbox, none_button, row_button, small_button},
     line::{Line, title},
     look::Look,
-    parts::{icon, small_line, tabular, tip},
-    pickers::{ROW_MENU, in_row},
+    parts::{icon, long_tip, small_line, tabular, text_width, tip},
+    pickers::in_row,
     picture::{Frame, length_label},
     places::{Fold, Key, part},
+    row_menu::ROW_MENU,
     words::length,
 };
 use crate::{
     lively::Lively,
+    scale::ui_scale,
     theme::mix,
     zoom::{Layout, px},
 };
@@ -38,6 +41,12 @@ const BAR_GOES: Duration = Duration::from_millis(120);
 const TO_MIDDLE: Duration = Duration::from_millis(150);
 /// Half of what the bar takes.
 const HALF_BAR: f32 = 7.5;
+
+/// Below this width there are no pictures, and the extras are in a menu.
+/// The smallest window at 120 % is one of them.
+const SLIM: f32 = 340.;
+/// Below this one the two buttons stand below each other.
+const STACKED: f32 = 280.;
 
 /// How a line of the list looks in this frame.
 #[derive(Clone, Copy)]
@@ -105,9 +114,10 @@ impl Act {
     }
 
     /// Whether its button has a word and not only a sign.
-    fn in_words(self, tiny: bool) -> bool {
+    fn in_words(self, tiny: bool, slim: bool) -> bool {
         match self {
-            Act::Download | Act::Retry => true,
+            Act::Download => true,
+            Act::Retry => !slim,
             Act::Nightly | Act::ChangeFolder | Act::Again => !tiny,
             _ => false,
         }
@@ -117,6 +127,19 @@ impl Act {
 impl Shell {
     pub(super) fn tiny(&self) -> bool {
         self.layout() == Layout::Tiny
+    }
+
+    pub(super) fn slim(&self) -> bool {
+        self.width < SLIM
+    }
+
+    pub(super) fn stacks(&self) -> bool {
+        self.width < STACKED
+    }
+
+    /// Whether the button for this has a word.
+    fn in_words(&self, act: Act) -> bool {
+        act.in_words(self.tiny(), self.slim())
     }
 
     /// How far the ground of a row reaches beyond the column.
@@ -167,19 +190,21 @@ impl Shell {
             .px(px(edge))
             .opacity(shown.opacity)
             .when(shown.lit, |d| d.child(self.downloads.glide.row(key)))
-            // Its menu opens below the title.
-            .child(
-                div()
-                    .absolute()
-                    .left(px(edge + if self.tiny() { 92. } else { 128. }))
-                    .top_0()
-                    .bottom(px(18.))
-                    .w(px(1.))
-                    .children(
-                        key.job()
-                            .and_then(|id| self.menu_anchor(&in_row(ROW_MENU, id))),
-                    ),
-            )
+            // Its menu opens below the title, if it has no button for it.
+            .when(!self.slim(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(edge + if self.tiny() { 92. } else { 128. }))
+                        .top_0()
+                        .bottom(px(18.))
+                        .w(px(1.))
+                        .children(
+                            key.job()
+                                .and_then(|id| self.menu_anchor(&in_row(ROW_MENU, id))),
+                        ),
+                )
+            })
             .when(shown.current, |d| d.aria_active_descendant())
             .when(shown.ringed, |d| {
                 d.child(
@@ -202,7 +227,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (id, tiny) = (job.id, self.tiny());
+        let (id, tiny, slim) = (job.id, self.tiny(), self.slim());
         let now = cx.background_executor().now();
         let fold = self.downloads.folds.get(&id).copied();
         let ready = job.state == State::Ready;
@@ -211,6 +236,7 @@ impl Shell {
         let name: SharedString = title(job).into();
 
         let side = if tiny { 12. } else { 14. };
+        let (before, after) = if slim { (0., 8.) } else { (side, side) };
         let words = if ready && !tiny {
             div()
                 .mt(px(6.))
@@ -218,9 +244,10 @@ impl Shell {
                 .flex()
                 .gap(px(6.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(self.picks(job, cx))
+                .children(self.picks(job, window, cx))
         } else {
-            self.second_line(&line, moment)
+            let tip = self.long_words(job, &line, window);
+            self.second_line(&line, moment, tip)
         };
         let progress = self
             .fill(job, look, now, window, cx)
@@ -235,21 +262,22 @@ impl Shell {
             .top(px(shift))
             .flex_1()
             .min_w_0()
-            .mx(px(side))
+            .ml(px(before))
+            .mr(px(after))
             .child(self.title_line(job, name.clone(), fold, shown, window, cx))
             .child(words)
             .children(progress);
-        let picture = self.row_picture(job, fold.is_some(), window, cx);
-        let remove = small_button(in_row("remove", id), "x", &self.palette)
-            .aria_label("Remove")
-            .tab_stop(shown.current)
-            .opacity(f32::from(u8::from(shown.lit)))
-            .tooltip(tip(&self.palette, "Remove", "Delete"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(job) = this.jobs.get(&id).cloned() {
-                    this.remove(&job, cx);
-                }
-            }));
+        let picture = (!slim).then(|| self.row_picture(job, fold.is_some(), window, cx));
+        let extra = if slim {
+            self.dots(job, shown.current, cx)
+        } else {
+            small_button(in_row("remove", id), "x", &self.palette)
+                .aria_label("Remove")
+                .tab_stop(shown.current)
+                .opacity(f32::from(u8::from(shown.lit)))
+                .tooltip(tip(&self.palette, "Remove", "Delete"))
+                .on_click(cx.listener(move |this, e, _, cx| this.remove_clicked(id, e, cx)))
+        };
         let (main, ends_with_sign) = self.main_button(job, shown, cx);
         // The sign, not its hover ground, ends where the column ends.
         let ends_with_sign = ends_with_sign || two_lines;
@@ -257,12 +285,17 @@ impl Shell {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(4.))
+            .map(|d| match self.stacks() {
+                true => d.flex_col(),
+                false => d.gap(px(4.)),
+            })
             .when(ends_with_sign, |d| d.mr(px(-5.)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(remove);
+            .child(extra);
         let mut low = None;
         if two_lines {
+            let picks = self.picks(job, window, cx);
+            let alone = picks.is_empty();
             low = Some(
                 div()
                     .mt(px(10.))
@@ -270,8 +303,11 @@ impl Shell {
                     .items_center()
                     .gap(px(6.))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(self.picks(job, cx))
-                    .children(main.map(|main| div().flex_none().ml_auto().child(main))),
+                    .children(picks)
+                    .children(main.map(|main| match alone {
+                        true => div().flex_1().flex().flex_col().child(main),
+                        false => div().flex_none().ml_auto().child(main),
+                    })),
             );
         } else {
             buttons = buttons.children(main);
@@ -279,7 +315,7 @@ impl Shell {
         let waits = job.state == State::Waiting;
         self.line_box(in_row("job", id), Key::Job(id), shown)
             .aria_label(name)
-            .aria_description(line.text)
+            .aria_description(line.whole.unwrap_or(line.text))
             .flex()
             .flex_col()
             .justify_center()
@@ -307,7 +343,7 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
-                    .child(picture)
+                    .children(picture)
                     .child(body)
                     .child(buttons),
             )
@@ -325,7 +361,8 @@ impl Shell {
     ) -> Div {
         let p = &self.palette;
         let id = job.id;
-        let firefox = matches!(job.sign_in, SignIn::Firefox { .. }).then(|| {
+        let badge = matches!(job.sign_in, SignIn::Firefox { .. }) && !self.slim();
+        let firefox = badge.then(|| {
             div()
                 .flex_none()
                 .h(px(18.))
@@ -388,8 +425,40 @@ impl Shell {
             .children(caret)
     }
 
-    /// `popped`: when its check came.
-    pub(super) fn second_line(&self, line: &Line, popped: Option<Instant>) -> Div {
+    /// All that a line has to say, if it cannot be read in the row.
+    fn long_words(
+        &self,
+        job: &Job,
+        line: &Line,
+        window: &Window,
+    ) -> Option<(ElementId, SharedString)> {
+        let whole = line.whole.as_ref().or(line.bad.then_some(&line.text))?;
+        let id = in_row("why", job.id);
+        if line.whole.is_none() {
+            let wide = |text: SharedString, size| {
+                text_width(&text, size, FontWeight::MEDIUM, window).as_f32() / ui_scale()
+            };
+            let button = match self.main_act(job) {
+                Some(act) if self.in_words(act) => wide(act.label().into(), 14.) + 26.,
+                _ => 23.,
+            };
+            let picture = if self.tiny() { 80. + 24. } else { 114. + 28. };
+            let picture = if self.slim() { 8. } else { picture };
+            let room = self.column_width() - picture - 32. - button;
+            if wide(line.text.clone().into(), 12.5) < room {
+                return None;
+            }
+        }
+        Some((id, whole.clone().into()))
+    }
+
+    /// `popped`: when its check came. `whole`: what a tooltip says of it.
+    pub(super) fn second_line(
+        &self,
+        line: &Line,
+        popped: Option<Instant>,
+        whole: Option<(ElementId, SharedString)>,
+    ) -> Div {
         let p = &self.palette;
         let ink = if line.bad { p.warning() } else { p.row_small() };
         let words = small_line(ink)
@@ -407,7 +476,13 @@ impl Shell {
                 let check = Lively::new(check).popped(popped);
                 d.child(div().flex_none().ml(px(-1.)).mr(px(5.)).child(check))
             })
-            .child(words)
+            .map(|d| match whole {
+                Some((id, whole)) => {
+                    let tip = long_tip(p, whole);
+                    d.child(div().id(id).min_w_0().child(words).tooltip(tip))
+                }
+                None => d.child(words),
+            })
     }
 
     fn row_picture(
@@ -458,17 +533,16 @@ impl Shell {
             );
             let main = self.act_button(job, Act::Download, shown, cx);
             // There is no room for both in a small window.
-            let both = div()
-                .flex()
-                .gap(px(6.))
-                .when(!self.tiny(), |d| d.child(whole))
-                .child(main);
+            if self.tiny() {
+                return (Some(main), false);
+            }
+            let both = div().flex().gap(px(6.)).child(whole).child(main);
             return (Some(both.into_any_element()), false);
         }
         match self.main_act(job) {
             Some(act) => (
                 Some(self.act_button(job, act, shown, cx)),
-                !act.in_words(self.tiny()),
+                !self.in_words(act),
             ),
             // Its room is kept while the button of before is only away for
             // a moment.
@@ -481,12 +555,22 @@ impl Shell {
 
     fn act_button(&self, job: &Job, act: Act, shown: Shown, cx: &mut Context<Self>) -> AnyElement {
         let (id, p) = (job.id, &self.palette);
-        let run = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.act(id, act, cx));
-        if !act.in_words(self.tiny()) {
+        let run = cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+            this.clicked(id, act, e, cx);
+        });
+        if !self.in_words(act) {
+            // The button stays the same one for the keyboard when it does
+            // something else, but the tooltip of before must go.
+            let tip = div().id(act.label()).absolute().inset(px(-2.)).tooltip(tip(
+                p,
+                act.label(),
+                act.key(),
+            ));
             return small_button(in_row("main", id), act.icon(), p)
                 .aria_label(act.label())
                 .tab_stop(shown.current)
-                .tooltip(tip(p, act.label(), act.key()))
+                .relative()
+                .child(tip)
                 .on_click(run)
                 .into_any_element();
         }
@@ -500,12 +584,14 @@ impl Shell {
             None => act.label().into(),
         };
         let main = act == Act::Download;
+        if main && count == Some(0) {
+            let none = none_button(in_row("main", id), act.label(), p);
+            return none.aria_label(label).child(number(0)).into_any_element();
+        }
         row_button(in_row("main", id), act.label(), main, p)
             .aria_label(label)
             .when(!main, |d| d.tab_stop(shown.current))
-            .when_some(count, |d, count| {
-                d.child(div().ml(px(6.5)).child(count.to_string()))
-            })
+            .when_some(count, |d, count| d.child(number(count)))
             .on_click(run)
             .into_any_element()
     }
@@ -515,7 +601,7 @@ impl Shell {
         job: &Job,
         look: &Look,
         now: Instant,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Fill> {
         let shown = look.bar.shown();
@@ -525,7 +611,7 @@ impl Shell {
                 if cx.reduce_motion() || !window.is_window_active() {
                     return Some(Fill::Crossing(CROSSING_STILL));
                 }
-                window.request_animation_frame();
+                self.downloads.calm.draw_at(now + SOON, window, cx);
                 let passed = now.saturating_duration_since(look.since);
                 Some(Fill::Crossing(crossing(passed)))
             }
@@ -555,14 +641,20 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (p, tiny, id) = (&self.palette, self.tiny(), job.id);
-        let (indent, side) = if tiny { (32., 12.) } else { (50., 14.) };
+        let slim = self.slim();
+        let (indent, side) = match (slim, tiny) {
+            (true, _) if !choosing => (0., 12.),
+            (_, true) => (32., 12.),
+            _ => (50., 14.),
+        };
         let on = !choosing || !self.downloads.unticked.contains(&id);
         let frame = if tiny {
             Frame::SMALL_VIDEO
         } else {
             Frame::VIDEO
         };
-        let picture = self.picture(job.thumb.as_deref(), "film-strip", frame, window, cx);
+        let picture =
+            (!slim).then(|| self.picture(job.thumb.as_deref(), "film-strip", frame, window, cx));
         let name: SharedString = title(job).into();
         let line = look.line();
         let ink = if line.bad { p.warning() } else { p.row_small() };
@@ -572,7 +664,35 @@ impl Shell {
             .truncate()
             .child(line.text.clone());
         let words = if line.figures { tabular(words) } else { words };
-        let end = (!choosing).then(|| {
+        let words = match &line.whole {
+            Some(whole) => words
+                .id(in_row("why", id))
+                .tooltip(long_tip(p, whole.clone())),
+            None => words.id(in_row("why", id)),
+        };
+        // There is only room for one of both, so nothing moves.
+        let words = match slim && !choosing {
+            true => div()
+                .relative()
+                .flex_none()
+                .min_w(px(28.))
+                .flex()
+                .justify_end()
+                .child(words.max_w_full().when(shown.lit, |d| d.opacity(0.)))
+                .when(shown.lit, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(-5.))
+                            .top(px(-5.))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.dots(job, shown.current, cx)),
+                    )
+                })
+                .into_any_element(),
+            false => words.into_any_element(),
+        };
+        let end = (!choosing && !slim).then(|| {
             let act = match &job.state {
                 State::Saved(_) if !self.downloads.missing.contains(&id) => Some(Act::Folder),
                 _ => None,
@@ -581,15 +701,11 @@ impl Shell {
                 Some(act) => small_button(in_row("main", id), act.icon(), p)
                     .aria_label(act.label())
                     .tooltip(tip(p, act.label(), act.key()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.act(id, act, cx))),
+                    .on_click(cx.listener(move |this, e, _, cx| this.clicked(id, act, e, cx))),
                 None => small_button(in_row("remove", id), "x", p)
                     .aria_label("Remove")
                     .tooltip(tip(p, "Remove", "Delete"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(job) = this.jobs.get(&id).cloned() {
-                            this.remove(&job, cx);
-                        }
-                    })),
+                    .on_click(cx.listener(move |this, e, _, cx| this.remove_clicked(id, e, cx))),
             };
             div()
                 .flex_none()
@@ -600,7 +716,7 @@ impl Shell {
         });
         self.line_box(in_row("job", id), Key::Job(id), shown)
             .aria_label(name.clone())
-            .aria_description(line.text)
+            .aria_description(line.whole.unwrap_or(line.text))
             .flex()
             .items_center()
             .child(div().w(px(indent)).flex_none())
@@ -613,18 +729,20 @@ impl Shell {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.tick(id, cx)))
             })
-            .child(picture.when(!on, |d| d.opacity(0.5)))
+            .children(picture.map(|picture| picture.when(!on, |d| d.opacity(0.5))))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .mx(px(side))
+                    .ml(px(if slim { 0. } else { side }))
+                    .mr(px(side))
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
                     .when(!on, |d| d.text_color(rgb(p.row_small())))
                     .child(name),
             )
-            .child(words)
+            // At the smallest the names are worth more than their lengths.
+            .when(!(choosing && self.stacks()), |d| d.child(words))
             .children(end)
     }
 
@@ -675,11 +793,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (p, tiny) = (&self.palette, self.tiny());
+        let (p, tiny, slim) = (&self.palette, self.tiny(), self.slim());
         let tools = &self.downloads.first_start;
         let frame = if tiny { Frame::SMALL } else { Frame::LARGE };
         let line = tools.line(tiny);
-        let name = "Getting the download tools";
+        let name = match slim {
+            true => "Download tools",
+            false => "Getting the download tools",
+        };
         let over = tools.failed() || tools.ready().is_some();
         let bar = (!over).then(|| {
             let fill = Fill::Part(tools.bar.shown());
@@ -687,20 +808,25 @@ impl Shell {
         });
         let side = if tiny { 12. } else { 14. };
         let retry = tools.failed().then(|| {
-            row_button("retry-tools", "Retry", false, p)
-                .on_click(cx.listener(|this, _, _, cx| this.fetch_tools_again(cx)))
+            let button = match slim {
+                true => small_button("retry-tools", "arrow-clockwise", p)
+                    .aria_label("Retry")
+                    .tooltip(tip(p, "Retry", "Enter")),
+                false => row_button("retry-tools", "Retry", false, p),
+            };
+            button.on_click(cx.listener(|this, _, _, cx| this.fetch_tools_again(cx)))
         });
         self.line_box("tools", Key::Tools, shown)
             .aria_label(name)
             .aria_description(line.text.clone())
             .flex()
             .items_center()
-            .child(self.picture(None, "download-simple", frame, window, cx))
+            .children((!slim).then(|| self.picture(None, "download-simple", frame, window, cx)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .ml(px(side))
+                    .ml(px(if slim { 0. } else { side }))
                     .when(retry.is_some(), |d| d.mr(px(side)))
                     .child(
                         div()
@@ -709,11 +835,23 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
-                    .child(self.second_line(&line, tools.ready()))
+                    .child(
+                        self.second_line(
+                            &line,
+                            tools.ready(),
+                            line.bad
+                                .then(|| ("why-tools".into(), line.text.clone().into())),
+                        ),
+                    )
                     .children(bar),
             )
             .children(retry)
     }
+}
+
+/// How many, beside the word of a button.
+fn number(count: usize) -> Div {
+    div().ml(px(6.5)).child(count.to_string())
 }
 
 /// How a row goes from its last step to saved: when the check comes, the
