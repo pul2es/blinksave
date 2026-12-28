@@ -8,7 +8,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ureq::http::header::{CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE};
 use ureq::http::{Response, StatusCode, Uri};
@@ -28,6 +28,8 @@ const HELD: Duration = Duration::from_secs(15);
 const LONGEST_TEXT: u64 = 4 * 1024 * 1024;
 /// Nothing the app fetches comes near it. It keeps a mistaken server from filling the disk.
 const LARGEST_FILE: u64 = 500 * 1024 * 1024;
+/// For a short text as a whole, from the first question to the last word.
+const TEXT: Duration = Duration::from_secs(60);
 const REDIRECTS: u32 = 10;
 
 #[derive(Debug)]
@@ -119,7 +121,7 @@ impl Net {
 
     /// The address the server sends us on to, without going there.
     pub fn redirect(&self, url: &str) -> Result<String, NetError> {
-        let (answer, _) = self.get_one(url, None)?;
+        let (answer, _) = self.get_one(url, None, None)?;
         if !answer.status().is_redirection() {
             good(answer)?;
             return Err(NetError::Unexpected("the server did not name a release"));
@@ -132,7 +134,7 @@ impl Net {
     }
 
     pub fn text(&self, url: &str) -> Result<String, NetError> {
-        let (answer, host) = self.get(url, None)?;
+        let (answer, host) = self.get(url, None, Some(TEXT))?;
         let mut answer = good(answer)?;
         let body = answer.body_mut().with_config().limit(LONGEST_TEXT);
         body.read_to_string().map_err(|error| broken(&host, error))
@@ -198,7 +200,7 @@ impl Net {
         options.create(true).write(true).truncate(false);
         let mut file = while_held(HELD, || options.open(partial)).map_err(NetError::File)?;
         let mut done = file.seek(SeekFrom::End(0)).map_err(NetError::File)?;
-        let (mut answer, host) = self.get(url, (done > 0).then_some(done))?;
+        let (mut answer, host) = self.get(url, (done > 0).then_some(done), None)?;
 
         let range = header(&answer, CONTENT_RANGE);
         let total = match answer.status() {
@@ -257,10 +259,17 @@ impl Net {
 
     /// Follows redirects here and not in `ureq`, so that an error names the host that failed.
     /// Returns that of the answer, too.
-    fn get(&self, url: &str, from: Option<u64>) -> Result<(Response<Body>, String), NetError> {
+    fn get(
+        &self,
+        url: &str,
+        from: Option<u64>,
+        whole: Option<Duration>,
+    ) -> Result<(Response<Body>, String), NetError> {
+        let started = Instant::now();
         let mut url = url.to_owned();
         for _ in 0..REDIRECTS {
-            let (answer, host) = self.get_one(&url, from)?;
+            let left = whole.map(|whole| whole.saturating_sub(started.elapsed()));
+            let (answer, host) = self.get_one(&url, from, left)?;
             let next = header(&answer, LOCATION).filter(|_| answer.status().is_redirection());
             let Some(next) = next else {
                 return Ok((answer, host));
@@ -275,7 +284,13 @@ impl Net {
         Err(NetError::Unexpected("the server leads in a circle"))
     }
 
-    fn get_one(&self, url: &str, from: Option<u64>) -> Result<(Response<Body>, String), NetError> {
+    /// `whole` limits the time until the last byte of the answer.
+    fn get_one(
+        &self,
+        url: &str,
+        from: Option<u64>,
+        whole: Option<Duration>,
+    ) -> Result<(Response<Body>, String), NetError> {
         let host = host(url).ok_or(NetError::Unexpected("the address makes no sense"))?;
         let proxy = proxy_for(url, &host);
         let mut request = self.agent.get(url);
@@ -285,6 +300,7 @@ impl Net {
         let answer = request
             .config()
             .max_redirects(0)
+            .timeout_global(whole)
             .proxy(proxy.clone())
             .build()
             .call();

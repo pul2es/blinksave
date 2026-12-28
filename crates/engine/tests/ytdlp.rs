@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -17,7 +17,7 @@ const LONG: Duration = Duration::from_secs(20);
 fn helper(what: &str) -> (Child, mpsc::Receiver<String>) {
     let (send, lines) = mpsc::channel();
     let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
-    let child = Child::start(exe, &[OsString::from(what)], None, move |line| {
+    let child = Child::start(exe, &[OsString::from(what)], &[], move |line| {
         if let Line::Out(text) = line {
             let _ = send.send(text);
         }
@@ -89,8 +89,8 @@ fn arguments_and_variables_reach_the_program_as_they_are() {
     ];
     let (send, lines) = mpsc::channel();
     let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
-    let temp = Path::new(r"C:\own temp");
-    let child = Child::start(exe, &args.map(OsString::from), Some(temp), move |line| {
+    let env = [("tmp", OsStr::new(r"C:\own temp"))];
+    let child = Child::start(exe, &args.map(OsString::from), &env, move |line| {
         if let Line::Out(text) = line {
             let _ = send.send(text);
         }
@@ -107,7 +107,7 @@ fn arguments_and_variables_reach_the_program_as_they_are() {
 #[test]
 fn a_missing_program_is_told_as_missing() {
     let exe = Path::new(r"C:\no such folder\x.exe");
-    let error = Child::start(exe, &[], None, |_| {}).err();
+    let error = Child::start(exe, &[], &[], |_| {}).err();
     assert_eq!(error.map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
 }
 
@@ -176,6 +176,7 @@ fn markers_are_read_on_both_pipes() {
             format_id: "137+140".into(),
             parts: vec![Some(20000), None],
             in_pieces: true,
+            exact: None,
         })
     );
     assert_eq!(both("@@LIVE true"), Some(Event::Live(true)));
@@ -190,6 +191,7 @@ fn markers_are_read_on_both_pipes() {
             format_id: "18".into(),
             parts: vec![Some(7)],
             in_pieces: false,
+            exact: None,
         })
     );
     assert_eq!(

@@ -384,6 +384,44 @@ fn a_file_in_its_place_is_not_fetched_again() {
 }
 
 #[test]
+fn what_is_not_the_video_is_not_saved() {
+    let mut trial = Trial::new("refused", false, json!({}));
+    for script in ["hotel", "half"] {
+        let link = format!("http://site.test/{script}/a");
+        let job = trial.add(&link);
+        trial.until(|trial| matches!(trial.state(job), State::Failed(_)));
+        assert!(matches!(trial.state(job), State::Failed(Problem::Other(why)) if !why.is_empty()));
+        assert_eq!(trial.saved_files(), [""; 0]);
+
+        // Nothing of the wrong file is used again.
+        trial.send(Command::Retry(job));
+        assert_eq!(trial.until_saved(job).height, Some(1080));
+        let runs = trial.runs("start", &link);
+        assert_eq!(runs.last().unwrap()["files"], json!([]));
+        fs::remove_dir_all(trial.dir.join("saved")).unwrap();
+    }
+}
+
+#[test]
+fn a_connection_that_was_back_for_a_moment_is_waited_for() {
+    let limits = Limits {
+        waits: vec![Duration::from_millis(50)],
+        ..Limits::default()
+    };
+    let mut trial = Trial::with("moment", false, json!({}), limits);
+    let link = "http://site.test/network/a";
+    let job = trial.add(link);
+    let tries = |trial: &Trial| trial.runs("start", link).len();
+    trial.until(|trial| tries(trial) >= 3);
+    // This one gets through once and no more.
+    let other = trial.add("http://site.test/picture/b");
+    trial.until(|trial| matches!(trial.state(other), State::Failed(_)));
+    let before = tries(&trial);
+    trial.until(|trial| tries(trial) >= before + 6);
+    assert!(!matches!(trial.state(job), State::Failed(_)));
+}
+
+#[test]
 fn a_video_that_turns_out_to_be_live_is_recorded() {
     let mut trial = Trial::new("hidden", true, json!({"firefox": "Always"}));
     let list = trial.add("http://site.test/listhidden/1");
@@ -427,8 +465,16 @@ fn a_site_at_fault_is_given_up_and_a_lost_line_is_not() {
     let dead_job = trial.add(dead);
     assert_eq!(trial.until_failed(dead_job), Problem::Network);
     assert_eq!(tries(&trial, dead), 4);
-    // That server has answered, so the other name is at fault.
-    assert_eq!(trial.until_failed(job), Problem::Network);
+    // As long as other servers answer, the name is at fault.
+    for number in 0.. {
+        if let State::Failed(problem) = trial.state(job) {
+            assert_eq!(*problem, Problem::Network);
+            break;
+        }
+        assert!(number < 10);
+        let other = trial.add(&format!("http://site.test/dead/{number}"));
+        trial.until_failed(other);
+    }
 }
 
 #[test]

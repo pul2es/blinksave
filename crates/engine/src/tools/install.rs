@@ -158,7 +158,7 @@ impl Place<'_> {
         for program in self.tool.programs() {
             let args: Vec<_> = self.tool.version_switch().iter().map(Into::into).collect();
             let child =
-                Child::start(&folder.join(program), &args, None, |_| {}).map_err(|error| {
+                Child::start(&folder.join(program), &args, &[], |_| {}).map_err(|error| {
                     if may_start_later(&error) {
                         Trouble::Later(format!(
                             "Windows or an antivirus blocked {program} ({error})"

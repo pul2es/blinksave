@@ -15,7 +15,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::queue::SavedFile;
-use crate::store::write_atomic;
+use crate::store::{clear_way, write_atomic};
 use crate::ytdlp::{Choice, Container};
 
 /// Every file of yt-dlp begins like this, see `download_args`.
@@ -45,6 +45,9 @@ pub(super) struct Finished {
     pub choice: Choice,
     #[serde(default)]
     pub placing: Option<Placing>,
+    /// As in `SavedFile`.
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 /// Written before each attempt to move the file to its place. The app can end right after the
@@ -66,13 +69,14 @@ impl Finished {
 
     /// The saved file, if an earlier run has moved it and could not tell.
     pub fn placed(dir: &Path, choice: &Choice) -> Option<SavedFile> {
-        let placing = Finished::open(dir, choice)?.placing?;
+        let finished = Finished::open(dir, choice)?;
+        let placing = finished.placing?;
         let is_moved = !placing.from.exists() && size(&placing.to) == Some(placing.bytes);
         is_moved.then_some(SavedFile {
             path: placing.to,
             bytes: placing.bytes,
             without_subs: placing.without_subs,
-            height: None,
+            height: finished.height,
         })
     }
 
@@ -90,6 +94,7 @@ impl Finished {
 
 /// Makes an empty folder for temporary files.
 pub(super) fn make_temp(dir: &Path) -> io::Result<PathBuf> {
+    clear_way(dir);
     drop_temp(dir)?;
     let temp = dir.join(TEMP);
     fs::create_dir_all(&temp)?;
@@ -109,6 +114,7 @@ pub(crate) fn drop_temp(dir: &Path) -> io::Result<()> {
 
 /// Makes the folder. `fresh` empties it: what is there belongs to a choice that no longer holds.
 pub(super) fn prepare(dir: &Path, fresh: bool) -> io::Result<()> {
+    clear_way(dir);
     if fresh && dir.exists() {
         fs::remove_dir_all(dir)?;
     }

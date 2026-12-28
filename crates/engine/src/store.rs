@@ -14,7 +14,10 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 /// How long a small file may be held by another program, such as an antivirus.
-const HELD: Duration = Duration::from_secs(2);
+pub(crate) const HELD: Duration = Duration::from_secs(2);
+
+/// The same for a file that was held a moment ago.
+const RETRY: Duration = Duration::from_millis(100);
 
 /// How long to wait for a file. Tests take short times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,19 +60,68 @@ pub(crate) fn write_within(path: &Path, bytes: &[u8], held: Duration) -> io::Res
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
+    // One limit for all steps, so that the caller knows how long it may take.
+    let started = Instant::now();
+    let left = || held.saturating_sub(started.elapsed());
     let new = beside(path, ".tmp");
-    write_flushed(&new, bytes, held)?;
+    write_flushed(&new, bytes, left())?;
     // Copied and not renamed, so that the file itself is there at every moment.
-    match while_held(held, || fs::read(path)) {
+    match while_held(left(), || fs::read(path)) {
         Ok(previous) => {
             let copy = beside(path, ".bak.tmp");
-            write_flushed(&copy, &previous, held)?;
-            while_held(held, || fs::rename(&copy, beside(path, ".bak")))?;
+            write_flushed(&copy, &previous, left())?;
+            replace(&copy, &beside(path, ".bak"), left())?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    while_held(held, || fs::rename(&new, path))
+    replace(&new, path, left())
+}
+
+fn replace(from: &Path, to: &Path, held: Duration) -> io::Result<()> {
+    make_writable(to);
+    while_held(held, || fs::rename(from, to))
+}
+
+/// Takes the read-only mark off a file of ours. A backup or a synced folder can bring it back with
+/// one, and Windows answers as if there were no right to write.
+#[expect(
+    clippy::permissions_set_readonly_false,
+    reason = "on Windows it only takes the mark off"
+)]
+pub(crate) fn make_writable(path: &Path) {
+    let Ok(about) = fs::symlink_metadata(path) else {
+        return;
+    };
+    let mut rights = about.permissions();
+    if about.is_file() && rights.readonly() {
+        rights.set_readonly(false);
+        // If it cannot be done, the write tells why.
+        let _ = fs::set_permissions(path, rights);
+    }
+}
+
+/// Deletes a file that lies where a folder of ours has to be. Only for places inside the data
+/// folder.
+pub(crate) fn clear_way(folder: &Path) {
+    if fs::symlink_metadata(folder).is_ok_and(|about| about.is_file()) {
+        make_writable(folder);
+        // If it stays, making the folder tells why.
+        let _ = fs::remove_file(folder);
+    }
+}
+
+/// One limit for several files in a row.
+pub(crate) struct Patience(Instant);
+
+impl Patience {
+    pub fn new(whole: Duration) -> Patience {
+        Patience(Instant::now() + whole)
+    }
+
+    pub fn left(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
+    }
 }
 
 /// Reads a JSON file, or its backup if the file is damaged or gone. A damaged file is moved to a
@@ -82,17 +134,19 @@ pub(crate) fn read_within<T: DeserializeOwned>(
     path: &Path,
     held: Duration,
 ) -> (Option<T>, Recovered) {
+    let started = Instant::now();
+    let left = || held.saturating_sub(started.elapsed());
     let file = read(path, held);
     if let Found::Good(value) = file {
         return (Some(value), Recovered::No);
     }
-    let backup = read(&beside(path, ".bak"), held);
+    let backup = read(&beside(path, ".bak"), left());
     if let (Found::Nothing, Found::Nothing) = (&file, &backup) {
         return (None, Recovered::No);
     }
     if let Found::Damaged = file {
         // If it cannot be moved it stays where it is, and the value is still right.
-        let _ = while_held(held, || fs::rename(path, dated(path)));
+        let _ = while_held(left(), || fs::rename(path, dated(path)));
     }
     match (file, backup) {
         (Found::Unreadable, Found::Good(value)) => (Some(value), Recovered::Unreadable),
@@ -131,6 +185,25 @@ impl Saving {
             unsaved: false,
             problem,
             tried: Instant::now(),
+        }
+    }
+
+    /// How long a write may wait. After one that failed the file is likely held for long, and the
+    /// caller is not kept waiting each time.
+    pub fn patience(&self) -> Duration {
+        if self.problem.is_some() {
+            self.waits.held.min(RETRY)
+        } else {
+            self.waits.held
+        }
+    }
+
+    /// The same for reading a file that was held at the start.
+    pub fn reading(&self) -> Duration {
+        if self.is_due() {
+            self.patience()
+        } else {
+            self.waits.held
         }
     }
 
@@ -204,19 +277,20 @@ fn read<T: DeserializeOwned>(path: &Path, held: Duration) -> Found<T> {
 }
 
 fn write_flushed(path: &Path, bytes: &[u8], held: Duration) -> io::Result<()> {
+    make_writable(path);
     let mut file = while_held(held, || File::create(path))?;
     file.write_all(bytes)?;
     file.sync_all()
 }
 
-fn beside(path: &Path, ending: &str) -> PathBuf {
+pub(crate) fn beside(path: &Path, ending: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(ending);
     name.into()
 }
 
 /// "queue.json" becomes "queue.damaged-20261228-142725.json".
-fn dated(path: &Path) -> PathBuf {
+pub(crate) fn dated(path: &Path) -> PathBuf {
     // SAFETY: the call only returns a value.
     let t = unsafe { GetLocalTime() };
     let mut ending = format!(

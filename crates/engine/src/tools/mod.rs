@@ -12,7 +12,7 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -52,7 +52,7 @@ impl Tool {
         }
     }
 
-    fn folder(self) -> &'static str {
+    pub(crate) fn folder(self) -> &'static str {
         match self {
             Tool::YtDlp => "yt-dlp",
             Tool::Ffmpeg => "ffmpeg",
@@ -196,6 +196,8 @@ struct State {
     active: Active,
     /// Another program held `active.json` when it was read, so it may be newer than `active`.
     unread: bool,
+    /// What went wrong in the last check.
+    unanswered: Option<String>,
     /// What keeps all three from being looked at.
     problem: Option<String>,
     channel: Channel,
@@ -300,12 +302,35 @@ impl Tools {
         Tools::open_with(dir, net, sources, events, Limits::default())
     }
 
+    /// Waits no longer than this for `active.json`. The next check reads it again.
+    pub(crate) fn open_quickly(
+        dir: PathBuf,
+        net: Arc<Net>,
+        sources: Sources,
+        events: Sender<ToolEvent>,
+        held: Duration,
+    ) -> Arc<Tools> {
+        Tools::make(dir, net, sources, events, Limits::default(), held)
+    }
+
     pub fn open_with(
         dir: PathBuf,
         net: Arc<Net>,
         sources: Sources,
         events: Sender<ToolEvent>,
         limits: Limits,
+    ) -> Arc<Tools> {
+        let held = limits.held;
+        Tools::make(dir, net, sources, events, limits, held)
+    }
+
+    fn make(
+        dir: PathBuf,
+        net: Arc<Net>,
+        sources: Sources,
+        events: Sender<ToolEvent>,
+        limits: Limits,
+        held: Duration,
     ) -> Arc<Tools> {
         let idle = |tool| Now {
             tool,
@@ -315,10 +340,11 @@ impl Tools {
             failed: false,
             whole: false,
         };
-        let (active, recovered) = Active::read(&dir, limits.held);
+        let (active, recovered) = Active::read(&dir, held);
         let mut state = State {
             active: active.unwrap_or_default(),
             unread: recovered == Recovered::Unreadable,
+            unanswered: None,
             problem: None,
             channel: Channel::default(),
             automatic: true,
@@ -410,7 +436,20 @@ impl Tools {
     pub fn check(&self, why: Why) -> CheckResult {
         // Taken before the wait: what another check installs meanwhile is new to this caller.
         let before = self.state().folders();
-        let _one = lock(&self.checking);
+        let free = match self.checking.try_lock() {
+            Ok(one) => Some(one),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let had_to_wait = free.is_none();
+        let _one = free.unwrap_or_else(|| lock(&self.checking));
+        // Where one check got no answer a moment ago, the next one would not either.
+        if had_to_wait
+            && why == Why::JobFailed
+            && let Some(problem) = self.state().unanswered.clone()
+        {
+            return CheckResult::Failed(problem);
+        }
         if let Err(problem) = self.begin(why) {
             return CheckResult::Failed(problem);
         }
@@ -430,7 +469,8 @@ impl Tools {
             }
         }
         self.finish(why);
-        let state = self.state();
+        let mut state = self.state();
+        state.unanswered.clone_from(&failed);
         let usable = !state.is_any_missing();
         // If the jobs can go on, an update counts more than a tool that failed. `status` tells
         // about that one.

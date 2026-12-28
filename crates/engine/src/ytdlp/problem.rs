@@ -272,7 +272,11 @@ fn last_words(stderr: &[String]) -> String {
     let is_message =
         |line: &&str| !line.is_empty() && !line.starts_with("WARNING:") && marked(line).is_none();
     let last = || lines().find(is_message);
-    shorten(scrub(error.or_else(last).unwrap_or_default().trim()))
+    let words = error.or_else(last).unwrap_or_default().trim();
+    if words.is_empty() {
+        return "yt-dlp ended unexpectedly".into();
+    }
+    shorten(scrub(words))
 }
 
 /// Makes a message fit to show and to store: user folders become `%USERPROFILE%`, and addresses

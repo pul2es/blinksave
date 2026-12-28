@@ -39,7 +39,7 @@ impl Weigher {
 
     /// The size of all parts, if each is known.
     pub fn expected(&self) -> Option<u64> {
-        self.expected.iter().copied().sum()
+        (self.expected.iter()).try_fold(0, |all: u64, size| Some(all.saturating_add((*size)?)))
     }
 
     /// The bytes that are done and the bytes of the whole.
@@ -66,7 +66,7 @@ impl Weigher {
             None => self.parts.push(part),
         }
 
-        let done: u64 = self.parts.iter().map(|part| part.done).sum();
+        let done = add_up(self.parts.iter().map(|part| part.done));
         let total = self.total().filter(|total| *total > 0);
         self.done = match total {
             Some(total) => {
@@ -79,17 +79,18 @@ impl Weigher {
     }
 
     fn total(&self) -> Option<u64> {
-        let begun: u64 = self
-            .parts
-            .iter()
-            .map(|part| part.total)
-            .sum::<Option<u64>>()?;
+        let begun: Option<Vec<u64>> = self.parts.iter().map(|part| part.total).collect();
+        let begun = add_up(begun?.into_iter());
         let largest = self.parts.iter().filter_map(|part| part.total).max();
         let coming = self.expected.iter().skip(self.parts.len());
         // The sound that follows a picture is small beside it.
-        let coming: u64 = coming
-            .map(|size| size.or(largest.map(|size| size / 10)).unwrap_or(0))
-            .sum();
-        Some(begun + coming)
+        let coming = coming.map(|size| size.or(largest.map(|size| size / 10)).unwrap_or(0));
+        let coming = add_up(coming);
+        Some(begun.saturating_add(coming))
     }
+}
+
+/// What a site says about sizes can be anything.
+fn add_up(sizes: impl Iterator<Item = u64>) -> u64 {
+    sizes.fold(0, u64::saturating_add)
 }

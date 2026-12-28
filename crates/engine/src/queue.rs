@@ -198,6 +198,22 @@ impl Queue {
         Queue::open_with(dir, Waits::default())
     }
 
+    /// The start opens several files, and waits for all of them together no longer than for one.
+    pub(crate) fn open_quickly(dir: &Path, held: Duration) -> (Queue, Opened) {
+        let waits = Waits::default();
+        let (mut file, found) = Queue::open_with(dir, Waits { held, ..waits });
+        file.saving.waits = waits;
+        (file, found)
+    }
+
+    /// `save` for the end of the app, which has little time left. Does nothing if all is in the file.
+    pub(crate) fn save_within(&mut self, held: Duration) {
+        if self.saving.unsaved {
+            self.saving.waits.held = held;
+            self.save();
+        }
+    }
+
     pub fn open_with(dir: &Path, waits: Waits) -> (Queue, Opened) {
         let path = dir.join("queue.json");
         let (stored, recovered) = read_within::<Stored>(&path, waits.held);
@@ -304,9 +320,19 @@ impl Queue {
     }
 
     pub fn new_id(&mut self) -> JobId {
+        // Only a damaged file can bring the count to its end.
+        while self.get(JobId(self.next)).is_some() {
+            self.next = self.next.wrapping_add(1);
+        }
         let id = JobId(self.next);
-        self.next += 1;
+        self.next = self.next.wrapping_add(1);
         id
+    }
+
+    /// No new job gets one of these numbers, because there is a work folder with it.
+    pub(crate) fn keep_clear_of(&mut self, ids: &[JobId]) {
+        let above = ids.iter().map(|id| id.0.saturating_add(1)).max();
+        self.next = self.next.max(above.unwrap_or(0));
     }
 
     /// Once true after a file that another program held at the start could be read: any job may have
@@ -475,7 +501,7 @@ impl Queue {
     }
 
     fn write(&mut self) -> io::Result<()> {
-        if !self.read_again(self.saving.waits.held) {
+        if !self.read_again(self.saving.reading()) {
             move_unreadable(&self.path)?;
             // It may have been let go of just now, and then it was not moved.
             if !self.read_again(Duration::ZERO) {
@@ -499,7 +525,7 @@ impl Queue {
         write_within(
             &self.path,
             &serde_json::to_vec(&stored)?,
-            self.saving.waits.held,
+            self.saving.patience(),
         )
     }
 }

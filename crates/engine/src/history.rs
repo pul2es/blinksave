@@ -9,7 +9,9 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::queue::SavedFile;
-use crate::store::{Saving, Waits, held_by_another, while_held, write_within};
+use crate::store::{
+    Saving, Waits, beside, dated, held_by_another, make_writable, while_held, write_within,
+};
 use crate::ytdlp::Choice;
 
 /// While the file is held, ids start here, so that the older entries fit in below them.
@@ -57,6 +59,22 @@ impl History {
         History::open_with(dir, Waits::default())
     }
 
+    /// The start opens several files, and waits for all of them together no longer than for one.
+    pub(crate) fn open_quickly(dir: &Path, held: Duration) -> History {
+        let waits = Waits::default();
+        let mut file = History::open_with(dir, Waits { held, ..waits });
+        file.saving.waits = waits;
+        file
+    }
+
+    /// `save` for the end of the app, which has little time left. Does nothing if all is in the file.
+    pub(crate) fn save_within(&mut self, held: Duration) {
+        if self.saving.unsaved {
+            self.saving.waits.held = held;
+            self.save();
+        }
+    }
+
     pub fn open_with(dir: &Path, waits: Waits) -> History {
         let mut history = History {
             path: dir.join("history.jsonl"),
@@ -102,6 +120,17 @@ impl History {
         self.cut = bytes.last().is_some_and(|byte| *byte != b'\n');
         self.held = false;
         Ok(())
+    }
+
+    /// Whether the file was emptied or deleted by something else than this app. That can be told only
+    /// if there is an earlier copy. It gets a dated name, so that it stays and is told once.
+    pub(crate) fn was_emptied(&self) -> bool {
+        let size = |path: &Path| fs::metadata(path).ok().map(|about| about.len());
+        let copy = beside(&self.path, ".bak");
+        let is_lost = !self.held
+            && size(&self.path).unwrap_or(0) == 0
+            && size(&copy).is_some_and(|size| size > 1);
+        is_lost && fs::rename(&copy, dated(&self.path)).is_ok()
     }
 
     /// Once true after a file that another program held at the start could be read: the window
@@ -200,7 +229,8 @@ impl History {
         if let Some(folder) = self.path.parent() {
             fs::create_dir_all(folder)?;
         }
-        let mut file = while_held(self.saving.waits.held, || {
+        make_writable(&self.path);
+        let mut file = while_held(self.saving.patience(), || {
             OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -211,8 +241,8 @@ impl History {
     }
 
     fn rewrite(&mut self) -> io::Result<()> {
-        let held = self.saving.waits.held;
-        self.read_again(held)?;
+        self.read_again(self.saving.reading())?;
+        let held = self.saving.patience();
         let mut bytes = Vec::new();
         for line in &self.unread {
             bytes.extend_from_slice(line);
@@ -220,6 +250,10 @@ impl History {
         }
         for entry in &self.entries {
             serde_json::to_writer(&mut bytes, entry)?;
+            bytes.push(b'\n');
+        }
+        if bytes.is_empty() {
+            // An empty file is one that something else has emptied, see `was_emptied`.
             bytes.push(b'\n');
         }
         write_within(&self.path, &bytes, held)

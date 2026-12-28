@@ -21,8 +21,8 @@ pub struct Media {
     pub seconds: Option<u64>,
     /// On air right now.
     pub live: bool,
-    /// Not written to disk, because the address can be signed.
-    #[serde(skip_serializing)]
+    /// Written to disk only if it is surely not signed.
+    #[serde(skip_serializing_if = "is_signed")]
     pub thumbnail: Option<String>,
     /// The heights on offer by their usual names, the largest first, each with the likely size of
     /// the whole file. A wide film of 1920x804 is 1080 here, as an upright one of 1080x1920 is.
@@ -47,8 +47,8 @@ pub struct Entry {
     pub item: Option<u32>,
     pub title: String,
     pub seconds: Option<u64>,
-    /// Not written to disk, because the address can be signed.
-    #[serde(skip_serializing)]
+    /// Written to disk only if it is surely not signed.
+    #[serde(skip_serializing_if = "is_signed")]
     pub thumbnail: Option<String>,
 }
 
@@ -288,6 +288,13 @@ fn seconds(duration: Option<f64>) -> Option<u64> {
     duration
         .filter(|seconds| *seconds >= 0.0)
         .map(|seconds| seconds.round() as u64)
+}
+
+/// Whether an address may hold more than the way to a picture. A signature stands behind a question
+/// mark, or in the path as "name=value".
+fn is_signed(url: &Option<String>) -> bool {
+    url.as_ref()
+        .is_none_or(|url| url.contains(['?', '#', '@', '=', ';', '~', '%', ',']))
 }
 
 /// A video with several sound tracks names the one it was made with.

@@ -20,6 +20,9 @@ fn main() {
     if this.file_stem().is_some_and(|name| name == "ffmpeg") {
         return ffmpeg(&args);
     }
+    if this.file_stem().is_some_and(|name| name == "ffprobe") {
+        return ffprobe(&args);
+    }
     let run = Run::new(args, this.with_file_name("runs.jsonl"));
     run.log("start");
     if run.has("-J") {
@@ -34,6 +37,22 @@ fn main() {
 fn ffmpeg(args: &[String]) {
     assert_eq!(args[..3], ["-nostdin", "-y", "-i"]);
     fs::copy(&args[3], &args[args.len() - 1]).expect("a copy");
+}
+
+/// The content of a file says what it is.
+fn ffprobe(args: &[String]) {
+    let file = fs::read_to_string(&args[args.len() - 1]).expect("a text");
+    if file == "hotel" {
+        exit(1);
+    }
+    let seconds = if file == "half" { "30.5" } else { "99.6" };
+    println!(
+        "{}",
+        json!({
+            "streams": [{"codec_type": "video", "width": 1920, "height": 804}],
+            "format": {"format_name": "mov,mp4,m4a", "duration": seconds},
+        })
+    );
 }
 
 struct Run {
@@ -125,6 +144,7 @@ impl Run {
             "webpage_url": self.url,
             "webpage_url_domain": "site.test",
             "is_live": self.script == "live",
+            "duration": 100,
             "subtitles": {"en": []},
         });
         // "list" alone holds ordinary videos, "listhidden" those that play "hidden".
@@ -144,7 +164,10 @@ impl Run {
 
     fn formats(&self, id: &str, parts: &[u64]) {
         let video = json!({"id": "x1", "title": "One title", "format_id": id});
-        let parts: Vec<Value> = parts.iter().map(|n| json!({"filesize": n})).collect();
+        let parts: Vec<Value> = parts
+            .iter()
+            .map(|n| json!({"filesize_approx": n}))
+            .collect();
         println!("@@META {}", json!([video, parts]));
     }
 
@@ -207,6 +230,15 @@ impl Run {
                 let file = self.write("media.22.mp4", "film");
                 self.done(&file);
                 self.fail("Postprocessing: something went wrong");
+            }
+            // The first time something else comes than the video.
+            "hotel" | "half" => {
+                let again = self.dir.with_extension("again");
+                let film = if again.exists() { "film" } else { &self.script };
+                self.formats("22", &[4]);
+                let file = self.write("media.22.mp4", film);
+                fs::write(again, "").unwrap();
+                self.done(&file);
             }
             "convert" => self.convert(),
             // Live, but its playlist does not say so.
