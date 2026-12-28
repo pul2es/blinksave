@@ -67,7 +67,7 @@ pub(super) struct Index {
 impl Index {
     pub fn of(history: &[HistoryEntry]) -> Self {
         let entries = history.iter().map(|entry| {
-            let what = what_file(&entry.choice, &entry.file.path);
+            let what = what_file(entry.choice.kind, &entry.file, entry.choice.height);
             let text = format!("{} {} {what}", entry.title, entry.site);
             (Local::of(entry.when).day, text.to_lowercase())
         });

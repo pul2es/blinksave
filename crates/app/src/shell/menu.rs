@@ -214,6 +214,17 @@ impl OpenMenu {
         entry_of_menu(&self.key)
     }
 
+    /// The next row that begins with what was typed.
+    fn beginning(&self, typed: &str) -> Option<usize> {
+        let (typed, count) = (typed.to_lowercase(), self.items.len());
+        let start = self.picked.map_or(0, |ix| ix + 1);
+        let mut all = (0..count).map(|n| (start + n) % count);
+        all.find(|ix| match &self.items[*ix] {
+            Item::Row(entry) => entry.label.to_lowercase().starts_with(&typed),
+            _ => false,
+        })
+    }
+
     /// The next row up or down, round the ends.
     fn step(&self, way: isize) -> Option<usize> {
         let count = self.items.len() as isize;
@@ -440,6 +451,10 @@ impl Shell {
                 }
             }
             "escape" => self.close_menu(window, cx),
+            key if !e.keystroke.modifiers.modified() && key.chars().count() == 1 => {
+                let typed = e.keystroke.key_char.as_deref().unwrap_or(key);
+                open.picked = open.beginning(typed).or(open.picked);
+            }
             _ => return,
         }
         if let Some(open) = self.menu.as_ref()

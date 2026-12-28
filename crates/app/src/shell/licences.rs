@@ -13,7 +13,7 @@ use gpui_component::FocusTrapElement as _;
 
 use super::{
     Shell,
-    controls::small_button,
+    controls::{ring, small_button},
     parts::{bar_beside, floating, heading, tip},
 };
 use crate::{theme::Palette, zoom::px};
@@ -230,7 +230,7 @@ fn tools(p: &Palette) -> Div {
 }
 
 fn link(address: &'static str, p: &Palette) -> Div {
-    let ring = rgb(p.accent);
+    let (ink, ring) = (rgb(p.accent), rgb(ring(p)));
     let link = div()
         .id(ElementId::from(address))
         .role(Role::Link)
@@ -244,7 +244,7 @@ fn link(address: &'static str, p: &Palette) -> Div {
         .border_color(transparent_black())
         .rounded(px(5.))
         .focus_visible(move |d| d.border_color(ring))
-        .text_color(ring)
+        .text_color(ink)
         .cursor_pointer()
         .hover(|d| d.underline())
         .child(address)

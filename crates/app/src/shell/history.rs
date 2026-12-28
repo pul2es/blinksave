@@ -10,7 +10,7 @@ use blinksave_engine::{
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, FocusHandle,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ParentElement as _, Pixels, Role, ScrollHandle, SharedString,
+    MouseMoveEvent, ParentElement as _, Pixels, Role, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, point,
     prelude::FluentBuilder as _, rgb,
 };
@@ -18,12 +18,13 @@ use gpui_component::input::Input;
 
 use super::{
     Shell,
-    controls::{row_button, small_button, small_menu_button},
+    controls::{ring, row_button, small_button, small_menu_button},
     history_lines::{DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What},
     lead::Lead,
+    line::MISSING,
     looking::Looking,
     menu::{Entry, Menu},
-    parts::{bar_beside, heading, tip},
+    parts::{bar_beside, cut_text, heading, tip},
     picture::Frame,
     settings::change,
     toast::Action,
@@ -32,7 +33,6 @@ use super::{
 use crate::{
     gliding::Glide,
     platform::{Day, Local, restore_file},
-    theme::mix,
     zoom::{Layout, px},
 };
 
@@ -60,6 +60,8 @@ pub(super) struct HistoryPage {
     picked: Option<u64>,
     /// The mouse is over the list, and over nothing that covers it.
     mouse: bool,
+    /// The field says less, as it has little room.
+    small: bool,
     /// The row that was lit in the last frame.
     lit: Cell<Option<u64>>,
     lead: Lead,
@@ -130,6 +132,7 @@ impl HistoryPage {
             glide: Glide::default(),
             picked: None,
             mouse: false,
+            small: false,
             lit: Cell::default(),
             lead: Lead::default(),
             wanted: None,
@@ -481,6 +484,14 @@ impl Shell {
 
     /// Call this before the sheet is drawn.
     pub(super) fn prepare_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let small = self.stacks();
+        if small != self.history_page.small {
+            self.history_page.small = small;
+            let words = if small { "Search" } else { "Search history" };
+            self.search.update(cx, |search, cx| {
+                search.set_placeholder(words, window, cx);
+            });
+        }
         self.follow_clock(cx);
         let page = &mut self.history_page;
         if page
@@ -667,9 +678,9 @@ impl Shell {
         let p = &self.palette;
         let tiny = self.layout() == Layout::Tiny;
         let about = if missing {
-            "File was moved or deleted".into()
+            MISSING.into()
         } else {
-            let what = what_file(&entry.choice, &entry.file.path);
+            let what = what_file(entry.choice.kind, &entry.file, entry.choice.height);
             let mut parts = vec![entry.site.clone(), what];
             if !tiny {
                 parts.push(size(entry.file.bytes));
@@ -697,20 +708,22 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .when(missing, |d| d.text_color(rgb(p.row_small())))
-                            .child(SharedString::from(entry.title.clone())),
+                        cut_text(
+                            div().id("title"),
+                            entry.title.clone().into(),
+                            14.,
+                            FontWeight::SEMIBOLD,
+                            p,
+                        )
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(missing, |d| d.text_color(rgb(p.row_small()))),
                     )
                     .child(
-                        div()
+                        cut_text(div().id("about"), about.into(), 12.5, FontWeight::NORMAL, p)
                             .mt(px(3.))
                             .text_size(px(12.5))
                             .line_height(px(18.))
-                            .text_color(rgb(p.row_small()))
-                            .truncate()
-                            .child(about),
+                            .text_color(rgb(p.row_small())),
                     ),
             )
     }
@@ -744,9 +757,7 @@ impl Shell {
             .right(reach)
             .when(lit, |d| d.child(page.glide.row(id)))
             .when(ringed, |d| {
-                d.rounded(px(12.))
-                    .border_2()
-                    .border_color(rgb(mix(p.accent, p.page, 0.8)))
+                d.rounded(px(12.)).border_2().border_color(rgb(ring(p)))
             });
         let buttons = self.history_buttons(id, missing, lit, cx);
         // The ground lies below the texts, and the ring takes no room.
@@ -768,12 +779,16 @@ impl Shell {
             })
     }
 
-    /// Those that show only in the lit row keep their room in the others.
+    /// Those that show only in the lit row keep their room in the others. In a
+    /// small window the words have it until then.
     fn history_buttons(&self, id: u64, missing: bool, lit: bool, cx: &mut Context<Self>) -> Div {
         let p = &self.palette;
         let tiny = self.layout() == Layout::Tiny;
         let key = more_key(id);
-        let room = || div().size(px(28.)).flex_none();
+        if tiny && !lit && !missing {
+            return div();
+        }
+        let room = || div().size(px(28.)).flex_none().when(tiny, |d| d.hidden());
         let act = |what: Do| {
             let run = change(cx, move |this, _: (), window, cx| {
                 this.do_with_entry(id, what, window, cx);

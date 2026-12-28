@@ -10,11 +10,10 @@ use gpui_component::input::{Input, InputEvent};
 
 use super::{
     Shell,
-    controls::{button, small_button},
+    controls::{button, ring, small_button},
 };
 use crate::{
     fading::Stage,
-    theme::mix,
     zoom::{Layout, px},
 };
 
@@ -70,7 +69,7 @@ impl Shell {
         }
         let p = &self.palette;
         let (hover, pressed, ink) = (p.over(0.08), p.over(0.18), rgb(p.ink));
-        let ring = rgb(mix(p.accent, p.page, 0.8));
+        let ring = rgb(ring(p));
         let clear = div()
             .id("clear")
             .role(Role::Button)

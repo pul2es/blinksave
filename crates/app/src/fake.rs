@@ -20,6 +20,7 @@ use blinksave_engine::{
     queue::{Job, JobId, SavedFile, State, Step},
     settings::Settings,
     tools::{Busy, ToolStatus},
+    ytdlp::Container,
 };
 
 pub use scenes::SCENES;
@@ -87,6 +88,8 @@ struct World {
     tools: Vec<ToolStatus>,
     /// They stay as the scene has them.
     tools_held: bool,
+    /// How many ticks the last of them is unpacked.
+    unpacked: u32,
     firefox: FirefoxStatus,
     settings: Settings,
     next: u64,
@@ -101,6 +104,7 @@ impl World {
             dropped: Vec::new(),
             tools: scenes::tools_ready(),
             tools_held: false,
+            unpacked: 0,
             firefox: scenes::firefox(1),
             settings,
             next: 1,
@@ -216,6 +220,8 @@ impl World {
                 true => State::Live,
                 false => State::Running,
             },
+            // The first bytes take a moment.
+            State::Running if job.done == 0 && ticks < 6 => return,
             State::Running | State::Live => {
                 // It wavers a little, as a real one does.
                 let speed = 8.4e6 * (1. + 0.12 * (ticks as f64 / 7.).sin());
@@ -295,15 +301,28 @@ impl World {
     }
 
     fn tick_tools(&mut self) {
+        let last =
+            |tool: &ToolStatus| tool.version.is_some() || tool.busy == Some(Busy::Installing);
+        if self.tools.iter().all(last) {
+            self.unpacked += 1;
+            if self.unpacked < 12 {
+                return;
+            }
+        } else {
+            self.unpacked = 0;
+        }
         for tool in &mut self.tools {
             match &mut tool.busy {
                 Some(Busy::Fetching { done, total }) => {
                     *done += 600_000;
+                    if *done > 25_000_000 {
+                        total.get_or_insert(54_000_000);
+                    }
                     if total.is_some_and(|total| *done >= total) {
                         tool.busy = Some(Busy::Installing);
                     }
                 }
-                Some(Busy::Installing) => {
+                Some(_) => {
                     tool.busy = None;
                     tool.version = Some(scenes::version(tool.tool).into());
                     tool.checked = Some(SystemTime::now());
@@ -577,6 +596,7 @@ fn together(videos: &[&Job], header: &Job) -> State {
                 path: header.folder.clone(),
                 bytes: videos.iter().map(|video| video.done).sum(),
                 without_subs: false,
+                height: None,
             })
         })
 }
@@ -595,9 +615,17 @@ fn is_header(job: &Job, rows: &[Row]) -> bool {
 
 fn saved(job: &Job) -> SavedFile {
     let title = job.media.as_ref().map_or("Video", |media| &media.title);
+    let others = job.media.as_ref().map(|media| &media.other_endings);
+    let height = job.choice.height.unwrap_or(2160);
+    let other = others.is_some_and(|others| others.iter().any(|(other, _)| *other == height));
+    let container = match job.choice.container {
+        Container::Mp4 if other => Container::Mkv,
+        container => container,
+    };
     SavedFile {
-        path: scenes::made_file(title, job.choice.container),
+        path: scenes::made_file(title, container),
         bytes: job.done,
         without_subs: false,
+        height: None,
     }
 }

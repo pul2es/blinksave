@@ -1,6 +1,8 @@
 //! The choices of a row that is ready: video or sound, quality, format and
 //! subtitles.
 
+use std::sync::LazyLock;
+
 use blinksave_engine::{
     api::Command,
     queue::{Job, JobId, State},
@@ -15,12 +17,12 @@ use gpui::{
 use super::{
     Shell,
     controls::{Size, list_button, segmented},
-    line::height,
+    line::{format, height, other_ending, what},
     menu::{Entry, Item, Menu},
     parts::text_width,
-    words::{DOT, container, language, quality, size, subtitles, what},
+    words::{DOT, container, language, quality, size, subtitles},
 };
-use crate::{scale::ui_scale, zoom::Layout};
+use crate::{platform, scale::ui_scale, zoom::Layout};
 
 const VIDEO: [(Container, &str); 3] = [
     (Container::Mp4, "Plays everywhere"),
@@ -50,6 +52,7 @@ pub(super) enum Pick {
     Height(Option<u32>),
     Container(Container),
     Subtitle(SubChoice),
+    NoSubtitles,
 }
 
 impl Pick {
@@ -65,6 +68,7 @@ impl Pick {
             }
             Pick::Height(height) => choice.height = height,
             Pick::Container(container) => choice.container = container,
+            Pick::NoSubtitles => choice.subs.clear(),
             Pick::Subtitle(sub) => match choice.subs.iter().position(|other| *other == sub) {
                 Some(ix) => drop(choice.subs.remove(ix)),
                 None => choice.subs.push(sub),
@@ -105,7 +109,7 @@ impl Shell {
             count.map(|count| 6.5 + wide(count.to_string(), FontWeight::MEDIUM) * 14. / 13.);
         let main = wide("Download".into(), FontWeight::MEDIUM) * 14. / 13. + 26.;
         let left = self.column_width() - main - count.unwrap_or(0.);
-        let left = left - chip(what(&job.choice, height(job)));
+        let left = left - chip(what(job));
         if left < 0. {
             return Room::Nothing;
         }
@@ -122,7 +126,7 @@ impl Shell {
         if job.state != State::Ready || room == Room::All {
             return None;
         }
-        let what = (room == Room::Nothing).then(|| what(&job.choice, height(job)));
+        let what = (room == Room::Nothing).then(|| what(job));
         let some = has_subs(job) && !job.choice.subs.is_empty();
         let subs = some.then(|| subtitles(&job.choice.subs));
         let parts: Vec<_> = [what, subs].into_iter().flatten().collect();
@@ -158,14 +162,14 @@ impl Shell {
             if video {
                 picks.push(self.chip("quality", "Quality", id, quality(height), quality_menu, cx));
             }
-            let format = container(choice.container).to_owned();
+            let format = format(job);
             picks.push(self.chip("format", "Format", id, format, format_menu, cx));
         } else {
             picks.push(self.chip(
                 "all",
                 "Quality and format",
                 id,
-                what(choice, height),
+                what(job),
                 if room == Room::All {
                     whole_menu
                 } else {
@@ -286,10 +290,14 @@ fn qualities(job: &Job) -> Vec<Item<Pick>> {
             Some(_) if best && guessed => false,
             Some(_) => now == Some(height),
         };
-        let bytes = bytes.map(|bytes| format!("about {}", size(bytes)));
+        let about = [
+            other_ending(job, Some(height)),
+            bytes.map(|bytes| format!("about {}", size(bytes))),
+        ];
+        let about: Vec<_> = about.into_iter().flatten().collect();
         Entry::new(Pick::Height((!best).then_some(height)), label)
             .chosen(chosen)
-            .remark(bytes.unwrap_or_default())
+            .remark(about.join(", "))
             .item()
     };
     heights.into_iter().enumerate().map(entry).collect()
@@ -300,10 +308,14 @@ fn formats(job: &Job) -> Vec<Item<Pick>> {
         Kind::Video => &VIDEO,
         Kind::Audio => &AUDIO,
     };
+    let height = height(job);
     let entry = |(format, about): &(Container, &'static str)| {
+        let on = job.choice.container == *format;
+        let other = other_ending(job, height).filter(|_| on);
+        let other = other.map(|other| format!("{} only as {other}", quality(height)));
         Entry::new(Pick::Container(*format), container(*format))
-            .chosen(job.choice.container == *format)
-            .remark(*about)
+            .chosen(on)
+            .remark(other.unwrap_or_else(|| (*about).into()))
             .item()
     };
     all.iter().map(entry).collect()
@@ -313,7 +325,6 @@ pub(super) fn has_subs(job: &Job) -> bool {
     job.choice.kind == Kind::Video && !offered_subs(job).is_empty()
 }
 
-/// Those made by people come first.
 fn offered_subs(job: &Job) -> Vec<SubChoice> {
     let Some(media) = &job.media else {
         return Vec::new();
@@ -325,19 +336,35 @@ fn offered_subs(job: &Job) -> Vec<SubChoice> {
         };
         return LANGUAGES.map(sub).into();
     }
-    let mut subs = media.subs.clone();
-    subs.sort_by_key(|sub| sub.auto);
-    subs
+    media.subs.clone()
 }
 
 pub(super) fn languages(job: &Job) -> Vec<Item<Pick>> {
-    let entry = |sub: SubChoice| {
-        let ticked = job.choice.subs.contains(&sub);
-        let remark = if sub.auto { "automatic" } else { "" };
-        Entry::new(Pick::Subtitle(sub.clone()), language(&sub.lang))
-            .ticked(ticked)
-            .remark(remark)
-            .item()
+    /// It does not change while the program runs.
+    static OWN: LazyLock<Option<String>> = LazyLock::new(platform::language);
+    // The user's own and English, and then as in a dictionary.
+    let place = |lang: &str| match lang.split(['-', '_']).next() {
+        main if main == OWN.as_deref() => 0,
+        Some("en") => 1,
+        _ => 2,
     };
-    offered_subs(job).into_iter().map(entry).collect()
+    let mut subs: Vec<_> = offered_subs(job)
+        .into_iter()
+        .map(|sub| (place(&sub.lang), language(&sub.lang), sub))
+        .collect();
+    subs.sort_by(|(a, name, _), (b, other, _)| (a, name).cmp(&(b, other)));
+    let entry = |(_, name, sub): (_, String, SubChoice)| {
+        let ticked = job.choice.subs.contains(&sub);
+        Entry::new(Pick::Subtitle(sub), name).ticked(ticked).item()
+    };
+    // Those made by people come first.
+    let (auto, made): (Vec<_>, Vec<_>) = subs.into_iter().partition(|(.., sub)| sub.auto);
+    let none = Entry::new(Pick::NoSubtitles, "No subtitles").ticked(job.choice.subs.is_empty());
+    let mut items = vec![none.item()];
+    items.extend(made.into_iter().map(entry));
+    if !auto.is_empty() {
+        items.push(Item::Heading("Automatic"));
+        items.extend(auto.into_iter().map(entry));
+    }
+    items
 }

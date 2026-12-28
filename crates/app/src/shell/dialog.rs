@@ -12,7 +12,7 @@ use gpui_component::FocusTrapElement as _;
 
 use super::{
     Shell,
-    controls::button,
+    controls::{button, main_button},
     parts::{floating, heading, paragraph},
 };
 use crate::zoom::px;
@@ -110,7 +110,15 @@ impl Shell {
             .justify_end()
             .gap(px(8.))
             .child(button("question-close", "Not now", false, p).on_click(close))
-            .child(button("question-main", question.main.clone(), true, p).on_click(answer));
+            .child(
+                main_button(
+                    "question-main",
+                    question.main.clone(),
+                    p.floating_ground(),
+                    p,
+                )
+                .on_click(answer),
+            );
         // Every button can be reached in the smallest window.
         let card = floating(p)
             .id("question-card")

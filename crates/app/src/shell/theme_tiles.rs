@@ -7,7 +7,7 @@ use gpui::{
     prelude::FluentBuilder as _, relative, rgb,
 };
 
-use super::{Shell, outline::turn, parts::icon};
+use super::{Shell, controls::ring_beside, outline::turn, parts::icon};
 use crate::{
     theme::{Palette, mix},
     themes::{self, themes},
@@ -89,10 +89,9 @@ impl Shell {
     ) -> Stateful<Div> {
         let p = &self.palette;
         let name = theme.name;
-        let (edge, hover) = match (on, focused) {
-            (true, true) => (p.ink, p.ink),
-            (true, false) => (p.accent, p.accent),
-            _ => (p.page, p.on_page(0.2)),
+        let (edge, hover) = match on {
+            true => (p.accent, p.accent),
+            false => (p.page, p.on_page(0.2)),
         };
         div()
             .id(name)
@@ -108,6 +107,8 @@ impl Shell {
                     .p(px(3.))
                     .border_2()
                     .border_color(rgb(edge))
+                    .bg(rgb(p.page))
+                    .when(on && focused, |d| d.shadow(ring_beside(p.page, p)))
                     .group_hover(name, move |d| d.border_color(rgb(hover)))
                     .child(small_window(theme)),
             )
@@ -170,6 +171,7 @@ fn small_window(t: &'static Palette) -> Div {
         .h(px(HEIGHT))
         .w_full()
         .rounded(px(8.))
+        .overflow_hidden()
         .bg(rgb(t.shell))
         .child(
             canvas(
@@ -194,17 +196,29 @@ fn small_window(t: &'static Palette) -> Div {
                 .rounded(px(3.)),
         )
         .child(
-            bar(62., 56., 4., t.on_page(0.62))
-                .w(px(64.))
-                .max_w(relative(0.5))
-                .rounded(px(2.)),
-        )
-        .child(
-            bar(62., 67., 3., mix(t.ink, t.page, 0.14))
+            // The words and the bar are a part of the room that is there.
+            div()
+                .absolute()
+                .left(px(62.))
                 .right_0()
-                .rounded_l(px(1.5)),
+                .top_0()
+                .bottom_0()
+                .child(
+                    bar(0., 56., 4., t.on_page(0.62))
+                        .w(relative(0.48))
+                        .rounded(px(2.)),
+                )
+                .child(
+                    bar(0., 67., 3., mix(t.ink, t.page, 0.14))
+                        .right_0()
+                        .rounded_l(px(1.5)),
+                )
+                .child(
+                    bar(0., 67., 3., t.accent)
+                        .w(relative(0.57))
+                        .rounded(px(1.5)),
+                ),
         )
-        .child(bar(62., 67., 3., t.accent).w(px(76.)).rounded(px(1.5)))
 }
 
 /// The sheet with its tab. It runs out of the picture at the right and at the

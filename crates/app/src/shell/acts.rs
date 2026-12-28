@@ -22,6 +22,11 @@ impl Shell {
         let turns = |act| matches!(act, Act::Pause | Act::Resume);
         let before = self.downloads.clicked.replace((id, act));
         let meant = before.is_some_and(|(old, before)| old == id && turns(before) && turns(act));
+        if let ClickEvent::Mouse(click) = e
+            && !turns(act)
+        {
+            self.downloads.quiet = Some((id, click.up.position));
+        }
         if e.click_count() == 1 || meant {
             self.act(id, act, cx);
         }

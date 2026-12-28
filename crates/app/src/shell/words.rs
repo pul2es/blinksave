@@ -1,6 +1,9 @@
 //! Sizes, times and formats in words, the same in every tab.
 
-use blinksave_engine::ytdlp::{Choice, Container, Kind, SubChoice};
+use blinksave_engine::{
+    queue::SavedFile,
+    ytdlp::{Container, Kind, SubChoice, language_name},
+};
 
 /// Between two parts of a line.
 pub const DOT: &str = "  ·  ";
@@ -85,25 +88,20 @@ pub fn quality(height: Option<u32>) -> String {
     height.map_or_else(|| "Best".into(), |height| format!("{height}p"))
 }
 
-/// "1080p MP4", or "M4A" for sound only. `height` is that of the picture.
-pub fn what(choice: &Choice, height: Option<u32>) -> String {
-    let format = container(choice.container);
-    match choice.kind {
-        Kind::Audio => format.into(),
-        Kind::Video => format!("{} {format}", quality(height)),
-    }
-}
-
-/// The same for a file that is there: its ending says what it is.
-pub fn what_file(choice: &Choice, file: &std::path::Path) -> String {
-    let ending = file.extension().unwrap_or_default().to_string_lossy();
-    let format = match ending.to_lowercase().as_str() {
-        // Written as in the menus.
+/// How a format is written in the menus, by the ending of its files.
+pub fn format_of(ending: &str) -> String {
+    match ending.to_lowercase().as_str() {
         "webm" => "WebM".into(),
         "opus" => "Opus".into(),
         other => other.to_uppercase(),
-    };
-    match (choice.kind, choice.height) {
+    }
+}
+
+/// "1080p MP4" or "M4A" of a file that is there. `height` counts if the file has
+/// none that is known.
+pub fn what_file(kind: Kind, file: &SavedFile, height: Option<u32>) -> String {
+    let format = format_of(&file.path.extension().unwrap_or_default().to_string_lossy());
+    match (kind, file.height.or(height)) {
         (Kind::Video, Some(height)) => format!("{height}p {format}").trim_end().into(),
         _ => format,
     }
@@ -118,6 +116,29 @@ pub fn host(url: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+/// A path that `fits`: folders in its middle go first, "C:\…\Videos\Films", and
+/// then what is in the middle of a long name.
+pub fn short_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.into();
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    let mut short = path.to_owned();
+    for from in 2..parts.len() {
+        short = format!("{}\\…\\{}", parts[0], parts[from..].join("\\"));
+        if fits(&short) {
+            return short;
+        }
+    }
+    let all: Vec<char> = short.chars().collect();
+    let cut = |keep: usize| {
+        let (head, tail) = (&all[..keep / 2], &all[all.len() - keep.div_ceil(2)..]);
+        head.iter().chain(&['…']).chain(tail).collect::<String>()
+    };
+    let mut cuts = (0..all.len()).rev().map(cut);
+    cuts.find(|cut| fits(cut)).unwrap_or(short)
+}
+
 /// "Subtitles", "English" or "2 languages".
 pub fn subtitles(subs: &[SubChoice]) -> String {
     match subs {
@@ -129,108 +150,5 @@ pub fn subtitles(subs: &[SubChoice]) -> String {
 
 /// The name of a language by its code, such as "en" or "pt-BR".
 pub fn language(code: &str) -> String {
-    let (main, rest) = match code.split_once(['-', '_']) {
-        Some((main, rest)) => (main, Some(rest)),
-        None => (code, None),
-    };
-    let main = main.to_lowercase();
-    let Some((_, name)) = LANGUAGES.iter().find(|(known, _)| *known == main) else {
-        return code.into();
-    };
-    match rest {
-        Some("orig") => format!("{name} (original)"),
-        Some("Hans") => format!("{name} (simplified)"),
-        Some("Hant") => format!("{name} (traditional)"),
-        // A country. YouTube also puts the id of a sound track there, which says nothing.
-        Some(rest) if rest.len() <= 4 => format!("{name} ({rest})"),
-        Some(_) | None => (*name).into(),
-    }
+    language_name(code).unwrap_or_else(|| code.into())
 }
-
-const LANGUAGES: &[(&str, &str)] = &[
-    ("af", "Afrikaans"),
-    ("am", "Amharic"),
-    ("ar", "Arabic"),
-    ("az", "Azerbaijani"),
-    ("be", "Belarusian"),
-    ("bg", "Bulgarian"),
-    ("bn", "Bengali"),
-    ("bs", "Bosnian"),
-    ("ca", "Catalan"),
-    ("cs", "Czech"),
-    ("cy", "Welsh"),
-    ("da", "Danish"),
-    ("de", "German"),
-    ("el", "Greek"),
-    ("en", "English"),
-    ("eo", "Esperanto"),
-    ("es", "Spanish"),
-    ("et", "Estonian"),
-    ("eu", "Basque"),
-    ("fa", "Persian"),
-    ("fi", "Finnish"),
-    ("fil", "Filipino"),
-    ("fr", "French"),
-    ("ga", "Irish"),
-    ("gl", "Galician"),
-    ("gu", "Gujarati"),
-    ("he", "Hebrew"),
-    ("hi", "Hindi"),
-    ("hr", "Croatian"),
-    ("hu", "Hungarian"),
-    ("hy", "Armenian"),
-    ("id", "Indonesian"),
-    ("is", "Icelandic"),
-    ("it", "Italian"),
-    ("iw", "Hebrew"),
-    ("ja", "Japanese"),
-    ("ka", "Georgian"),
-    ("kk", "Kazakh"),
-    ("km", "Khmer"),
-    ("kn", "Kannada"),
-    ("ko", "Korean"),
-    ("ky", "Kyrgyz"),
-    ("la", "Latin"),
-    ("lo", "Lao"),
-    ("lt", "Lithuanian"),
-    ("lv", "Latvian"),
-    ("mk", "Macedonian"),
-    ("ml", "Malayalam"),
-    ("mn", "Mongolian"),
-    ("mr", "Marathi"),
-    ("ms", "Malay"),
-    ("my", "Burmese"),
-    ("nb", "Norwegian"),
-    ("ne", "Nepali"),
-    ("nl", "Dutch"),
-    ("nn", "Norwegian Nynorsk"),
-    ("no", "Norwegian"),
-    ("pa", "Punjabi"),
-    ("pl", "Polish"),
-    ("ps", "Pashto"),
-    ("pt", "Portuguese"),
-    ("ro", "Romanian"),
-    ("ru", "Russian"),
-    ("si", "Sinhala"),
-    ("sk", "Slovak"),
-    ("sl", "Slovenian"),
-    ("so", "Somali"),
-    ("sq", "Albanian"),
-    ("sr", "Serbian"),
-    ("sv", "Swedish"),
-    ("sw", "Swahili"),
-    ("ta", "Tamil"),
-    ("te", "Telugu"),
-    ("tg", "Tajik"),
-    ("th", "Thai"),
-    ("tk", "Turkmen"),
-    ("tr", "Turkish"),
-    ("tt", "Tatar"),
-    ("ug", "Uyghur"),
-    ("uk", "Ukrainian"),
-    ("ur", "Urdu"),
-    ("uz", "Uzbek"),
-    ("vi", "Vietnamese"),
-    ("zh", "Chinese"),
-    ("zu", "Zulu"),
-];

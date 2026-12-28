@@ -18,11 +18,12 @@ use super::{
     app_update::Asked,
     controls::{Size, button, list_button, segmented, stepper},
     menu::{Entry, Menu},
-    parts::{bar_beside, follow_focus, heading},
-    words::{container, quality},
+    parts::{bar_beside, follow_focus, heading, long_tip, text_width},
+    words::{container, quality, short_path},
 };
 use crate::{
     NAME,
+    scale::ui_scale,
     zoom::{Layout, px, stepped},
 };
 
@@ -80,6 +81,8 @@ pub(super) struct Row {
     id: &'static str,
     name: SharedString,
     about: SharedString,
+    /// All of it, if that is not.
+    whole: Option<SharedString>,
     problem: SharedString,
     wide: bool,
 }
@@ -90,6 +93,7 @@ impl Row {
             id,
             name: id.into(),
             about: about.into(),
+            whole: None,
             problem: SharedString::default(),
             wide: false,
         }
@@ -97,6 +101,12 @@ impl Row {
 
     pub fn named(mut self, name: impl Into<SharedString>) -> Self {
         self.name = name.into();
+        self
+    }
+
+    /// A tooltip says this of it.
+    pub fn whole(mut self, text: impl Into<SharedString>) -> Self {
+        self.whole = Some(text.into()).filter(|whole| *whole != self.about);
         self
     }
 
@@ -185,6 +195,20 @@ impl Shell {
         let settings = &self.settings;
         let folder = button("folder", "Change...", false, p)
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
+        let path = settings.folder.display().to_string();
+        let room = self.column_width()
+            - match self.width < SLIM {
+                true => 0.,
+                false => {
+                    20. + 30.
+                        + text_width(&"Change...".into(), 14., FontWeight::MEDIUM, window).as_f32()
+                            / ui_scale()
+                }
+            };
+        let short = short_path(&path, |text| {
+            let text = text.to_owned().into();
+            text_width(&text, 13., FontWeight::NORMAL, window) < px(room)
+        });
         let format = FORMATS
             .iter()
             .find(|(format, ..)| *format == settings.video_container);
@@ -218,12 +242,7 @@ impl Shell {
             },
         );
         [
-            self.setting(
-                Row::new("Folder", settings.folder.display().to_string()),
-                folder,
-                window,
-                cx,
-            ),
+            self.setting(Row::new("Folder", short).whole(path), folder, window, cx),
             self.setting(
                 Row::new("Quality", "New links start with this"),
                 self.list_setting(
@@ -321,8 +340,8 @@ impl Shell {
             Row::new(
                 "Use my sign-in",
                 "Used when a site asks you to sign in. Blinksave does not save your cookies. \
-                 A site may limit an account that downloads a lot. While a live stream that needs \
-                 it is recorded, your other programs can see its cookie.",
+                 A site may limit an account that downloads a lot. While recording a live stream \
+                 with your sign-in, other programs on this computer could read it.",
             )
             .wide(),
             mode,
@@ -460,7 +479,14 @@ impl Shell {
             .when(!under, |d| d.flex_1())
             .child(div().font_weight(FontWeight::MEDIUM).child(row.name))
             .when(!row.about.is_empty(), |d| {
-                d.child(small(row.about, p.page_small()))
+                let about = small(row.about, p.page_small());
+                d.child(match row.whole {
+                    Some(whole) => about
+                        .id("whole")
+                        .tooltip(long_tip(p, whole))
+                        .into_any_element(),
+                    None => about.into_any_element(),
+                })
             })
             .when(!row.problem.is_empty(), |d| {
                 d.child(small(row.problem, p.warning()))

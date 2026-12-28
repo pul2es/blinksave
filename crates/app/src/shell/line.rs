@@ -4,10 +4,15 @@ use std::time::SystemTime;
 
 use blinksave_engine::{
     queue::{Job, State, Step},
-    ytdlp::{Choice, Kind, Problem},
+    ytdlp::{Choice, Container, Kind, Problem},
 };
 
-use super::words::{DOT, container, host, size, size_of, speed, time_left, what, what_file};
+use super::words::{
+    DOT, container, format_of, host, quality, size, size_of, speed, time_left, what_file,
+};
+
+/// Of a saved file.
+pub const MISSING: &str = "File was moved or deleted";
 
 /// The second line of a row.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -24,7 +29,7 @@ pub struct Line {
 }
 
 impl Line {
-    fn plain(text: impl Into<String>) -> Self {
+    pub fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             ..Self::default()
@@ -81,6 +86,8 @@ pub struct Around {
     pub hidden: Option<String>,
     /// The state has lasted long enough to be told.
     pub slow: bool,
+    /// It has gone on for so long that its length would be known by now.
+    pub settled: bool,
     /// The saved file is not where it was.
     pub missing: bool,
     /// Nothing can begin before the tools are there.
@@ -96,13 +103,16 @@ fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
 pub fn line(job: &Job, around: &Around) -> Option<Line> {
     let tiny = around.tiny;
     let wide = |text: String| (!tiny).then_some(text);
-    let what = || what(&job.choice, height(job));
+    let what = || what(job);
     Some(match &job.state {
         State::Reading | State::Waiting if around.no_tools => Line::plain("Waiting for the tools"),
         State::Reading if around.slow => Line::plain("Reading the link..."),
         State::Starting if around.slow => Line::plain("Starting..."),
         State::Pausing if around.slow => Line::plain("Pausing..."),
         State::Reading | State::Starting | State::Pausing => return None,
+        State::Running if around.videos.is_none() && !begun(job, around.settled) => {
+            return around.slow.then(|| Line::plain("Starting..."));
+        }
         // The choices stand there, or in a small window below it.
         State::Ready if around.slim && around.hidden.is_some() => {
             Line::plain(around.hidden.clone().unwrap_or_default())
@@ -145,11 +155,13 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             Some(size(job.done)),
         ])),
         State::Finishing(step) => Line::plain(match step {
-            _ if job.is_live() => "Closing the recording...".into(),
-            _ if tiny => "Finishing...".into(),
-            Step::Joining => "Putting video and sound together...".into(),
-            Step::Converting => format!("Changing to {}...", container(job.choice.container)),
-            Step::Subtitles => "Adding subtitles...".to_owned(),
+            _ if job.is_live() => "Closing the recording...",
+            _ if tiny => "Finishing...",
+            Step::Joining => "Putting video and sound together...",
+            // The site has all others itself, as a rule. Then they are not changed.
+            Step::Converting if job.choice.container == Container::Mp3 => "Changing to MP3...",
+            Step::Converting => "Finishing the sound...",
+            Step::Subtitles => "Adding subtitles...",
         }),
         State::Offline { again_at } => {
             let left = again_at
@@ -162,13 +174,12 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
                 false => format!("No connection. {again} in {left} s"),
             })
         }
-        State::Saved(_) if around.missing && around.slim => Line::plain("File is gone"),
-        State::Saved(_) if around.missing => Line::plain("File was moved or deleted"),
+        State::Saved(_) if around.missing => Line::plain(MISSING),
         State::Saved(file) => {
             let what = match around.videos {
                 // It names the folder of its videos.
                 Some(_) => what(),
-                None => what_file(&job.choice, &file.path),
+                None => what_file(job.choice.kind, file, height(job)),
             };
             let what = Some(what).filter(|what| !what.is_empty());
             Line::checked(if file.without_subs {
@@ -184,9 +195,9 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             }
             Some(videos) if videos.failed > 1 => Line::bad(format!("{} failed", videos.failed)),
             _ => {
-                let (long, short) = reason(problem);
+                let (long, short) = reason(job, problem);
                 let long = format!("Couldn't download: {long}");
-                Line::bad(if tiny { short } else { long }).but_whole(whole(problem))
+                Line::bad(if tiny { short } else { long }).but_whole(whole(job, problem))
             }
         },
     })
@@ -199,6 +210,7 @@ pub fn video_line(job: &Job, tiny: bool, missing: bool) -> Line {
             let seconds = job.media.as_ref().and_then(|media| media.seconds);
             Line::plain(seconds.map_or_else(String::new, super::words::length))
         }
+        State::Running if job.done == 0 => Line::plain("Starting"),
         State::Running if job.total.is_some() => Line::figures(format!("{}%", percent(job))),
         State::Running | State::Live => Line::figures(size(job.done)),
         State::Reading | State::Starting => Line::plain("Starting"),
@@ -206,14 +218,26 @@ pub fn video_line(job: &Job, tiny: bool, missing: bool) -> Line {
         State::Pausing | State::Paused => Line::plain("Paused"),
         State::Finishing(_) => Line::plain("Finishing"),
         State::Offline { .. } => Line::plain("No connection"),
-        State::Saved(_) if missing => Line::plain("File is gone"),
+        State::Saved(_) if missing => Line::plain(MISSING),
         State::Saved(_) => Line::plain("Saved"),
         State::Failed(problem) => {
-            let (_, short) = reason(problem);
+            let (_, short) = reason(job, problem);
             let text = if tiny { "Failed".into() } else { short };
-            Line::bad(text).but_whole(whole(problem))
+            Line::bad(text).but_whole(whole(job, problem))
         }
     }
+}
+
+/// Whether there is something to tell of its way: some of it has come, and one
+/// knows of how much, or that one will not know.
+pub fn begun(job: &Job, settled: bool) -> bool {
+    job.done > 0 && (job.total.is_some() || settled)
+}
+
+/// Its address names a playlist and no video, and it could not be read.
+fn is_list(job: &Job) -> bool {
+    let has = |part| job.url.contains(part);
+    job.media.is_none() && (has("/playlist") || has("list=") && !has("v="))
 }
 
 fn time(left: Option<f64>, speed: Option<f64>) -> Option<String> {
@@ -263,6 +287,28 @@ pub fn height(job: &Job) -> Option<u32> {
     offer.or(job.choice.height)
 }
 
+/// The ending that the site has for this height instead of the wanted MP4.
+pub fn other_ending(job: &Job, height: Option<u32>) -> Option<String> {
+    let mp4 = job.choice.kind == Kind::Video && job.choice.container == Container::Mp4;
+    let others = &job.media.as_ref().filter(|_| mp4)?.other_endings;
+    let other = others.iter().find(|(other, _)| Some(*other) == height)?;
+    Some(format_of(&other.1))
+}
+
+/// The format that the file will have.
+pub fn format(job: &Job) -> String {
+    let other = other_ending(job, height(job));
+    other.unwrap_or_else(|| container(job.choice.container).into())
+}
+
+/// "1080p MP4", or "M4A" for sound only.
+pub fn what(job: &Job) -> String {
+    match job.choice.kind {
+        Kind::Audio => format(job),
+        Kind::Video => format!("{} {}", quality(height(job)), format(job)),
+    }
+}
+
 /// How large the file will be, as far as it is known before.
 fn wanted(job: &Job) -> Option<u64> {
     job.total.or_else(|| {
@@ -280,20 +326,25 @@ pub fn weight(job: &Job) -> Option<u64> {
 }
 
 /// All that is known of why it failed.
-fn whole(problem: &Problem) -> String {
+fn whole(job: &Job, problem: &Problem) -> String {
     let why = match problem {
         Problem::Other(message) if !message.trim().is_empty() => {
             // A program can say a lot.
             message.trim().chars().take(600).collect()
         }
-        _ => reason(problem).0,
+        _ => reason(job, problem).0,
     };
     format!("Couldn't download: {why}")
 }
 
 /// Why it failed, after a colon, and alone where there is little room.
-fn reason(problem: &Problem) -> (String, String) {
+fn reason(job: &Job, problem: &Problem) -> (String, String) {
     let (long, short) = match problem {
+        // YouTube says the same of both.
+        Problem::Gone if is_list(job) => (
+            "this playlist is private or not there any more",
+            "Private or deleted playlist",
+        ),
         Problem::NeedsSignIn => (
             "the site wants a sign-in. Sign in with Firefox, then retry",
             "Sign in with Firefox",

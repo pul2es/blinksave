@@ -223,6 +223,7 @@ fn media(ix: usize, title: &str, page: String) -> Media {
             (480, size(0.3)),
             (360, size(0.18)),
         ],
+        other_endings: vec![(2160, "mkv".into()), (1440, "mkv".into())],
         subs: vec![
             subtitle("en", false),
             subtitle("de", false),
@@ -281,6 +282,7 @@ fn file(title: &str, mb: u64) -> SavedFile {
         path: made_file(title, Container::Mp4),
         bytes: mb * MB,
         without_subs: false,
+        height: None,
     }
 }
 
@@ -533,6 +535,7 @@ fn tool(tool: Tool) -> ToolStatus {
         tool,
         version: Some(version(tool).into()),
         checked: Some(SystemTime::now() - Duration::from_secs(3 * 60 * 60)),
+        size: None,
         busy: None,
         problem: None,
     }
@@ -552,9 +555,10 @@ pub fn tools_arriving(mb: u64) -> Vec<ToolStatus> {
         ToolStatus {
             version: None,
             checked: None,
+            // As with a server that tells the size of the last one late.
             busy: Some(Busy::Fetching {
                 done: done * MB,
-                total: Some(size * MB),
+                total: (mb > 0 || kind != Tool::Deno).then_some(size * MB),
             }),
             ..tool(kind)
         }

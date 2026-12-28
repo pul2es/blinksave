@@ -8,12 +8,10 @@ use gpui_component::input::{Input, InputState};
 
 use super::{
     Shell,
+    controls::ring,
     parts::{beside_words, icon},
 };
-use crate::{
-    theme::mix,
-    zoom::{Layout, px},
-};
+use crate::zoom::{Layout, px};
 
 /// The widest that the content of a sheet gets.
 const COLUMN: f32 = 860.;
@@ -120,7 +118,7 @@ impl Shell {
                         .inset_0()
                         .rounded(px(12.))
                         .border_2()
-                        .border_color(rgb(mix(p.accent, p.page, 0.7))),
+                        .border_color(rgb(ring(p))),
                 )
             })
     }
