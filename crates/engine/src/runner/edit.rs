@@ -1,4 +1,5 @@
-//! Whether DaVinci Resolve and After Effects both open a file, and what has to be made of it if not.
+//! Whether DaVinci Resolve and After Effects should both open a file, by the lists that their makers
+//! publish, and what has to be made of it if not.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -14,8 +15,8 @@ pub(super) const QUESTION: [&str; 6] = [
     "error",
     "-show_entries",
     "stream=index,codec_type,codec_name,pix_fmt,width,height,sample_aspect_ratio,r_frame_rate,\
-     color_transfer,color_range:stream_disposition=attached_pic:stream_side_data=rotation:\
-     format=format_name,start_time",
+     color_transfer,color_range:stream_disposition=attached_pic:stream_side_data=rotation,\
+     dv_profile,dv_bl_signal_compatibility_id:format=format_name,start_time",
     "-of",
     "json",
 ];
@@ -51,6 +52,8 @@ const ROUNDED: f64 = 0.00115;
 const FEW: usize = 1000;
 /// Picture and sound may not drift further apart than this, nor may the length change by more.
 const APART: f64 = 0.2;
+/// Of the frames, for ffmpeg. The last one of a recording may be cut off.
+const DAMAGED: &str = "0.001";
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -86,6 +89,9 @@ struct Disposition {
 #[serde(default)]
 struct SideData {
     rotation: Option<f64>,
+    /// Of Dolby Vision.
+    dv_profile: Option<u32>,
+    dv_bl_signal_compatibility_id: Option<u32>,
 }
 
 #[derive(Default, Deserialize)]
@@ -106,6 +112,19 @@ struct Track {
 }
 
 impl Track {
+    fn is_aac(&self) -> bool {
+        self.about.codec_name == "aac"
+    }
+
+    /// Dolby Vision with colours of its own, which ffmpeg would take for ordinary ones. The other
+    /// kinds are HDR or SDR to a program that does not know them.
+    fn has_own_colours(&self) -> bool {
+        self.about.side_data_list.iter().any(|data| {
+            let told = (data.dv_profile, data.dv_bl_signal_compatibility_id);
+            matches!(told, (Some(5), _) | (Some(10), Some(0)))
+        })
+    }
+
     fn first(&self) -> f64 {
         self.times.first().copied().unwrap_or_default()
     }
@@ -142,6 +161,7 @@ pub(super) struct Picture {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Sound {
     Copy,
+    /// Those that are AAC already are copied.
     Aac,
     Wav,
 }
@@ -260,9 +280,15 @@ impl Found {
         self.kind.split(',').any(|name| name == kind)
     }
 
-    /// None: both programs open it as it is. `wav`: a file without a picture has to be a WAV.
+    /// Why nothing good can be made of it.
+    pub fn refusal(&self) -> Option<&'static str> {
+        let film = self.film.as_ref()?;
+        film.has_own_colours()
+            .then_some("the colours of this kind of Dolby Vision cannot be changed")
+    }
+
+    /// None: both programs should open it as it is. `wav`: a file without a picture has to be a WAV.
     pub fn need(&self, ending: &str, wav: bool) -> Option<Need> {
-        let is_aac = |sound: &Track| sound.about.codec_name == "aac";
         let Some(film) = &self.film else {
             let first = self.sounds.first()?;
             let (sound, ending) = match &*first.about.codec_name {
@@ -280,7 +306,7 @@ impl Found {
             });
         };
         let picture = self.picture(film);
-        let sound = if self.sounds.iter().all(is_aac) {
+        let sound = if self.sounds.iter().all(Track::is_aac) {
             Sound::Copy
         } else {
             Sound::Aac
@@ -298,14 +324,15 @@ impl Found {
     /// None: it can stay as it is.
     fn picture(&self, film: &Track) -> Option<Picture> {
         let about = &film.about;
-        let (step, is_constant) = rhythm(&film.times, film.end);
+        let (step, is_even, is_held) = rhythm(&film.times, film.end);
+        let is_constant = is_even && !is_held;
         let is_hdr = ["smpte2084", "arib-std-b67"].contains(&&*about.color_transfer);
         let is_plain = ["yuv420p", "yuvj420p"].contains(&&*about.pix_fmt);
         let is_large = about.width.max(about.height) > LARGEST.0;
         if about.codec_name == "h264" && is_plain && is_constant && !is_hdr && !is_large {
             return None;
         }
-        let rate = if is_constant {
+        let rate = if is_even {
             constant_rate(&about.r_frame_rate, step)
         } else {
             nearest_rate(step)
@@ -326,7 +353,12 @@ impl Found {
             let first = (film.first() - self.start).max(0.0);
             filters.push(format!("fps=fps={}:start_time={first:.6}", rate.0));
         }
-        // Also for a size that stays: a site can change it in the middle.
+        // A line less, and the others stay sharp. In the filter's own words, since a site can change
+        // the size in the middle.
+        if !is_large && (about.width % 2 == 1 || about.height % 2 == 1) {
+            filters.push("crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0".into());
+        }
+        // Also for a size that stays, for the same reason.
         let mut scale = format!("scale={}:{}", size.0, size.1);
         if ["gb", "rgb", "bgr", "0rgb", "argb", "abgr", "pal8"]
             .iter()
@@ -352,8 +384,10 @@ impl Found {
 
     /// For ffmpeg. The answer to `-progress` comes on its pipe for output.
     pub fn args(&self, need: &Need, encoder: Encoder, from: &Path, to: &Path) -> Vec<OsString> {
-        let mut args: Vec<OsString> = ["-nostdin", "-y", "-i"].map(Into::into).into();
-        args.push(from.into());
+        let mut args: Vec<OsString> = ["-nostdin", "-y"].map(Into::into).into();
+        // Without them a picture that is frozen or broken in places passes for a good one.
+        args.extend(["-max_error_rate", DAMAGED, "-err_detect:v", "+explode"].map(Into::into));
+        args.extend(["-i".into(), from.into()]);
         let mut add = |more: &[&str]| args.extend(more.iter().map(Into::into));
         add(&["-v", "error", "-nostats"]);
         add(&["-progress", "pipe:1", "-stats_period", "0.5"]);
@@ -382,8 +416,14 @@ impl Found {
             Sound::Aac => {
                 // Those that AAC has a number for. Others need a description that few programs read.
                 let layouts = "aformat=channel_layouts=mono|stereo|3.0|4.0|5.0|5.1";
-                add(&["-af", &format!("{even},{layouts}")]);
-                add(&["-c:a", "aac", "-b:a", "320k"]);
+                for (n, sound) in self.sounds.iter().enumerate() {
+                    if sound.is_aac() {
+                        add(&[&format!("-c:a:{n}"), "copy"]);
+                        continue;
+                    }
+                    add(&[&format!("-filter:a:{n}"), &format!("{even},{layouts}")]);
+                    add(&[&format!("-c:a:{n}"), "aac", &format!("-b:a:{n}"), "320k"]);
+                }
             }
             Sound::Wav => {
                 add(&["-af", even]);
@@ -399,15 +439,16 @@ impl Found {
     }
 }
 
-/// The usual step from one frame to the next, and whether it is always that one. `times` are sorted.
-fn rhythm(times: &[f64], end: f64) -> (f64, bool) {
+/// The usual step from one frame to the next, whether it is always that one, and whether the last
+/// frame is shown for longer, which ffmpeg only does with `fps`. `times` are sorted.
+fn rhythm(times: &[f64], end: f64) -> (f64, bool, bool) {
     let mut times = times.to_vec();
     times.dedup_by(|b, a| *b - *a < 0.0001);
     let mut steps: Vec<f64> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let [first, .., last] = times[..] else {
         // One picture, perhaps under a whole song.
         let shown = times.first().map_or(0.0, |first| end - first);
-        return (shown.max(0.0), shown <= 1.0);
+        return (shown.max(0.0), shown <= 1.0, false);
     };
     steps.sort_by(f64::total_cmp);
     // The most steps that differ only by rounding.
@@ -429,17 +470,18 @@ fn rhythm(times: &[f64], end: f64) -> (f64, bool) {
     let (least, most) = off.fold((0.0, 0.0), |(least, most): (f64, f64), off| {
         (least.min(off), most.max(off))
     });
-    let is_constant =
+    let is_held = end - last > usual + APART;
+    let is_even =
         odd <= (steps.len() / FEW).max(2) && most - least <= APART && usual <= 1.0 && last > first;
-    if is_constant {
-        return (usual, true);
+    if is_even {
+        return (usual, true, is_held);
     }
     // A phone is now too early and now too late, but right on the whole.
     let near = steps
         .iter()
         .filter(|step| (*step / usual - 1.0).abs() < 0.35);
     let (sum, count) = near.fold((0.0, 0.0), |(sum, count), step| (sum + step, count + 1.0));
-    (sum / count, false)
+    (sum / count, false, is_held)
 }
 
 fn nearest_rate(step: f64) -> (String, f64) {
@@ -502,7 +544,8 @@ fn to_sdr(transfer: &str, is_full: bool) -> String {
 mod tests {
     use super::*;
 
-    /// "codec pix_fmt WxH, codec..." with the times of the frames. The sound goes to `length`.
+    /// "codec pix_fmt WxH, codec..." with the times of the frames. The sound goes to `length`. With
+    /// "held" in `more` one more frame comes there, and stays for 3 seconds.
     fn found(kind: &str, streams: &str, more: &str, times: &[f64], length: f64) -> Found {
         let stream = |(index, text): (usize, &str)| {
             let parts: Vec<&str> = text.split_whitespace().collect();
@@ -525,6 +568,9 @@ mod tests {
         let mut found = Found::read(&answer).unwrap();
         for at in times {
             found.take(&format!("0,{at:.6},N/A,0.01,___"));
+        }
+        if more.contains("held") {
+            found.take(&format!("0,{length:.6},N/A,3,___"));
         }
         let sound = found.sounds.first().map(|sound| sound.about.index);
         if let Some(sound) = sound {
@@ -576,6 +622,7 @@ mod tests {
         let still = [0.0, 10.0];
         let (mp4, web, ts) = ("mov,mp4,m4a", "matroska,webm", "mpegts");
         let pq = r#", "color_transfer": "smpte2084""#;
+        let held = r#", "held": true"#;
         let turned = r#", "side_data_list": [{"rotation": -90}]"#;
         let r = |rate: &str| format!(r#", "r_frame_rate": "{rate}""#);
         let (ntsc, wrong) = (r("24000/1001"), r("90000/1"));
@@ -675,6 +722,14 @@ mod tests {
                 h264,
                 "",
                 &long_hole,
+                "1920x1080 at 30/1 made steady, Copy, mp4",
+            ),
+            (
+                mp4,
+                "mp4",
+                h264,
+                held,
+                &thirty,
                 "1920x1080 at 30/1 made steady, Copy, mp4",
             ),
             (

@@ -65,6 +65,9 @@ impl Core {
         let running = |kind| self.runs.values().filter(|run| run.kind == kind).count();
         let mut reading = running(RunKind::Probe);
         let mut downloading = running(RunKind::Download);
+        // Each may have a film to encode, and one of those takes the whole computer.
+        let one_finishes = self.settings.get().prepare_for_editing;
+        let mut finishing = running(RunKind::Finish) > 0;
         // Jobs that show one account to YouTube go one after the other.
         let mut account_busy = self.runs.values().any(|run| run.gentle);
         let at_once = self.settings.get().at_once as usize;
@@ -79,6 +82,7 @@ impl Core {
             }
             let urgent = attempt.is_some_and(|attempt| attempt.urgent);
             let kind = match job.state {
+                State::Finishing(_) if one_finishes && finishing => continue,
                 State::Finishing(_) => RunKind::Finish,
                 State::Reading if reading < READING => RunKind::Probe,
                 State::Waiting if downloading < at_once || urgent => RunKind::Download,
@@ -101,7 +105,7 @@ impl Core {
             match kind {
                 RunKind::Probe => reading += 1,
                 RunKind::Download => downloading += 1,
-                RunKind::Finish => {}
+                RunKind::Finish => finishing = true,
             }
             next.push((job.id, kind, sign_in, gentle));
         }

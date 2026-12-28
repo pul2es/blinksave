@@ -33,15 +33,16 @@ fn main() {
     run.end(0);
 }
 
-/// "-nostdin -y -i <from> -c copy [-vn] <to>", or what prepares a file for editing.
+/// "-nostdin -y [...] -i <from> -c copy [-vn] <to>", or what prepares a file for editing.
 fn ffmpeg(args: &[String], log: &Path) {
     let has = |arg: &str| args.iter().any(|other| other == arg);
     if has("lavfi") {
         // Only the card of NVIDIA is there.
         exit(i32::from(!has("h264_nvenc")));
     }
-    assert_eq!(args[..3], ["-nostdin", "-y", "-i"]);
-    let (from, to) = (&args[3], &args[args.len() - 1]);
+    assert_eq!(args[..2], ["-nostdin", "-y"]);
+    let from = args.iter().position(|arg| arg == "-i").expect("a file") + 1;
+    let (from, to) = (&args[from], &args[args.len() - 1]);
     if has("-progress") {
         return prepare(&fs::read_to_string(from).expect("a text"), args, to, log);
     }
@@ -71,7 +72,10 @@ fn prepare(file: &str, args: &[String], to: &str, log: &Path) {
             sleep(Duration::from_secs(60));
         }
         "bad" => exit(1),
-        "card" if codec == "h264_nvenc" => exit(1),
+        "card" if codec == "h264_nvenc" => {
+            eprintln!("[h264_nvenc @ 0000022678b36940] OpenEncodeSessionEx failed: out of memory");
+            exit(1);
+        }
         _ => {}
     }
     let made = match file {

@@ -53,15 +53,23 @@ impl Core {
                     self.changed_groups.extend(group);
                 }
             }
-            News::Step(step) => self.change(id, |job| {
-                // What is whole already may only have to be prepared, also a recording.
-                let begins =
-                    step == Step::Preparing && matches!(job.state, State::Starting | State::Live);
-                if begins || matches!(job.state, State::Running | State::Finishing(_)) {
-                    job.state = State::Finishing(step);
-                    job.speed = None;
+            News::Step(step) => {
+                if step == Step::Preparing
+                    && let Some(run) = self.runs.get_mut(&id)
+                {
+                    // It asks the site for nothing more.
+                    run.gentle = false;
                 }
-            }),
+                self.change(id, |job| {
+                    // What is whole already may only have to be prepared, also a recording.
+                    let begins = step == Step::Preparing
+                        && matches!(job.state, State::Starting | State::Live);
+                    if begins || matches!(job.state, State::Running | State::Finishing(_)) {
+                        job.state = State::Finishing(step);
+                        job.speed = None;
+                    }
+                })
+            }
             News::Prepared { share, left } => {
                 let is_prepared = |job: &Job| job.state == State::Finishing(Step::Preparing);
                 if self.queue.get(id).is_some_and(is_prepared) {

@@ -2,11 +2,12 @@
 //! is saved.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::edit::{Found, Need, PACKETS, QUESTION};
-use super::encoder::Encoder;
+use super::encoder::{Encoder, is_by_card};
 use super::work_dir::{self, Finished};
 use super::{CHECKING, Exit, LOOK, News, Run, Target, keep};
 use crate::process::{Line, Priority};
@@ -16,6 +17,10 @@ use crate::ytdlp::{Problem, classify};
 /// Before the time that is left can be told.
 const SETTLING: Duration = Duration::from_secs(3);
 
+/// Bytes a second that the slowest disk moves. In the end ffmpeg moves the whole file once more to
+/// put the index first, and tells nothing meanwhile.
+const SLOW: u64 = 10_000_000;
+
 /// Why there is no prepared file.
 pub(super) enum Halt {
     Stopped,
@@ -24,7 +29,12 @@ pub(super) enum Halt {
     Failed(&'static str),
 }
 
-const DISK_FULL: Halt = Halt::Failed("the disk is full");
+const DISK_FULL: Halt = Halt::Failed(work_dir::DISK_FULL);
+const UNREADABLE: Halt = Halt::Failed("it could not be looked into");
+const UNCHANGED: Halt = Halt::Failed("ffmpeg could not change it");
+const NOT_WHOLE: Halt = Halt::Failed("what was made of it was not whole");
+const DAMAGED: Halt = Halt::Failed("it is damaged in places");
+const UNFLUSHED: Halt = Halt::Failed("it could not be written to the disk");
 
 impl Run<'_> {
     /// Notes in `finished` what came of it. False: it was told to stop, and the next run begins
@@ -37,12 +47,10 @@ impl Run<'_> {
         finished.unprepared = None;
         let made = self.make(dir, finished, target).and_then(|made| {
             if let Some((name, height)) = made {
-                let before = finished.height;
                 finished.prepared = Some(name);
-                finished.height = height.or(before);
+                finished.prepared_height = height;
                 if finished.write(dir).is_err() {
                     finished.prepared = None;
-                    finished.height = before;
                     return Err(DISK_FULL);
                 }
             }
@@ -73,8 +81,13 @@ impl Run<'_> {
         finished: &Finished,
         target: &Target,
     ) -> Result<Option<(String, Option<u32>)>, Halt> {
-        const UNREADABLE: Halt = Halt::Failed("it could not be looked into");
         let _ = work_dir::drop_prepared(dir);
+        // Before the first look, which takes minutes for a large file.
+        (self.tell)(News::Step(if finished.for_editing {
+            Step::Preparing
+        } else {
+            Step::Converting
+        }));
         let file = dir.join(&finished.file);
         let found = self.look_into(&file, dir)?.ok_or(UNREADABLE)?;
         let ending = file.extension().unwrap_or_default().to_string_lossy();
@@ -82,11 +95,9 @@ impl Run<'_> {
         let Some(need) = found.need(&ending, wav) else {
             return Ok(None);
         };
-        (self.tell)(News::Step(if finished.for_editing {
-            Step::Preparing
-        } else {
-            Step::Converting
-        }));
+        if let Some(why) = found.refusal() {
+            return Err(Halt::Failed(why));
+        }
 
         let name = work_dir::prepared(need.ending);
         let new = dir.join(&name);
@@ -94,31 +105,33 @@ impl Run<'_> {
             Some(picture) => self.encoder(dir, picture)?,
             None => Encoder::X264,
         };
+        let mut is_card_out = false;
         loop {
             let args = found.args(&need, encoder, &file, &new);
-            let failed = match self.change(&args, dir, &new, found.length()) {
-                Ok(()) => match self.look_into(&new, dir)? {
-                    Some(made) if is_good(&made, &found, &need, wav) => {
-                        let other = work_dir::is_elsewhere(dir, &target.folder);
-                        let bytes = work_dir::size(&new).unwrap_or(0);
-                        if other && self.is_full(&target.folder, bytes) {
-                            return Err(DISK_FULL);
-                        }
-                        return Ok(Some((name, made.height())));
-                    }
-                    _ => Halt::Failed("what was made of it was not whole"),
-                },
+            match self.change(&args, dir, &new, found.length()) {
+                Ok(()) => break,
                 Err(Some(halt)) => return Err(halt),
-                Err(None) => Halt::Failed("ffmpeg could not change it"),
-            };
-            match &need.picture {
-                Some(picture) if encoder != Encoder::X264 => {
-                    encoder = Encoder::X264;
-                    self.remember(picture, encoder);
-                }
-                _ => return Err(failed),
+                Err(None) if encoder == Encoder::X264 => return Err(UNCHANGED),
+                Err(None) => (encoder, is_card_out) = (Encoder::X264, true),
             }
         }
+        let made = self.look_into(&new, dir)?;
+        let made = made.filter(|made| is_good(made, &found, &need, wav));
+        let made = made.ok_or(NOT_WHOLE)?;
+        if let Some(picture) = need.picture.as_ref().filter(|_| is_card_out) {
+            // Now it is sure that the file was not at fault.
+            self.remember(picture, encoder);
+        }
+        let bytes = work_dir::size(&new).unwrap_or(0);
+        if work_dir::is_elsewhere(dir, &target.folder) && self.is_full(&target.folder, bytes) {
+            return Err(DISK_FULL);
+        }
+        // Or after a power cut there could be a file of the right size with nothing in it.
+        let flushed = File::options().write(true).open(&new);
+        flushed
+            .and_then(|new| new.sync_all())
+            .map_err(|_| UNFLUSHED)?;
+        Ok(Some((name, made.height())))
     }
 
     /// Asks ffprobe about a file and all its packets. None: it cannot be read.
@@ -134,7 +147,7 @@ impl Run<'_> {
         Ok(is_whole.then_some(found))
     }
 
-    /// One run of ffmpeg to its good end. `Err(None)`: it has failed, perhaps by the encoder.
+    /// One run of ffmpeg to its good end. `Err(None)`: it has failed, perhaps by the graphics card.
     fn change(
         &self,
         args: &[OsString],
@@ -142,7 +155,7 @@ impl Run<'_> {
         new: &Path,
         length: f64,
     ) -> Result<(), Option<Halt>> {
-        let mut errors = Vec::new();
+        let (mut errors, mut is_by_encoder) = (Vec::new(), false);
         let started = Instant::now();
         let (mut last_sign, mut looked) = (started, started);
         let (mut done, mut bytes) = (0.0, 0);
@@ -161,7 +174,10 @@ impl Run<'_> {
                         (self.tell)(News::Prepared { share, left });
                     }
                 }
-                Some(Line::Err(text)) => keep(&mut errors, text),
+                Some(Line::Err(text)) => {
+                    is_by_encoder |= is_by_card(&text);
+                    keep(&mut errors, text);
+                }
                 None => {}
             }
             if looked.elapsed() >= LOOK.min(self.limits.finishing / 2) {
@@ -175,7 +191,8 @@ impl Run<'_> {
                     return Some(Exit::DiskFull);
                 }
             }
-            (last_sign.elapsed() > self.limits.finishing).then_some(Exit::Silent)
+            let limit = self.limits.finishing + Duration::from_secs(bytes / SLOW);
+            (last_sign.elapsed() > limit).then_some(Exit::Silent)
         });
         match exit {
             Ok(Exit::Code(0)) => Ok(()),
@@ -183,7 +200,12 @@ impl Run<'_> {
             Ok(Exit::Skipped) => Err(Some(Halt::Skipped)),
             Ok(Exit::DiskFull) => Err(Some(DISK_FULL)),
             Ok(Exit::Code(_)) if classify(&errors) == Problem::DiskFull => Err(Some(DISK_FULL)),
-            Ok(Exit::Silent | Exit::Code(_) | Exit::Live | Exit::Bad) | Err(_) => Err(None),
+            // More than `max_error_rate`.
+            Ok(Exit::Code(69)) => Err(Some(DAMAGED)),
+            // A driver can also hang, or crash with the whole program.
+            Ok(Exit::Silent) => Err(None),
+            Ok(Exit::Code(code)) if is_by_encoder || is_crash(code) => Err(None),
+            Ok(Exit::Code(_) | Exit::Live | Exit::Bad) | Err(_) => Err(Some(UNCHANGED)),
         }
     }
 
@@ -202,6 +224,11 @@ impl Run<'_> {
             step(line)
         })
     }
+}
+
+/// Whether Windows has ended the program.
+fn is_crash(code: i32) -> bool {
+    code as u32 >> 16 == 0xC000
 }
 
 fn is_good(made: &Found, source: &Found, need: &Need, wav: bool) -> bool {

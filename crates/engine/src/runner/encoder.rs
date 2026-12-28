@@ -79,7 +79,6 @@ impl Run<'_> {
             return Ok(*known);
         }
         let started = Instant::now();
-        let mut found = Encoder::X264;
         for encoder in [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf] {
             let ((width, height), rate) = (picture.size, &picture.rate);
             let source = format!("color=gray:s={width}x{height}:r={rate}");
@@ -95,21 +94,36 @@ impl Run<'_> {
             });
             match exit {
                 Ok(Exit::Code(0)) => {
-                    found = encoder;
-                    break;
+                    self.remember(picture, encoder);
+                    return Ok(encoder);
                 }
                 Ok(Exit::Stopped) => return Err(Halt::Stopped),
                 Ok(Exit::Skipped) => return Err(Halt::Skipped),
                 _ => {}
             }
         }
-        self.remember(picture, found);
-        Ok(found)
+        // Not remembered: the card may only be busy now, and a trial is short.
+        Ok(Encoder::X264)
     }
 
     pub(super) fn remember(&self, picture: &Picture, encoder: Encoder) {
         known().insert((self.lease.ffmpeg_dir.clone(), picture.size), encoder);
     }
+}
+
+/// Whether a line of ffmpeg's errors is about the encoder of a graphics card. That one could not be
+/// opened before the end is said after any other error too.
+pub(super) fn is_by_card(line: &str) -> bool {
+    [
+        "[h264_nvenc @",
+        "[h264_qsv @",
+        "[h264_amf @",
+        "Error while opening encoder",
+        " frame to the encoder",
+        "Error encoding a frame",
+    ]
+    .iter()
+    .any(|sign| line.contains(sign))
 }
 
 fn known() -> std::sync::MutexGuard<'static, Known> {

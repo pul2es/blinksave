@@ -58,7 +58,7 @@ const UNLOCKED: &str = "must be padded to 16 byte boundary";
 const KEY: &str = "Incorrect AES key length";
 /// Of an answer without a byte.
 const NOTHING: &str = "Did not get any data blocks";
-/// How long ffprobe may look at a finished file.
+/// How long ffprobe may be silent about a finished file.
 const CHECKING: Duration = Duration::from_secs(60);
 /// How long an antivirus may hold a temporary file. After that the engine tries again.
 const HELD: Duration = Duration::from_millis(500);
@@ -517,6 +517,7 @@ impl Run<'_> {
                         height,
                         for_editing: target.for_editing,
                         prepared: None,
+                        prepared_height: None,
                         unprepared: None,
                     };
                     finished.write(&dir).map_err(problem)?;
@@ -830,8 +831,11 @@ impl Run<'_> {
         args.push(file.into());
         let ffprobe = self.lease.ffmpeg_dir.join("ffprobe.exe");
         let mut is_silent = true;
-        let started = Instant::now();
+        let mut last_sign = Instant::now();
         let exit = self.watch(&ffprobe, &args, dir, |line| {
+            if line.is_some() {
+                last_sign = Instant::now();
+            }
             match line {
                 Some(Line::Out(text)) => take(&text),
                 Some(Line::Err(text)) => is_silent &= text.trim().is_empty(),
@@ -841,7 +845,7 @@ impl Run<'_> {
                 // Only a file for editing is looked into after this.
                 return Some(Exit::Skipped);
             }
-            (started.elapsed() > limit).then_some(Exit::Silent)
+            (last_sign.elapsed() > limit).then_some(Exit::Silent)
         });
         (exit, is_silent)
     }
@@ -911,6 +915,7 @@ impl Run<'_> {
                     placing: None,
                     for_editing: target.for_editing,
                     prepared: None,
+                    prepared_height: None,
                     unprepared: None,
                 };
                 finished.write(dir).map_err(problem)?;
@@ -937,7 +942,22 @@ impl Run<'_> {
         if !self.prepare(dir, &mut finished, target) {
             return Ok(End::Stopped);
         }
-        self.put(dir, finished, chosen, &target.folder)
+        let choice = finished.choice.clone();
+        let ended = self.put(dir, finished, chosen, &target.folder);
+        // Read again, since the subtitles may be in their place already.
+        let full = matches!(ended, Err(Problem::DiskFull)).then(|| Finished::read(dir, &choice));
+        let Some(finished) = full.flatten() else {
+            return ended;
+        };
+        let Some(plain) = finished.plain(dir) else {
+            return ended;
+        };
+        let ended = self.put(dir, plain, chosen, &target.folder);
+        if !matches!(ended, Ok(End::Saved(_))) {
+            // There may be room for it the next time.
+            let _ = finished.write(dir);
+        }
+        ended
     }
 
     /// Gives a whole file its final name. Only this makes a job `Saved`.
@@ -966,7 +986,7 @@ impl Run<'_> {
                 id: &id,
             }
         };
-        let (height, unprepared) = (finished.height, finished.unprepared.clone());
+        let (height, unprepared) = (finished.best_height(), finished.unprepared.clone());
         let mut before = |from: &Path, to: &Path| {
             finished.placing = Some(Placing {
                 from: from.into(),

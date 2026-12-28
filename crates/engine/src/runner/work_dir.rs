@@ -30,6 +30,8 @@ const TEMP: &str = "tmp";
 /// Between the name of a file and the number of its piece.
 pub(super) const PIECE: &str = ".part-Frag";
 const FINISHED: &str = "finished.json";
+/// A reason for `Unprepared::Failed`.
+pub(super) const DISK_FULL: &str = "the disk is full";
 
 /// Endings of files that stand beside the media and are not media.
 const BESIDE: [&str; 8] = ["srt", "vtt", "ytdl", "jpg", "jpeg", "png", "webp", "json"];
@@ -38,7 +40,7 @@ const SOUND: [&str; 8] = ["m4a", "mp3", "opus", "ogg", "aac", "flac", "alac", "w
 
 /// Written when a file is whole, so that it is not fetched or converted again if it cannot be put
 /// in its place.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Finished {
     pub file: String,
     pub title: String,
@@ -58,6 +60,9 @@ pub(super) struct Finished {
     /// The file that was made of it. Only a whole one is noted here.
     #[serde(default)]
     pub prepared: Option<String>,
+    /// Like `height`, of that file.
+    #[serde(default)]
+    pub prepared_height: Option<u32>,
     /// As in `SavedFile`.
     #[serde(default)]
     pub unprepared: Option<Unprepared>,
@@ -77,6 +82,22 @@ impl Finished {
     /// The file to save.
     pub fn best(&self) -> &str {
         self.prepared.as_ref().unwrap_or(&self.file)
+    }
+
+    pub fn best_height(&self) -> Option<u32> {
+        let prepared = self.prepared.as_ref().and(self.prepared_height);
+        prepared.or(self.height)
+    }
+
+    /// The download alone, for a drive that has no room for the larger file made of it.
+    pub fn plain(&self, dir: &Path) -> Option<Finished> {
+        let large = size(&dir.join(self.prepared.as_ref()?))?;
+        let is_smaller = size(&dir.join(&self.file)).is_some_and(|size| size < large);
+        is_smaller.then(|| Finished {
+            prepared: None,
+            unprepared: Some(Unprepared::Failed(DISK_FULL.into())),
+            ..self.clone()
+        })
     }
 
     /// The sound of a recording, which yt-dlp does not convert. It is made a WAV if that was chosen,
@@ -104,13 +125,13 @@ impl Finished {
     /// The saved file, if an earlier run has moved it and could not tell.
     pub fn placed(dir: &Path, choice: &Choice) -> Option<SavedFile> {
         let finished = Finished::open(dir, choice)?;
-        let placing = finished.placing?;
+        let placing = finished.placing.clone()?;
         let is_moved = !placing.from.exists() && size(&placing.to) == Some(placing.bytes);
         is_moved.then_some(SavedFile {
             path: placing.to,
             bytes: placing.bytes,
             without_subs: placing.without_subs,
-            height: finished.height,
+            height: finished.best_height(),
             unprepared: finished.unprepared,
         })
     }

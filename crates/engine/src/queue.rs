@@ -51,7 +51,9 @@ pub enum Step {
     Joining,
     Converting,
     Subtitles,
-    /// Making a file that programs for cutting video open.
+    /// Making a file that programs for cutting video open. Written as `Joining`, since version 0.1.0
+    /// could not read a queue with another word in it. After a start both mean the same.
+    #[serde(rename(serialize = "Joining"))]
     Preparing,
 }
 
