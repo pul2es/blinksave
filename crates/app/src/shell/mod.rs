@@ -7,9 +7,11 @@ mod keys;
 pub mod menu;
 mod outline;
 pub mod parts;
+pub mod picture;
 mod sheets;
 mod tabs;
 pub mod toast;
+pub mod words;
 
 pub use keys::{SHORTCUTS, bind_keys};
 
@@ -46,6 +48,7 @@ use dialog::OpenQuestion;
 use keys::ZoomNote;
 use menu::OpenMenu;
 use parts::{Spot, motion, spot};
+use picture::Pictures;
 use tabs::Gliding;
 use toast::{Action, Toast};
 
@@ -70,6 +73,8 @@ pub struct Shell {
     tab_focus: [FocusHandle; 3],
     /// The field was reached by key, so it shows that it has the keyboard.
     ringed: bool,
+
+    pictures: Pictures,
 
     menu: Fading<OpenMenu>,
     menu_shut: menu::Shut,
@@ -143,6 +148,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             ringed: false,
+            pictures: Pictures::new(cx),
             menu: Fading::default(),
             menu_shut: None,
             question: Fading::default(),
@@ -410,6 +416,7 @@ impl Render for Shell {
         self.question.sweep(cx);
         self.blend_colours(window, cx);
         self.tab_at.set(None);
+        self.pictures.sweep(window, cx);
         let toast = self.toast(window, cx);
         div()
             .id("shell")
