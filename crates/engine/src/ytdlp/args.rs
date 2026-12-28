@@ -19,6 +19,9 @@ pub struct DownloadSpec {
     /// The format an earlier run began with, so that its part files are used again.
     pub format_id: Option<String>,
     pub live: bool,
+    /// The streams fit into an MP4, see `Media::fits_mp4`. yt-dlp itself takes MKV for all codecs
+    /// that it does not know by name.
+    pub fits_mp4: bool,
     /// Pauses between requests, for sites that watch an account.
     pub gentle: bool,
 }
@@ -84,7 +87,7 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
         args.add(["-S", &resolution(job.choice.height)]);
     } else {
         match job.choice.kind {
-            Kind::Video => args.video(&job.choice, job.format_id.as_deref()),
+            Kind::Video => args.video(job),
             Kind::Audio => args.audio(job.choice.container, job.format_id.as_deref()),
         }
         args.subtitles(&job.choice.subs);
@@ -198,11 +201,16 @@ impl Args {
         self.add(["--windows-filenames", "--continue"]);
     }
 
-    fn video(&mut self, choice: &Choice, format_id: Option<&str>) {
+    fn video(&mut self, job: &DownloadSpec) {
+        let (choice, format_id) = (&job.choice, job.format_id.as_deref());
         let res = resolution(choice.height);
         let any = format!("{}{PAIR}", pairs(choice.height, ""));
         let (formats, sort, merge): (String, _, _) = match choice.container {
-            Container::Mp4 => (any, format!("{res},{MP4_ORDER}"), Some("mp4/mkv")),
+            Container::Mp4 => (
+                any,
+                format!("{res},{MP4_ORDER}"),
+                Some(if job.fits_mp4 { "mp4" } else { "mp4/mkv" }),
+            ),
             Container::Mkv => (any, format!("{res},fps"), Some("mkv")),
             Container::Webm => (
                 format!(

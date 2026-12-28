@@ -133,6 +133,7 @@ impl Core {
                     work_dir,
                     format_id: job.format_id.clone(),
                     live: job.is_live(),
+                    fits_mp4: media.is_some_and(|media| media.fits_mp4(job.choice.height)),
                     gentle,
                 },
                 target,

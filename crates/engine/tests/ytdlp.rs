@@ -398,6 +398,7 @@ fn spec(item: Option<u32>) -> DownloadSpec {
         work_dir: r"C:\jobs\7".into(),
         format_id: None,
         live: false,
+        fits_mp4: false,
         gentle: false,
     }
 }

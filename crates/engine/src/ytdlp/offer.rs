@@ -184,18 +184,24 @@ fn near(codec: &Codec, kinds: Kinds, wanted: &str) -> (u8, Reverse<usize>) {
     }
 }
 
-/// The ending of two streams put together with `--merge-output-format mp4/mkv`. yt-dlp goes by these
-/// names only, so H.265 under the names "hvc1" and "hev1" comes as MKV.
+/// The ending of two streams put together. Only these need MKV. What the site does not tell is nearly
+/// always H.264 with AAC.
 fn joined(film: &Stream, sound: &Stream) -> &'static str {
-    let in_mp4 = |codec: &Codec, names: &[&str]| {
-        matches!(codec, Codec::Named(name)
-            if names.contains(&name.split('.').next().unwrap_or_default()))
+    let is = |codec: &Codec, kinds: Kinds, unfit: &[&str]| {
+        let Codec::Named(name) = codec else {
+            return false;
+        };
+        let named = |(_, starts): &&(&str, &[&str])| starts.iter().any(|s| name.starts_with(s));
+        kinds
+            .iter()
+            .find(named)
+            .is_some_and(|(kind, _)| unfit.contains(kind))
     };
-    let films = ["av01", "av1", "hevc", "avc1", "h264"];
-    let sounds = ["mp4a", "ac-4", "aacl", "ec-3"];
-    if in_mp4(&film.vcodec, &films) && in_mp4(&sound.acodec, &sounds) {
-        "mp4"
-    } else {
-        "mkv"
-    }
+    let film = is(&film.vcodec, FILM, &["vp9.2", "vp9", "vp8", "theora"]);
+    let sound = is(
+        &sound.acodec,
+        SOUND,
+        &["flac", "wav", "opus", "vorbis", "dts"],
+    );
+    if film || sound { "mkv" } else { "mp4" }
 }

@@ -60,6 +60,22 @@ impl Media {
         Media::open(json).ok()
     }
 
+    /// Whether an MP4 is what comes of the choice of MP4 at this height. No, if nothing is known.
+    pub(crate) fn fits_mp4(&self, height: Option<u32>) -> bool {
+        let mut offered = self.heights.iter().map(|(offered, _)| *offered);
+        let taken = match height {
+            Some(height) => offered.clone().find(|offered| *offered <= height),
+            None => offered.next(),
+        };
+        // If all are higher, the lowest one is taken.
+        let taken = taken.or(offered.next_back());
+        taken.is_some_and(|taken| {
+            self.other_endings
+                .iter()
+                .all(|(height, _)| *height != taken)
+        })
+    }
+
     /// `read` that also tells when there is nothing Blinksave could fetch.
     pub(crate) fn open(json: String) -> Result<Media, Problem> {
         let raw = serde_json::from_str::<Raw>(&json);
