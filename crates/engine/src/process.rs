@@ -1,34 +1,32 @@
 //! A child process that cannot leave anything behind: it and everything it starts live in a
 //! Windows job object that ends with it.
 
+mod spawn;
+
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, OpenProcess, OpenThread,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
+    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     WaitForSingleObject,
 };
 use windows::core::{BOOL, PCWSTR};
+
+use self::spawn::{Spawned, spawn};
 
 /// How long a leftover child may hold a pipe after the process itself has ended.
 const LEFTOVER: Duration = Duration::from_secs(2);
@@ -66,48 +64,27 @@ impl Child {
         }
         let job = Job::new()?;
         let system = system_folder()?;
-        let mut command = Command::new(exe);
+        // Windows looks for a bare name in both. yt-dlp asks for helpers such as rtmpdump, and would
+        // find a program that lies there by chance or by intent.
+        let mut env = vec![("PATH", system.as_os_str())];
         if let Some(temp) = temp {
             // Python looks at `TMPDIR` first.
-            for name in ["TMPDIR", "TEMP", "TMP"] {
-                command.env(name, temp);
-            }
+            env.extend(["TMPDIR", "TEMP", "TMP"].map(|name| (name, temp.as_os_str())));
         }
-        // Suspended, so that it cannot start a child of its own before it is in the job.
-        let mut child = command
-            .args(args)
-            // Windows looks for a bare name in both. yt-dlp asks for helpers such as rtmpdump, and
-            // would find a program that lies there by chance or by intent.
-            .env("PATH", &system)
-            .current_dir(&system)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0)
-            .spawn()?;
-        if let Err(error) = job.take_in(&child) {
-            // Not in the job yet, so nothing else would end it.
-            let _ = child.kill();
-            return Err(error);
-        }
+        let Spawned { process, out, err } = spawn(exe, args, &env, &system, raw(&job.0))?;
 
         // From here on an early return drops the job, which ends the process.
         let pipes = Arc::new(Pipes::default());
         let lines = Arc::new(lines);
-        if let Some(out) = child.stdout.take() {
-            let lines = lines.clone();
-            read_pipe("child-out", out, pipes.hold(), move |text| {
-                lines(Line::Out(text))
-            })?;
-        }
-        if let Some(err) = child.stderr.take() {
-            read_pipe("child-err", err, pipes.hold(), move |text| {
-                lines(Line::Err(text))
-            })?;
-        }
-        resume(child.id())?;
+        let out_lines = lines.clone();
+        read_pipe("child-out", out, pipes.hold(), move |text| {
+            out_lines(Line::Out(text))
+        })?;
+        read_pipe("child-err", err, pipes.hold(), move |text| {
+            lines(Line::Err(text))
+        })?;
         Ok(Child {
-            process: child.into(),
+            process,
             job,
             pipes,
         })
@@ -165,12 +142,6 @@ impl Job {
             )?;
             Ok(job)
         }
-    }
-
-    fn take_in(&self, child: &std::process::Child) -> io::Result<()> {
-        // SAFETY: both handles are open for the length of the call.
-        unsafe { AssignProcessToJobObject(raw(&self.0), HANDLE(child.as_raw_handle()))? };
-        Ok(())
     }
 
     fn end(&self) {
@@ -270,37 +241,6 @@ fn read_pipe(
         }
     })?;
     Ok(())
-}
-
-/// Lets a process that was created suspended run. The standard library does not hand out the
-/// handle of its first thread, so the thread is looked up.
-fn resume(process: u32) -> io::Result<()> {
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    let mut resumed = false;
-    // SAFETY: the handles are owned here, and `entry` carries its size.
-    unsafe {
-        let all = OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?.0);
-        let mut more = Thread32First(raw(&all), &mut entry);
-        while more.is_ok() {
-            if entry.th32OwnerProcessID == process {
-                let thread = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)?;
-                let thread = OwnedHandle::from_raw_handle(thread.0);
-                if ResumeThread(raw(&thread)) == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                resumed = true;
-            }
-            more = Thread32Next(raw(&all), &mut entry);
-        }
-    }
-    if resumed {
-        Ok(())
-    } else {
-        Err(io::Error::other("the new process has no thread"))
-    }
 }
 
 /// Usually "C:\Windows\System32".

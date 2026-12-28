@@ -20,6 +20,10 @@ pub struct FirstStart {
     sizes: [(u64, Option<u64>); Tool::ALL.len()],
     /// Which of them have to come.
     wanted: [bool; Tool::ALL.len()],
+    /// All have come, and nothing is left but to unpack them.
+    unpacks: bool,
+    /// Since when they come.
+    pub since: Option<Instant>,
     pub bar: Bar,
 }
 
@@ -46,20 +50,31 @@ impl FirstStart {
             }
             return;
         }
-        if self.stage == Stage::Over {
+        let busy = tools.iter().any(|tool| tool.busy.is_some());
+        // What came before a failure may have to come again.
+        if self.stage == Stage::Over || self.failed() && busy {
             *self = Self::default();
         }
+        self.since.get_or_insert(now);
         for (wanted, tool) in self.wanted.iter_mut().zip(tools) {
             *wanted |= missing(&tool);
         }
         for (known, tool) in self.sizes.iter_mut().zip(tools) {
+            known.1 = tool.size.or(known.1);
             match tool.busy {
-                Some(Busy::Fetching { done, total }) => *known = (done, total.or(known.1)),
-                Some(Busy::Installing) => known.0 = known.1.unwrap_or(known.0),
-                None => {}
+                Some(Busy::Fetching { done, total }) => {
+                    // It never goes back.
+                    *known = (known.0.max(done), total.or(known.1));
+                }
+                Some(Busy::Unpacking | Busy::Installing) => {
+                    known.0 = known.1.unwrap_or(known.0);
+                }
+                Some(Busy::Waiting) | None => {}
             }
         }
-        let busy = tools.iter().any(|tool| tool.busy.is_some());
+        let unpacks =
+            |tool: &ToolStatus| matches!(tool.busy, Some(Busy::Unpacking | Busy::Installing));
+        self.unpacks = tools.iter().filter(missing).all(unpacks);
         let mut problems = tools.iter().filter(missing);
         let problem = problems.find_map(|tool| tool.problem.clone());
         self.stage = match problem {
@@ -69,7 +84,9 @@ impl FirstStart {
             }
             _ => Stage::Coming,
         };
-        if let Some(total) = self.total().filter(|total| *total > 0) {
+        if self.unpacks {
+            self.bar.aim(1.);
+        } else if let Some(total) = self.total().filter(|total| *total > 0) {
             self.bar.aim(self.done() as f32 / total as f32);
         }
     }
@@ -87,11 +104,17 @@ impl FirstStart {
             .sum()
     }
 
+    /// Whether one can say how much of it has come.
+    pub fn measured(&self) -> bool {
+        self.unpacks || self.total().is_some_and(|total| total > 0)
+    }
+
     pub fn line(&self, tiny: bool) -> Line {
         let names = "yt-dlp, ffmpeg and Deno";
         match &self.stage {
             Stage::Failed(problem) => Line::bad(problem.trim_end_matches('.')),
             Stage::Ready(_) => Line::checked("Ready"),
+            Stage::Coming if self.unpacks => Line::plain("Unpacking..."),
             Stage::Over | Stage::Coming => {
                 let sizes = match self.total() {
                     Some(total) => Some(size_of(self.done(), total)),

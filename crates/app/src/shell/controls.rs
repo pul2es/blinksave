@@ -2,9 +2,9 @@
 //! whatever lies below, so they look the same on a row under the mouse.
 
 use gpui::{
-    App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, MouseButton,
+    App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, MouseButton,
     ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Svg, Toggled, Window, div, prelude::FluentBuilder as _, rgb, transparent_black,
+    Svg, Toggled, Window, div, point, prelude::FluentBuilder as _, rgb, transparent_black,
 };
 
 use super::parts::{icon, tabular};
@@ -19,10 +19,32 @@ const REST: f32 = 0.08;
 const HOVER: f32 = 0.13;
 const PRESSED: f32 = 0.18;
 
+/// Shows where the keyboard is, everywhere in the window.
+pub fn ring(p: &Palette) -> u32 {
+    mix(p.accent, p.page, 0.8)
+}
+
+/// The same around something that has the colour of the ring itself: there is
+/// a gap between them, in the colour of the `ground` on which it lies.
+pub fn ring_beside(ground: u32, p: &Palette) -> Vec<BoxShadow> {
+    let around = |colour, reach| BoxShadow {
+        color: rgb(colour).into(),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(reach),
+        inset: false,
+    };
+    vec![around(ring(p), 4.), around(ground, 2.)]
+}
+
 /// What all controls share. The border is the ring for the keyboard; at rest
 /// the ground shows through it. A press must not take the caret out of a field.
-fn control(id: impl Into<ElementId>, role: Role, ring: impl Into<gpui::Hsla>) -> Stateful<Div> {
-    let ring = ring.into();
+fn control(id: impl Into<ElementId>, role: Role, p: &Palette) -> Stateful<Div> {
+    let ring = rgb(ring(p));
+    plain_control(id, role).focus_visible(move |d| d.border_color(ring))
+}
+
+fn plain_control(id: impl Into<ElementId>, role: Role) -> Stateful<Div> {
     div()
         .id(id)
         .role(role)
@@ -36,7 +58,6 @@ fn control(id: impl Into<ElementId>, role: Role, ring: impl Into<gpui::Hsla>) ->
         .tab_index(0)
         .border_2()
         .border_color(transparent_black())
-        .focus_visible(move |d| d.border_color(ring))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
@@ -69,7 +90,7 @@ pub fn small_menu_button(
 
 fn small(id: impl Into<ElementId>, sign: Lively, open: bool, p: &Palette) -> Stateful<Div> {
     let (hover, pressed) = (p.over(if open { PRESSED } else { 0.1 }), p.over(PRESSED));
-    let button = control(id, Role::Button, rgb(p.on_page(0.6)))
+    let button = control(id, Role::Button, p)
         .size(px(28.))
         .rounded(px(7.))
         .hover(move |d| d.bg(hover))
@@ -84,27 +105,44 @@ pub fn button(
     main: bool,
     p: &Palette,
 ) -> Stateful<Div> {
+    if main {
+        // Fields, and rows with the keyboard, have this ground.
+        return main_button(id, label, p.row_hovered(), p);
+    }
     let label = label.into();
-    let button = control(id, Role::Button, ring(main, p))
+    let (hover, pressed) = (p.over(HOVER), p.over(PRESSED));
+    control(id, Role::Button, p)
         .aria_label(label.clone())
         .h(px(34.))
         .px(px(13.))
         .rounded(px(8.))
-        .child(label);
-    if main {
-        let (rest, ink) = (p.accent, p.on_accent);
-        return button
-            .bg(rgb(rest))
-            .text_color(rgb(ink))
-            .hover(move |d| d.bg(rgb(mix(ink, rest, 0.1))))
-            .active(move |d| d.bg(rgb(mix(ink, rest, 0.2))));
-    }
-    let (hover, pressed) = (p.over(HOVER), p.over(PRESSED));
-    button
+        .child(label)
         .bg(p.over(REST))
         .text_color(rgb(p.ink))
         .hover(move |d| d.bg(hover))
         .active(move |d| d.bg(pressed))
+}
+
+/// The suggested one, on this ground.
+pub fn main_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    ground: u32,
+    p: &Palette,
+) -> Stateful<Div> {
+    let (label, ring) = (label.into(), ring_beside(ground, p));
+    let (rest, ink) = (p.accent, p.on_accent);
+    plain_control(id, Role::Button)
+        .focus_visible(move |d| d.shadow(ring.clone()))
+        .aria_label(label.clone())
+        .h(px(34.))
+        .px(px(13.))
+        .rounded(px(8.))
+        .child(label)
+        .bg(rgb(rest))
+        .text_color(rgb(ink))
+        .hover(move |d| d.bg(rgb(mix(ink, rest, 0.1))))
+        .active(move |d| d.bg(rgb(mix(ink, rest, 0.2))))
 }
 
 /// The same for a row of a list. 30 high.
@@ -124,23 +162,16 @@ pub fn none_button(
     label: impl Into<SharedString>,
     p: &Palette,
 ) -> Stateful<Div> {
-    control(id, Role::Button, ring(true, p))
+    let (ground, ring) = (mix(p.accent, p.page, 0.25), ring_beside(p.row_hovered(), p));
+    plain_control(id, Role::Button)
+        .focus_visible(move |d| d.shadow(ring.clone()))
         .h(px(30.))
         .px(px(11.))
         .rounded(px(8.))
-        .bg(rgb(p.accent))
-        .text_color(rgb(p.on_accent))
-        .opacity(0.4)
+        .bg(rgb(ground))
+        .text_color(rgb(p.small_on(ground)))
         .cursor_default()
         .child(label.into())
-}
-
-fn ring(main: bool, p: &Palette) -> gpui::Rgba {
-    if main {
-        rgb(mix(p.on_accent, p.accent, 0.7))
-    } else {
-        p.over(0.7)
-    }
 }
 
 /// How high a control is: 30 in a row of a list, 34 in the settings.
@@ -162,7 +193,7 @@ pub fn list_button(
 ) -> Stateful<Div> {
     let value = value.into();
     let (hover, pressed) = (p.over(if open { PRESSED } else { HOVER }), p.over(PRESSED));
-    let button = control(id, Role::ComboBox, rgb(mix(p.accent, p.page, 0.8)))
+    let button = control(id, Role::ComboBox, p)
         .aria_label(name)
         .aria_value(value.clone())
         .aria_expanded(open)
@@ -198,7 +229,7 @@ pub fn segmented(
     let option = |(ix, label): (usize, &&'static str)| {
         let (label, on, pick) = (*label, ix == chosen, pick.clone());
         let (hover, pressed) = (p.over(REST), p.over(HOVER));
-        control(ix, Role::RadioButton, rgb(mix(p.accent, p.page, 0.8)))
+        control(ix, Role::RadioButton, p)
             .aria_label(label)
             .aria_toggled(toggled(on))
             .rounded(px(5.))
@@ -252,7 +283,7 @@ pub fn stepper(
         let sign = Lively::new(icon(sign, p.on_page(shade)).size(px(14.)));
         if off {
             // It keeps its place, and the keyboard if it had it.
-            return control(id, Role::Button, rgb(p.on_page(0.6)))
+            return control(id, Role::Button, p)
                 .aria_label(label)
                 .aria_value(value.clone())
                 .size(px(28.))

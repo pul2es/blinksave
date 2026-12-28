@@ -196,6 +196,11 @@ const RULES: &[(Problem, &[&str])] = &[
     ),
 ];
 
+/// yt-dlp tells why a piece did not come before the error itself. It can stand inside a line,
+/// behind a lone carriage return.
+const PIECE: &str = "not found, unable to continue";
+const PIECE_CAUSE: &str = "[download] got error:";
+
 /// Finds the cause in what yt-dlp wrote to its error pipe.
 pub fn classify(stderr: &[String]) -> Problem {
     let plain: Vec<String> = stderr.iter().map(|line| simplify(line)).collect();
@@ -206,6 +211,16 @@ pub fn classify(stderr: &[String]) -> Problem {
 
     // The last error is the one that ended the run.
     let errors = || plain.iter().rev().filter(|line| line.starts_with("error:"));
+    if errors().next().is_some_and(|line| line.contains(PIECE)) {
+        let mut causes = plain.iter().rev();
+        let cause = causes.find(|line| line.contains(PIECE_CAUSE));
+        let found = cause.and_then(|line| rule(line));
+        return match found {
+            // The page was there, only the address of the piece is no good any more.
+            None | Some(Problem::Gone) => Problem::SiteChanged,
+            Some(problem) => problem,
+        };
+    }
     let found = errors().find_map(|line| rule(line));
 
     // By then the site had given everything, so its warnings are not the reason.

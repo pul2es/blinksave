@@ -55,6 +55,9 @@ pub struct Downloads {
     pub removed: Option<JobId>,
     /// The button that was clicked last.
     pub clicked: Option<(JobId, Act)>,
+    /// The x of this row may have come to where the mouse has clicked. It is
+    /// away until the mouse moves, as a late second click would be on it.
+    pub quiet: Option<(JobId, Point<Pixels>)>,
     pub first_start: FirstStart,
 
     /// Saved files that are not there any more.
@@ -113,6 +116,7 @@ impl Downloads {
             unticked: HashSet::new(),
             removed: None,
             clicked: None,
+            quiet: None,
             first_start: FirstStart::default(),
             missing: HashSet::new(),
             unsure: false,
@@ -618,6 +622,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let list = &mut self.downloads;
+        let near = |at: Point<Pixels>| (at - mouse).magnitude() < px(4.).as_f32().into();
+        if list.quiet.is_some_and(|(_, at)| !near(at)) {
+            list.quiet = None;
+            cx.notify();
+        }
         let free = list.inside && !matches!(list.hold, Hold::Carried(_));
         list.hovered = free.then(|| list.line_under(mouse)).flatten();
         let (lit, focus) = (list.hovered, list.focus.clone());
@@ -665,12 +674,18 @@ impl Shell {
                 slim,
                 hidden: self.hidden_choices(job, window),
                 slow: look.slow(now),
+                settled: look.settled(now),
                 missing,
                 no_tools,
             };
             match &job.state {
-                State::Reading | State::Starting | State::Pausing if !around.slow => {
+                State::Reading | State::Starting | State::Pausing | State::Running
+                    if !around.slow =>
+                {
                     sooner((look.since + TOLD_AFTER).saturating_duration_since(now));
+                }
+                State::Running if job.total.is_none() && !around.settled => {
+                    sooner(look.unmeasured().saturating_duration_since(now));
                 }
                 State::Offline { again_at } => {
                     let left = again_at.duration_since(SystemTime::now());

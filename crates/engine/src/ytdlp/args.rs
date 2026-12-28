@@ -82,6 +82,9 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
             Kind::Audio => args.audio(job.choice.container, job.format_id.as_deref()),
         }
         args.subtitles(&job.choice.subs);
+        // Without the first one, a piece that cannot be fetched is left out, and the file counts as
+        // whole. The second one lets a new run put the file together anew, see `drop_joined`.
+        args.add(["--abort-on-unavailable-fragments", "--keep-fragments"]);
     }
     args.finish(&job.url)
 }
@@ -146,7 +149,7 @@ impl Args {
         self.add([
             "--print",
             &format!(
-                "before_dl:{META} [%(.{{id,title,format_id,filesize,filesize_approx}})j,\
+                "before_dl:{META} [%(.{{id,title,format_id,protocol,filesize,filesize_approx}})j,\
                  %(requested_formats.:.{{format_id,filesize,filesize_approx}}|[])j]"
             ),
         ]);

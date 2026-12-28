@@ -9,7 +9,7 @@ use std::{
 
 use gpui::{
     AccessibleAction, AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, Context, Div,
-    Element, ElementId, FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement,
+    Element, ElementId, EmptyView, FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Role, SharedString, Size,
     Stateful, StatefulInteractiveElement, Styled, Svg, TextRun, Window, WindowControlArea, black,
     canvas, div, ease_out_quint, font, point, prelude::FluentBuilder as _, relative, rgb, size,
@@ -336,32 +336,37 @@ struct Tip {
 impl Render for Tip {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
+        // The mouse is somewhere on the thing that this tells of. So it keeps
+        // away from it, whether it has room below the mouse or goes above it.
+        let away = div().py(px(26.));
         if self.long {
-            return floating(p)
-                .mt(px(4.))
-                .max_w(px(360.).min(window.viewport_size().width - gpui::px(16.)))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(px(8.))
-                .text_size(px(12.5))
-                .line_height(px(18.))
-                .font_family(FONT)
-                .child(self.text.clone());
+            return away.child(
+                floating(p)
+                    .max_w(px(360.).min(window.viewport_size().width - gpui::px(16.)))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .font_family(FONT)
+                    .child(self.text.clone()),
+            );
         }
-        floating(p)
-            .mt(px(4.))
-            .h(px(28.))
-            .px(px(10.))
-            .gap(px(8.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .text_size(px(12.5))
-            .font_family(FONT)
-            .child(self.text.clone())
-            .when(!self.keys.is_empty(), |d| {
-                d.child(div().text_color(rgb(p.float_small())).child(self.keys))
-            })
+        away.child(
+            floating(p)
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(8.))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .text_size(px(12.5))
+                .font_family(FONT)
+                .child(self.text.clone())
+                .when(!self.keys.is_empty(), |d| {
+                    d.child(div().text_color(rgb(p.float_small())).child(self.keys))
+                }),
+        )
     }
 }
 
@@ -400,6 +405,32 @@ pub fn long_tip(
         })
         .into()
     }
+}
+
+/// Text of one line in `element`, which gets `.truncate()` and says the whole of
+/// it in a tooltip if it is cut.
+pub fn cut_text(
+    element: Stateful<Div>,
+    text: SharedString,
+    size: f32,
+    weight: FontWeight,
+    p: &Palette,
+) -> Stateful<Div> {
+    let at = Spot::default();
+    let whole = long_tip(p, text.clone());
+    element
+        .min_w_0()
+        .truncate()
+        .relative()
+        .child(text.clone())
+        .child(spot(&at))
+        .tooltip(move |window, cx| {
+            let wide = text_width(&text, size, weight, window);
+            match at.get() {
+                Some(at) if wide > at.size.width + gpui::px(1.) => whole(window, cx),
+                _ => cx.new(|_| EmptyView).into(),
+            }
+        })
 }
 
 /// The surface of what floats over the page. It has no line around it: two

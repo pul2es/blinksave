@@ -22,6 +22,11 @@ impl Shell {
         let turns = |act| matches!(act, Act::Pause | Act::Resume);
         let before = self.downloads.clicked.replace((id, act));
         let meant = before.is_some_and(|(old, before)| old == id && turns(before) && turns(act));
+        if let ClickEvent::Mouse(click) = e
+            && !turns(act)
+        {
+            self.downloads.quiet = Some((id, click.up.position));
+        }
         if e.click_count() == 1 || meant {
             self.act(id, act, cx);
         }
@@ -131,12 +136,7 @@ impl Shell {
             this.downloads.forget_choices(&this.jobs);
         });
         let title = title(job);
-        let mut short: String = title.chars().take(32).collect();
-        if short.len() < title.len() {
-            short.truncate(short.trim_end().len());
-            short.push('…');
-        }
-        self.show_toast(format!("“{short}” removed"), Some(undo), cx);
+        self.show_toast(format!("“{title}” removed"), Some(undo), cx);
         // After the toast before it has let go of its own.
         self.downloads.keep_choices(id);
     }

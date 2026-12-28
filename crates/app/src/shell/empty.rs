@@ -11,9 +11,10 @@ use gpui::{
 
 use super::{
     Shell,
+    controls::ring,
     parts::{beside_words, heading, icon, motion},
 };
-use crate::{theme::mix, zoom::px};
+use crate::zoom::px;
 
 /// The last row is gone by then.
 const LATER: Duration = Duration::from_millis(120);
@@ -78,7 +79,7 @@ impl Shell {
     ) -> Stateful<Div> {
         let p = &self.palette;
         let (hover, pressed) = (rgb(p.on_page(0.07)), rgb(p.on_page(0.13)));
-        let ring = rgb(mix(p.accent, p.page, 0.8));
+        let ring = rgb(ring(p));
         div()
             .id(id)
             .role(Role::Button)

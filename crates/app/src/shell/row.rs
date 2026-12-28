@@ -19,10 +19,10 @@ use super::{
     bar::{CROSSING_STILL, Fill, bar, crossing},
     calm::SOON,
     carry::OPEN_HAND,
-    controls::{Ticked, checkbox, none_button, row_button, small_button},
-    line::{Line, title},
+    controls::{Ticked, checkbox, none_button, ring, row_button, small_button},
+    line::{Line, begun, title},
     look::Look,
-    parts::{icon, long_tip, small_line, tabular, text_width, tip},
+    parts::{cut_text, icon, long_tip, small_line, tabular, tip},
     pickers::in_row,
     picture::{Frame, length_label},
     places::{Fold, Key, part},
@@ -31,8 +31,7 @@ use super::{
 };
 use crate::{
     lively::Lively,
-    scale::ui_scale,
-    theme::mix,
+    theme::Palette,
     zoom::{Layout, px},
 };
 
@@ -213,7 +212,7 @@ impl Shell {
                         .inset_0()
                         .rounded(px(12.))
                         .border_2()
-                        .border_color(rgb(mix(p.accent, p.page, 0.8))),
+                        .border_color(rgb(ring(p))),
                 )
             })
     }
@@ -246,8 +245,7 @@ impl Shell {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(self.picks(job, window, cx))
         } else {
-            let tip = self.long_words(job, &line, window);
-            self.second_line(&line, moment, tip)
+            self.second_line(in_row("why", id), &line, moment)
         };
         let progress = self
             .fill(job, look, now, window, cx)
@@ -270,6 +268,9 @@ impl Shell {
         let picture = (!slim).then(|| self.row_picture(job, fold.is_some(), window, cx));
         let extra = if slim {
             self.dots(job, shown.current, cx)
+        } else if self.downloads.quiet.is_some_and(|(quiet, _)| quiet == id) {
+            // It has come under the mouse that has just clicked something else.
+            div().id("quiet").size(px(28.)).flex_none()
         } else {
             small_button(in_row("remove", id), "x", &self.palette)
                 .aria_label("Remove")
@@ -383,7 +384,7 @@ impl Shell {
             }
             let turn = -std::f32::consts::FRAC_PI_2 * (1. - fold.open(now));
             let hover = p.over(0.12);
-            let ring = rgb(mix(p.accent, p.page, 0.8));
+            let ring = rgb(ring(p));
             let caret = div()
                 .id(in_row("fold", id))
                 .role(Role::Button)
@@ -420,51 +421,27 @@ impl Shell {
             .flex()
             .items_center()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(div().min_w_0().truncate().child(name))
+            .child(cut_text(
+                div().id(in_row("title", id)),
+                name,
+                14.,
+                FontWeight::SEMIBOLD,
+                p,
+            ))
             .children(firefox)
             .children(caret)
     }
 
-    /// All that a line has to say, if it cannot be read in the row.
-    fn long_words(
-        &self,
-        job: &Job,
-        line: &Line,
-        window: &Window,
-    ) -> Option<(ElementId, SharedString)> {
-        let whole = line.whole.as_ref().or(line.bad.then_some(&line.text))?;
-        let id = in_row("why", job.id);
-        if line.whole.is_none() {
-            let wide = |text: SharedString, size| {
-                text_width(&text, size, FontWeight::MEDIUM, window).as_f32() / ui_scale()
-            };
-            let button = match self.main_act(job) {
-                Some(act) if self.in_words(act) => wide(act.label().into(), 14.) + 26.,
-                _ => 23.,
-            };
-            let picture = if self.tiny() { 80. + 24. } else { 114. + 28. };
-            let picture = if self.slim() { 8. } else { picture };
-            let room = self.column_width() - picture - 32. - button;
-            if wide(line.text.clone().into(), 12.5) < room {
-                return None;
-            }
-        }
-        Some((id, whole.clone().into()))
-    }
-
-    /// `popped`: when its check came. `whole`: what a tooltip says of it.
+    /// `popped`: when its check came.
     pub(super) fn second_line(
         &self,
+        id: impl Into<ElementId>,
         line: &Line,
         popped: Option<Instant>,
-        whole: Option<(ElementId, SharedString)>,
     ) -> Div {
         let p = &self.palette;
         let ink = if line.bad { p.warning() } else { p.row_small() };
-        let words = small_line(ink)
-            .min_w_0()
-            .truncate()
-            .child(line.text.clone());
+        let words = small_line(ink).id(id);
         let words = if line.figures { tabular(words) } else { words };
         div()
             .mt(px(3.))
@@ -476,13 +453,7 @@ impl Shell {
                 let check = Lively::new(check).popped(popped);
                 d.child(div().flex_none().ml(px(-1.)).mr(px(5.)).child(check))
             })
-            .map(|d| match whole {
-                Some((id, whole)) => {
-                    let tip = long_tip(p, whole);
-                    d.child(div().id(id).min_w_0().child(words).tooltip(tip))
-                }
-                None => d.child(words),
-            })
+            .child(told(words, line, p))
     }
 
     fn row_picture(
@@ -607,15 +578,12 @@ impl Shell {
         let shown = look.bar.shown();
         match &job.state {
             State::Finishing(_) if job.is_live() => None,
-            State::Running if job.total.is_none() => {
-                if cx.reduce_motion() || !window.is_window_active() {
-                    return Some(Fill::Crossing(CROSSING_STILL));
-                }
-                self.downloads.calm.draw_at(now + SOON, window, cx);
-                let passed = now.saturating_duration_since(look.since);
-                Some(Fill::Crossing(crossing(passed)))
+            State::Starting | State::Running if shown == 0. && !begun(job, look.settled(now)) => {
+                Some(Fill::Nothing)
             }
-            State::Starting if shown == 0. => Some(Fill::Nothing),
+            State::Running if job.total.is_none() && look.settled(now) => {
+                Some(self.crosses(look.unmeasured(), now, window, cx))
+            }
             State::Starting
             | State::Running
             | State::Pausing
@@ -626,6 +594,21 @@ impl Shell {
             State::Saved(_) if look.saved.is_some() => Some(Fill::Part(1.)),
             _ => None,
         }
+    }
+
+    /// The piece that crosses the bar since then.
+    fn crosses(
+        &self,
+        since: Instant,
+        now: Instant,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Fill {
+        if cx.reduce_motion() || !window.is_window_active() {
+            return Fill::Crossing(CROSSING_STILL);
+        }
+        self.downloads.calm.draw_at(now + SOON, window, cx);
+        Fill::Crossing(crossing(now.saturating_duration_since(since)))
     }
 
     // ---- Playlists ----
@@ -658,18 +641,9 @@ impl Shell {
         let name: SharedString = title(job).into();
         let line = look.line();
         let ink = if line.bad { p.warning() } else { p.row_small() };
-        let words = small_line(ink)
-            .flex_none()
-            .max_w(gpui::relative(0.4))
-            .truncate()
-            .child(line.text.clone());
+        let words = small_line(ink).id(in_row("why", id));
         let words = if line.figures { tabular(words) } else { words };
-        let words = match &line.whole {
-            Some(whole) => words
-                .id(in_row("why", id))
-                .tooltip(long_tip(p, whole.clone())),
-            None => words.id(in_row("why", id)),
-        };
+        let words = told(words, &line, p).flex_none().max_w(gpui::relative(0.4));
         // There is only room for one of both, so nothing moves.
         let words = match slim && !choosing {
             true => div()
@@ -736,10 +710,16 @@ impl Shell {
                     .min_w_0()
                     .ml(px(if slim { 0. } else { side }))
                     .mr(px(side))
-                    .truncate()
+                    .flex()
                     .font_weight(FontWeight::MEDIUM)
                     .when(!on, |d| d.text_color(rgb(p.row_small())))
-                    .child(name),
+                    .child(cut_text(
+                        div().id(in_row("title", id)),
+                        name,
+                        14.,
+                        FontWeight::MEDIUM,
+                        p,
+                    )),
             )
             // At the smallest the names are worth more than their lengths.
             .when(!(choosing && self.stacks()), |d| d.child(words))
@@ -795,6 +775,7 @@ impl Shell {
     ) -> Stateful<Div> {
         let (p, tiny, slim) = (&self.palette, self.tiny(), self.slim());
         let tools = &self.downloads.first_start;
+        let now = cx.background_executor().now();
         let frame = if tiny { Frame::SMALL } else { Frame::LARGE };
         let line = tools.line(tiny);
         let name = match slim {
@@ -804,7 +785,11 @@ impl Shell {
         };
         let over = tools.failed() || tools.ready().is_some();
         let bar = (!over).then(|| {
-            let fill = Fill::Part(tools.bar.shown());
+            let since = tools.since.filter(|_| !tools.measured());
+            let fill = match since {
+                Some(since) => self.crosses(since, now, window, cx),
+                None => Fill::Part(tools.bar.shown()),
+            };
             div().mt(px(11.)).child(bar(name.into(), fill, 0., p))
         });
         let side = if tiny { 12. } else { 14. };
@@ -836,17 +821,22 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
-                    .child(
-                        self.second_line(
-                            &line,
-                            tools.ready(),
-                            line.bad
-                                .then(|| ("why-tools".into(), line.text.clone().into())),
-                        ),
-                    )
+                    .child(self.second_line("why-tools", &line, tools.ready()))
                     .children(bar),
             )
             .children(retry)
+    }
+}
+
+/// The words of a line, and all that there is to say in a tooltip.
+fn told(words: Stateful<Div>, line: &Line, p: &Palette) -> Stateful<Div> {
+    match &line.whole {
+        Some(whole) => words
+            .min_w_0()
+            .truncate()
+            .child(line.text.clone())
+            .tooltip(long_tip(p, whole.clone())),
+        None => cut_text(words, line.text.clone().into(), 12.5, FontWeight::NORMAL, p),
     }
 }
 

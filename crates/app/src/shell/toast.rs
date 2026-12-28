@@ -10,9 +10,10 @@ use gpui::{
 
 use super::{
     Shell,
-    parts::{Way, arriving, floating},
+    controls::ring,
+    parts::{Way, arriving, floating, text_width},
 };
-use crate::zoom::{Layout, px};
+use crate::{scale::ui_scale, zoom::px};
 
 /// How long a message stays,
 const SHOWN: Duration = Duration::from_secs(6);
@@ -159,6 +160,10 @@ impl Shell {
         cx.notify();
     }
 
+    fn toast_width(&self, text: &SharedString, weight: FontWeight, window: &Window) -> f32 {
+        text_width(text, 14., weight, window).as_f32() / ui_scale()
+    }
+
     pub(super) fn toast(
         &mut self,
         window: &mut Window,
@@ -186,7 +191,7 @@ impl Shell {
                 .tab_index(0)
                 .border_2()
                 .border_color(transparent_black())
-                .focus_visible(|d| d.border_color(rgb(p.accent)))
+                .focus_visible(|d| d.border_color(rgb(ring(p))))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .flex_none()
                 .h(px(28.))
@@ -202,8 +207,25 @@ impl Shell {
                 .child(action.label.clone())
                 .on_click(cx.listener(|this, _, window, cx| this.use_toast(window, cx)))
         });
+        let text = toast.text.clone();
+        // What is there beside the paddings and the button.
+        let button = toast
+            .action
+            .as_ref()
+            .map(|action| 8. + 18. + self.toast_width(&action.label, FontWeight::SEMIBOLD, window));
         // No room for the text beside the button.
         let slim = self.width < 300. && action.is_some();
+        let room = (self.width - 32.).min(460.)
+            - 16.
+            - 2.
+            - match button {
+                Some(button) if !slim => 8. + button,
+                Some(_) => 8.,
+                None => 16.,
+            };
+        let shown = shorter(&text, |text| {
+            self.toast_width(&text.to_owned().into(), FontWeight::NORMAL, window) <= room
+        });
         let card = floating(p)
             .id("toast")
             .role(Role::Status)
@@ -229,12 +251,11 @@ impl Shell {
                 div()
                     .min_w_0()
                     .when(slim, |d| d.w_full())
-                    // In a small window it takes several lines.
-                    .map(|d| match self.layout() == Layout::Tiny {
-                        true => d.py(px(12.)).line_height(relative(1.43)).line_clamp(4),
-                        false => d.truncate(),
-                    })
-                    .child(toast.text.clone()),
+                    // What is still too long takes several lines.
+                    .py(px(12.))
+                    .line_height(relative(1.43))
+                    .line_clamp(4)
+                    .child(shown),
             )
             .children(action);
         Some(
@@ -248,4 +269,30 @@ impl Shell {
                 .child(arriving(card, t, point(px(0.), px(8.)))),
         )
     }
+}
+
+/// `text` with so much less of the title in its quotes that it fits. The end of
+/// the sentence says what has happened, so it always stays.
+fn shorter(text: &SharedString, fits: impl Fn(&str) -> bool) -> SharedString {
+    /// With less of it one would not know which it is.
+    const LEAST: usize = 8;
+    /// More than ever fits, so that a huge title is not measured for long.
+    const MOST: usize = 120;
+    let quotes = text.find('“').zip(text.rfind('”'));
+    let Some((from, to)) = quotes.filter(|(from, to)| from < to && !fits(text)) else {
+        return text.clone();
+    };
+    let from = from + '“'.len_utf8();
+    let title: Vec<char> = text[from..to].chars().take(MOST).collect();
+    let cut = |keep: usize| {
+        let title: String = title[..keep].iter().collect();
+        format!("{}{}…{}", &text[..from], title.trim_end(), &text[to..])
+    };
+    let mut cuts = (LEAST..title.len()).rev().map(cut);
+    let fitting = cuts.find(|cut| fits(cut));
+    // What is still too long takes several lines.
+    let shortest = || (title.len() > LEAST).then(|| cut(LEAST));
+    fitting
+        .or_else(shortest)
+        .map_or_else(|| text.clone(), Into::into)
 }

@@ -22,6 +22,8 @@ use super::{
 const WORDS_STAY: Duration = Duration::from_millis(500);
 /// What is over sooner is not told at all.
 pub const TOLD_AFTER: Duration = Duration::from_millis(300);
+/// So long after its start a download may still learn how much is to come.
+const LEARNS: Duration = Duration::from_secs(1);
 /// The speed is that of about so many seconds.
 const SPEED_OVER: f64 = 3.;
 
@@ -117,6 +119,16 @@ impl Look {
     /// Whether its state has lasted long enough to be told.
     pub fn slow(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.since) >= TOLD_AFTER
+    }
+
+    /// From then on it is told that nobody knows how much is to come. Most
+    /// downloads learn it at once.
+    pub fn unmeasured(&self) -> Instant {
+        self.since + LEARNS
+    }
+
+    pub fn settled(&self, now: Instant) -> bool {
+        now >= self.unmeasured()
     }
 
     /// Takes new words, unless the present ones are too young. None: there is

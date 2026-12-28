@@ -74,6 +74,44 @@ fn wait_returns_after_the_last_line() {
 }
 
 #[test]
+fn arguments_and_variables_reach_the_program_as_they_are() {
+    let args = [
+        "tell",
+        "",
+        "a b",
+        "\"",
+        r"end\",
+        r"a b\",
+        r#"\\"x\" y"#,
+        "%PATH%",
+        "😺\tö",
+        "&|^",
+    ];
+    let (send, lines) = mpsc::channel();
+    let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
+    let temp = Path::new(r"C:\own temp");
+    let child = Child::start(exe, &args.map(OsString::from), Some(temp), move |line| {
+        if let Line::Out(text) = line {
+            let _ = send.send(text);
+        }
+    });
+    assert_eq!(child.expect("the helper starts").wait(LONG), Some(0));
+    let lines: Vec<String> = lines.try_iter().collect();
+    assert_eq!(lines[0], format!("{:?}", &args[1..]));
+    let parts: Vec<&str> = lines[1].split('|').collect();
+    assert!(parts[0].to_lowercase().ends_with("system32"));
+    assert_eq!(parts[1..], [r"C:\own temp", parts[0]]);
+    assert_eq!(lines[2], "0");
+}
+
+#[test]
+fn a_missing_program_is_told_as_missing() {
+    let exe = Path::new(r"C:\no such folder\x.exe");
+    let error = Child::start(exe, &[], None, |_| {}).err();
+    assert_eq!(error.map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
+}
+
+#[test]
 fn markers_are_read_on_both_pipes() {
     let both = |text: &str| {
         let event = read_line(&Line::Out(text.into()));
@@ -130,13 +168,14 @@ fn markers_are_read_on_both_pipes() {
     );
     assert_eq!(
         both(
-            r#"@@META [{"id": "abc", "title": "Cat \ud83d\ude3a @@DONE x", "format_id": "137+140"},[{"format_id": "137", "filesize": 20000}, {"format_id": "140"}]]"#
+            r#"@@META [{"id": "abc", "title": "Cat \ud83d\ude3a @@DONE x", "format_id": "137+140", "protocol": "https+m3u8_native"},[{"format_id": "137", "filesize": 20000}, {"format_id": "140"}]]"#
         ),
         Some(Event::Formats {
             id: "abc".into(),
             title: "Cat 😺 @@DONE x".into(),
             format_id: "137+140".into(),
             parts: vec![Some(20000), None],
+            in_pieces: true,
         })
     );
     assert_eq!(both("@@LIVE true"), Some(Event::Live(true)));
@@ -150,6 +189,7 @@ fn markers_are_read_on_both_pipes() {
             title: "Cat".into(),
             format_id: "18".into(),
             parts: vec![Some(7)],
+            in_pieces: false,
         })
     );
     assert_eq!(
@@ -205,6 +245,18 @@ fn every_problem_is_recognised() {
         ]);
         let expected = "Postprocessing: Conversion failed!";
         assert_eq!(found, Problem::Other(expected.into()), "{warning}");
+    }
+
+    // The reason stands above the error when a piece is missing.
+    for (cause, expected) in [
+        ("Connection aborted.", Problem::Network),
+        ("HTTP Error 404: Not Found", Problem::SiteChanged),
+    ] {
+        let found = classify(&[
+            format!("ERROR: \r[download] Got error: {cause}. Giving up after 10 retries"),
+            "ERROR: fragment 15 not found, unable to continue".into(),
+        ]);
+        assert_eq!(found, expected);
     }
 
     // The marker lines share the pipe, but they are no message.

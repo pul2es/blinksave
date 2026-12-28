@@ -354,7 +354,8 @@ fn a_file_in_its_place_is_not_fetched_again() {
     let link = "http://site.test/two/a";
     let job = trial.add(link);
     trial.until_state(job, State::Running);
-    // From here on the queue on the disk learns nothing.
+    // What waits would go on by itself later. From here on the queue on the disk learns nothing.
+    trial.until(|trial| trial.stored_jobs()[0]["state"] == "Running");
     let queue = trial.dir.join("roaming/queue.json");
     let mut held = None;
     while held.is_none() {
