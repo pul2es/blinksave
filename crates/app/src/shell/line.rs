@@ -174,6 +174,7 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             Step::Joining => "Putting video and sound together...",
             // The site has all others itself, as a rule. Then they are not changed.
             Step::Converting if job.choice.container == Container::Mp3 => "Changing to MP3...",
+            Step::Converting if job.choice.container == Container::Wav => "Changing to WAV...",
             Step::Converting => "Finishing the sound...",
             Step::Subtitles => "Adding subtitles...",
         }),

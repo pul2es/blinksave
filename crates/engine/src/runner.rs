@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::place::{NOT_MEDIA, is_media_ending, place_unless};
+use crate::place::{NOT_MEDIA, Naming, is_media_ending, place_unless};
 use crate::process::{Child, Line};
 use crate::queue::{Refused, SavedFile, Step};
 use crate::store::{is_held, while_held};
@@ -121,6 +121,8 @@ pub(crate) struct Target {
     pub seconds: Option<u64>,
     /// As in `Job`.
     pub refused: Option<Refused>,
+    /// As in `DownloadSpec`. Here it decides the name.
+    pub for_editing: bool,
 }
 
 pub(crate) enum News {
@@ -339,7 +341,7 @@ impl Run<'_> {
             return Ok(End::Saved(file));
         }
         if let Some(finished) = Finished::read(&dir, &spec.choice) {
-            return self.put(&dir, finished, &spec.choice.subs, &target.folder);
+            return self.put(&dir, finished, &spec.choice.subs, &target);
         }
         // Without a format nothing of worth was fetched yet, or something else was chosen since.
         let fresh = spec.format_id.is_none() && !spec.live;
@@ -360,8 +362,8 @@ impl Run<'_> {
         let mut heard = Heard {
             weigher,
             pace: Pace::default(),
-            title: target.title,
-            id: target.id,
+            title: target.title.clone(),
+            id: target.id.clone(),
             formats: false,
             progress: false,
             step: None,
@@ -497,7 +499,7 @@ impl Run<'_> {
                     };
                     finished.write(&dir).map_err(problem)?;
                     let subs = finished.choice.subs.clone();
-                    return self.put(&dir, finished, &subs, &target.folder);
+                    return self.put(&dir, finished, &subs, &target);
                 }
                 Exit::Code(_) => {
                     let refused = |line: &String| {
@@ -810,7 +812,7 @@ impl Run<'_> {
         }
         // A recording has no subtitles, so none are missing.
         if let Some(finished) = Finished::read(dir, &choice) {
-            return self.put(dir, finished, &[], &target.folder);
+            return self.put(dir, finished, &[], &target);
         }
         let Some(recording) = work_dir::recording(dir) else {
             return Err(Problem::Other("nothing was recorded".into()));
@@ -863,13 +865,13 @@ impl Run<'_> {
                 let finished = Finished {
                     height,
                     file: KEPT.into(),
-                    title: target.title,
-                    id: target.id,
+                    title: target.title.clone(),
+                    id: target.id.clone(),
                     choice,
                     placing: None,
                 };
                 finished.write(dir).map_err(problem)?;
-                self.put(dir, finished, &[], &target.folder)
+                self.put(dir, finished, &[], &target)
             }
             Exit::Stopped => Ok(End::Stopped),
             Exit::Code(_) => Err(match classify(&errors) {
@@ -887,7 +889,7 @@ impl Run<'_> {
         dir: &Path,
         mut finished: Finished,
         chosen: &[SubChoice],
-        folder: &Path,
+        target: &Target,
     ) -> Result<End, Problem> {
         let file = dir.join(&finished.file);
         let subs = work_dir::subtitles(dir);
@@ -899,6 +901,14 @@ impl Run<'_> {
             None => chosen.any(|lang| lang != "live_chat" && is_missing(lang)),
         };
         let (title, id) = (finished.title.clone(), finished.id.clone());
+        let naming = if target.for_editing {
+            Naming::Simple { title: &title }
+        } else {
+            Naming::Full {
+                title: &title,
+                id: &id,
+            }
+        };
         let height = finished.height;
         let mut before = |from: &Path, to: &Path| {
             finished.placing = Some(Placing {
@@ -913,9 +923,8 @@ impl Run<'_> {
             &self.stop.wanted,
             &file,
             &subs,
-            folder,
-            &title,
-            &id,
+            &target.folder,
+            naming,
             &mut before,
         );
         let path = match path {

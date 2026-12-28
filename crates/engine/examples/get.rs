@@ -1,5 +1,5 @@
 //! Downloads from the command line, to try the engine with the real tools:
-//! `cargo run --example get -- <address> [mp3|m4a|opus|mkv|webm|<height>|<language>]...`
+//! `cargo run --example get -- <address> [mp3|m4a|opus|wav|mkv|webm|<height>|<language>]...`
 //!
 //! `BLINKSAVE_DATA` must name a folder for the trial; everything goes there, the videos to `saved`.
 //! Without an address it goes on with what an earlier trial left. Firefox is never looked at.
@@ -99,6 +99,7 @@ fn choice(words: impl Iterator<Item = String>) -> Choice {
             "mp3" => (Kind::Audio, Container::Mp3),
             "m4a" => (Kind::Audio, Container::M4a),
             "opus" => (Kind::Audio, Container::Opus),
+            "wav" => (Kind::Audio, Container::Wav),
             "mkv" => (Kind::Video, Container::Mkv),
             "webm" => (Kind::Video, Container::Webm),
             other => {

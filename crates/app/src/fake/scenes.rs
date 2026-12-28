@@ -294,6 +294,7 @@ pub fn made_file(title: &str, container: Container) -> PathBuf {
         Container::M4a => "m4a",
         Container::Mp3 => "mp3",
         Container::Opus => "opus",
+        Container::Wav => "wav",
         _ => "mp4",
     };
     let name = title.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "");

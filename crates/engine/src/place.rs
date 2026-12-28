@@ -1,5 +1,7 @@
 //! Gives a finished file its name in the user's folder. It never replaces a file.
 
+mod name;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -17,16 +19,15 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::store::{is_held, write_atomic};
+pub(crate) use name::Naming;
+use name::{NUMBER, units};
 
-/// In UTF-16 units, as Windows counts, with the " (2)" and the endings.
+/// In UTF-16 units, as Windows counts, with the number and the endings.
 const LONGEST_NAME: usize = 180;
 /// Many programs cannot open a file with a longer path.
 const LONGEST_PATH: usize = 259;
 /// In a deep folder the name keeps this much all the same.
 const SHORTEST_NAME: usize = 60;
-const LONGEST_ID: usize = 48;
-/// The usual " (2)".
-const NUMBER: usize = 4;
 /// How long an antivirus may hold the new file.
 const HELD: Duration = Duration::from_secs(10);
 /// In the work folder: the copies that were begun in the user's folder.
@@ -52,6 +53,9 @@ pub fn is_media_ending(path: &Path) -> bool {
     ending.is_some_and(|ending| MEDIA.iter().any(|media| media.eq_ignore_ascii_case(ending)))
 }
 
+/// The path for a number, counted from 1, and an ending.
+type Name<'a> = &'a dyn Fn(u32, &str) -> PathBuf;
+
 /// Is told what the video is moved from and to, before each attempt.
 pub(crate) type Before<'a> = &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>;
 
@@ -66,17 +70,18 @@ pub fn place(
     id: &str,
 ) -> io::Result<PathBuf> {
     let never = AtomicBool::new(false);
-    place_unless(&never, file, subs, folder, title, id, &mut |_, _| Ok(()))
+    let naming = Naming::Full { title, id };
+    place_unless(&never, file, subs, folder, naming, &mut |_, _| Ok(()))
 }
 
-/// `place` that gives up when `stop` becomes true. Then nothing has been moved.
+/// `place` with a choice of names, that gives up when `stop` becomes true. Then nothing has been
+/// moved.
 pub(crate) fn place_unless(
     stop: &AtomicBool,
     file: &Path,
     subs: &[(String, PathBuf)],
     folder: &Path,
-    title: &str,
-    id: &str,
+    naming: Naming,
     before: Before,
 ) -> io::Result<PathBuf> {
     let mut all = subs.iter().map(|(_, path)| path.as_path()).chain([file]);
@@ -85,29 +90,34 @@ pub(crate) fn place_unless(
     }
     fs::create_dir_all(folder)?;
     let ending = |path: &Path| {
-        let ending = path.extension().map(|kind| clean(&kind.to_string_lossy()));
-        ending.map_or_else(String::new, |kind| format!(".{kind}"))
+        let ending = path.extension().map(|kind| kind.to_string_lossy());
+        ending.map_or_else(String::new, |kind| naming.ending(&kind))
     };
     // The video goes last: when it is there, everything is.
-    let mut files: Vec<(PathBuf, String)> = subs
-        .iter()
-        .map(|(lang, path)| (path.clone(), format!(".{}{}", clean(lang), ending(path))))
-        .collect();
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for (lang, path) in subs {
+        let lang = naming.ending(lang);
+        // Two languages can become one word, and two files of one name would never fit.
+        let ending = (1..)
+            .map(|number| match number {
+                1 => format!("{lang}{}", ending(path)),
+                number => format!("{lang}-{number}{}", ending(path)),
+            })
+            .find(|new| !files.iter().any(|(_, old)| old.eq_ignore_ascii_case(new)));
+        files.push((path.clone(), ending.unwrap_or_default()));
+    }
     files.push((file.to_owned(), ending(file)));
 
     let longest = files.iter().map(|(_, ending)| units(ending)).max();
     let room = LONGEST_PATH
         .saturating_sub(folder.as_os_str().encode_wide().count() + 1)
         .clamp(SHORTEST_NAME, LONGEST_NAME);
-    let stem = stem(
-        title,
-        id,
-        room.saturating_sub(longest.unwrap_or(0) + NUMBER),
-    );
+    let stem = naming.stem(room.saturating_sub(longest.unwrap_or(0) + NUMBER));
+    let name = |number, ending: &str| folder.join(naming.numbered(&stem, number) + ending);
 
-    match move_all(stop, &files, folder, &stem, before) {
+    match move_all(stop, &files, &name, before) {
         Err(error) if is(&error, ERROR_NOT_SAME_DEVICE.0) => {
-            place_copies(stop, &files, folder, &stem, before)
+            place_copies(stop, &files, folder, &name, before)
         }
         done => done,
     }
@@ -118,11 +128,11 @@ fn place_copies(
     stop: &AtomicBool,
     files: &[(PathBuf, String)],
     folder: &Path,
-    stem: &str,
+    name: Name,
     before: Before,
 ) -> io::Result<PathBuf> {
     let copies = Copies::make(stop, files, folder)?;
-    let placed = move_all(stop, &copies.0, folder, stem, before)?;
+    let placed = move_all(stop, &copies.0, name, before)?;
     for (original, _) in files {
         // The work folder is deleted soon anyway.
         let _ = fs::remove_file(original);
@@ -202,20 +212,14 @@ fn copy_all(stop: &AtomicBool, from: &Path, mut to: File) -> io::Result<()> {
 fn move_all(
     stop: &AtomicBool,
     files: &[(PathBuf, String)],
-    folder: &Path,
-    stem: &str,
+    name: Name,
     before: Before,
 ) -> io::Result<PathBuf> {
     let mut number = 0;
     'names: loop {
         number += 1;
-        let name = |ending: &str| {
-            folder.join(match number {
-                1 => format!("{stem}{ending}"),
-                number => format!("{stem} ({number}){ending}"),
-            })
-        };
-        let targets: Vec<PathBuf> = files.iter().map(|(_, ending)| name(ending)).collect();
+        let targets = files.iter().map(|(_, ending)| name(number, ending));
+        let targets: Vec<PathBuf> = targets.collect();
         if targets.iter().any(|path| path.symlink_metadata().is_ok()) {
             continue;
         }
@@ -303,79 +307,6 @@ fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
     Ok(prefix.encode_utf16().chain(rest).chain([0]).collect())
 }
 
-/// "title [id]", at most `room` units long.
-fn stem(title: &str, id: &str, room: usize) -> String {
-    let id = clean(id);
-    let id = match cut(&id, LONGEST_ID) {
-        "" => String::new(),
-        id => format!(" [{id}]"),
-    };
-    let title = clean(title);
-    // One is kept back for the "_" below.
-    let title = cut(&title, room.saturating_sub(units(&id) + 1));
-    let title = if title.is_empty() { "video" } else { title };
-    let stem = format!("{title}{id}");
-    if is_reserved(&stem) {
-        format!("_{stem}")
-    } else {
-        stem
-    }
-}
-
-/// Without what Windows does not allow in a name, and without signs that turn the direction of
-/// writing, which can make an ending look like another one.
-fn clean(text: &str) -> String {
-    let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    let allowed = |c: char| match c {
-        '"' => '\'',
-        '<' | '>' | ':' | '/' | '\\' | '|' | '?' | '*' => '_',
-        c if c.is_control() => ' ',
-        c => c,
-    };
-    let text: String = text.chars().filter(|c| !turns(*c)).map(allowed).collect();
-    let words: Vec<&str> = text.split_whitespace().collect();
-    trimmed(&words.join(" ")).to_owned()
-}
-
-/// Windows drops dots and spaces at the end of a name.
-fn trimmed(text: &str) -> &str {
-    text.trim_start().trim_end_matches(['.', ' '])
-}
-
-/// The start of the text, at most `room` UTF-16 units long.
-fn cut(text: &str, room: usize) -> &str {
-    let mut used = 0;
-    let end = text.char_indices().find_map(|(at, c)| {
-        used += c.len_utf16();
-        (used > room).then_some(at)
-    });
-    match end {
-        None => text,
-        // An emoji can be several characters with a joiner between them.
-        Some(end) => trimmed(text[..end].trim_end_matches('\u{200d}')),
-    }
-}
-
-fn units(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// Names of devices, also with an ending behind them.
-fn is_reserved(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or_default().trim_end();
-    let base = base.to_ascii_uppercase();
-    let numbered = |start: &str| {
-        base.strip_prefix(start).is_some_and(|rest| {
-            let mut rest = rest.chars();
-            let digit = rest.next();
-            digit.is_some_and(|c| "123456789¹²³".contains(c)) && rest.next().is_none()
-        })
-    };
-    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base.as_str())
-        || numbered("COM")
-        || numbered("LPT")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,13 +335,94 @@ mod tests {
         assert!(there().is_empty());
 
         cut();
-        let stopped = place_copies(&stop, &files, &folder, "Cat", &mut |_, _| Ok(()));
+        let cat = |_, ending: &str| folder.join(format!("Cat{ending}"));
+        let stopped = place_copies(&stop, &files, &folder, &cat, &mut |_, _| Ok(()));
         assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(there().is_empty());
 
         cut();
-        place_copies(&go, &files, &folder, "Cat", &mut |_, _| Ok(())).unwrap();
+        place_copies(&go, &files, &folder, &cat, &mut |_, _| Ok(())).unwrap();
         assert_eq!(there(), ["Cat.mp4"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn simple_names_hold_only_letters_digits_and_lines() {
+        let dir = std::env::temp_dir().join(format!("blinksave-simple-{}", std::process::id()));
+        let folder = dir.join("saved");
+        fs::create_dir_all(&dir).unwrap();
+        let put = |title: &str, langs: &[&str]| {
+            let file = dir.join("media.1.mp4");
+            fs::write(&file, "film").unwrap();
+            let sub = |(at, lang): (usize, &&str)| {
+                let sub = dir.join(format!("media.1.{at}.srt"));
+                fs::write(&sub, lang).unwrap();
+                (lang.to_string(), sub)
+            };
+            let subs: Vec<_> = langs.iter().enumerate().map(sub).collect();
+            let naming = Naming::Simple { title };
+            let go = AtomicBool::new(false);
+            let path = place_unless(&go, &file, &subs, &folder, naming, &mut |_, _| Ok(()));
+            path.unwrap()
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned()
+        };
+        for (title, name) in [
+            (
+                "My film_part 2 (HD) [4K] - a/b: c.d",
+                "My-film-part-2-HD-4K-a-b-c-d",
+            ),
+            (
+                "O'zbek Oʻzbek Oʼzbek O‘zbek O’zbek O`zbek",
+                "Ozbek-Ozbek-Ozbek-Ozbek-Ozbek-Ozbek",
+            ),
+            ("'Rock 'n' roll' dogs' day", "Rock-n-roll-dogs-day"),
+            ("Котик 🐱 точит", "Котик-точит"),
+            (
+                "Кофе\u{438}\u{306} हिन्दी ไม่มี 東京タワー",
+                "Кофе\u{438}\u{306}-हिन्दी-ไม่มี-東京タワー",
+            ),
+            (
+                "a👩\u{200d}💻\u{fe0f}b 1\u{fe0f}\u{20e3} 🅰\u{fe0f} 👍🏽 ❤\u{fe0f}",
+                "a-b-1",
+            ),
+            ("\u{202e}4pm.exe\n", "4pm-exe"),
+            ("🐱 ... _", "video"),
+            ("", "video-2"),
+            ("con", "video-con"),
+            ("Same", "Same"),
+            ("same!", "same-2"),
+            ("Same?", "Same-3"),
+        ] {
+            assert_eq!(put(title, &[]), name, "{title}");
+        }
+
+        // Two languages that become one word do not stand in each other's way.
+        assert_eq!(put("Subs", &["zh-Hans", "zh_Hans", "@"]), "Subs");
+        for (name, lang) in [
+            ("zh-Hans", "zh-Hans"),
+            ("zh-Hans-2", "zh_Hans"),
+            ("video", "@"),
+        ] {
+            let sub = folder.join(format!("Subs.{name}.srt"));
+            assert_eq!(fs::read_to_string(sub).unwrap(), lang);
+        }
+
+        // Wherever the cut falls, no line is left at the end, and the number has its room.
+        for start in ["", "b"] {
+            let long = start.to_owned() + &"a ".repeat(300);
+            for end in ["a", "a-2"] {
+                let name = put(&long, &["en"]);
+                assert!(name.ends_with(end) && !name.contains("--"), "{name}");
+                assert!(
+                    (150..=180 - ".en.srt".len()).contains(&name.len()),
+                    "{name}"
+                );
+            }
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

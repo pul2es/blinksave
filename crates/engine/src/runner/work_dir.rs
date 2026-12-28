@@ -186,6 +186,7 @@ pub(super) fn drop_half_converted(dir: &Path, container: Container) -> io::Resul
         Container::M4a => &["m4a"],
         Container::Mp3 => &["mp3"],
         Container::Opus => &["opus"],
+        Container::Wav => &["wav"],
         Container::Original | Container::Mp4 | Container::Mkv | Container::Webm => &SOUND,
     };
     for (name, path) in files(dir) {

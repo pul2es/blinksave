@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use blinksave_engine::process::{Child, Line};
 use blinksave_engine::ytdlp::{
-    Choice, DownloadSpec, Event, Media, Problem, Progress, SignIn, SubChoice, ToolSet, classify,
-    download_args, read_line,
+    Choice, Container, DownloadSpec, Event, Kind, Media, Problem, Progress, SignIn, SubChoice,
+    ToolSet, classify, download_args, read_line,
 };
 use serde_json::json;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -381,6 +381,67 @@ fn mkv_comes_only_where_mp4_cannot_have_the_height() {
     assert_eq!(media.other_endings, [(2160, "mkv".to_owned())]);
 }
 
+#[test]
+fn files_for_editing_are_asked_for_in_their_own_way() {
+    let after = |kind, container, for_editing, live, name: &str| -> Vec<String> {
+        let mut spec = spec(None);
+        spec.choice.kind = kind;
+        spec.choice.container = container;
+        spec.for_editing = for_editing;
+        spec.live = live;
+        let args = download_args(&tools(), &spec);
+        let args: Vec<&str> = args.iter().filter_map(|arg| arg.to_str()).collect();
+        let pairs = args.windows(2).filter(|pair| pair[0] == name);
+        pairs.map(|pair| pair[1].to_owned()).collect()
+    };
+
+    let video =
+        |container, for_editing, name| after(Kind::Video, container, for_editing, false, name);
+    let usual = "vext,proto,vcodec:h264,acodec:aac,channels:2";
+    assert_eq!(video(Container::Mp4, false, "-S"), [format!("res,{usual}")]);
+    assert_eq!(video(Container::Webm, false, "-S"), ["res,fps"]);
+    for container in [Container::Mp4, Container::Mkv, Container::Webm] {
+        assert_eq!(
+            video(container, true, "-S"),
+            [format!("res,hdr:SDR,{usual}")]
+        );
+        assert_eq!(
+            video(container, true, "-f"),
+            video(Container::Mp4, false, "-f")
+        );
+        assert_eq!(video(container, true, "--merge-output-format"), ["mp4/mkv"]);
+    }
+    let live = |for_editing| after(Kind::Video, Container::Mkv, for_editing, true, "-S");
+    assert_eq!(
+        (live(false), live(true)),
+        (vec!["res".into()], vec!["res,hdr:SDR".into()])
+    );
+
+    let sound =
+        |container, for_editing, name| after(Kind::Audio, container, for_editing, false, name);
+    for for_editing in [false, true] {
+        assert_eq!(
+            sound(Container::Wav, for_editing, "--audio-format"),
+            ["wav"]
+        );
+        assert_eq!(
+            sound(Container::Wav, for_editing, "--postprocessor-args"),
+            [
+                "ExtractAudio+ffmpeg_o:-c:a pcm_s16le -ar 48000 -rf64 auto",
+                "Metadata+ffmpeg_o:-rf64 auto"
+            ]
+        );
+        assert!(sound(Container::Wav, for_editing, "--embed-thumbnail").is_empty());
+        assert_eq!(
+            sound(Container::Mp3, for_editing, "--embed-thumbnail").len(),
+            1
+        );
+        assert!(sound(Container::Mp3, for_editing, "--postprocessor-args").is_empty());
+    }
+    assert_eq!(sound(Container::Mp3, false, "--audio-quality"), ["0"]);
+    assert_eq!(sound(Container::Mp3, true, "--audio-quality"), ["320K"]);
+}
+
 fn tools() -> ToolSet {
     ToolSet {
         ytdlp: r"C:\tools\yt-dlp.exe".into(),
@@ -400,5 +461,6 @@ fn spec(item: Option<u32>) -> DownloadSpec {
         live: false,
         fits_mp4: false,
         gentle: false,
+        for_editing: false,
     }
 }

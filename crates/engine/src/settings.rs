@@ -31,6 +31,8 @@ pub struct Settings {
     /// Downloads at the same time.
     pub at_once: u32,
     pub start_at_once: bool,
+    /// Files come in kinds and with names that programs for cutting video can open.
+    pub prepare_for_editing: bool,
     pub firefox: FirefoxMode,
     /// The name of the profile folder, never a path. None: the profile used last.
     pub firefox_profile: Option<String>,
@@ -80,6 +82,7 @@ impl Default for Settings {
             kind: Kind::Video,
             at_once: 3,
             start_at_once: false,
+            prepare_for_editing: false,
             firefox: FirefoxMode::WhenNeeded,
             firefox_profile: None,
             theme: None,
@@ -127,7 +130,11 @@ impl Settings {
         }
         if !matches!(
             self.audio_container,
-            Container::M4a | Container::Mp3 | Container::Opus | Container::Original
+            Container::M4a
+                | Container::Mp3
+                | Container::Opus
+                | Container::Wav
+                | Container::Original
         ) {
             self.audio_container = Container::M4a;
         }

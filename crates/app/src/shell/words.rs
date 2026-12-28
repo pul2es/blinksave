@@ -79,6 +79,7 @@ pub fn container(container: Container) -> &'static str {
         Container::M4a => "M4A",
         Container::Mp3 => "MP3",
         Container::Opus => "Opus",
+        Container::Wav => "WAV",
         Container::Original => "As it is",
     }
 }

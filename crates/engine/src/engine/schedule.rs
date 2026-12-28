@@ -110,12 +110,14 @@ impl Core {
 
     fn work(&self, job: &Job, kind: RunKind, sign_in: &SignIn, gentle: bool) -> Work {
         let media = job.media.as_ref();
+        let for_editing = self.settings.get().prepare_for_editing;
         let target = Target {
             folder: job.folder.clone(),
             title: media.map(|media| media.title.clone()).unwrap_or_default(),
             id: media.map(|media| media.id.clone()).unwrap_or_default(),
             seconds: media.and_then(|media| media.seconds),
             refused: job.refused,
+            for_editing,
         };
         let work_dir = self.work_dir(job.id);
         let mut choice = job.choice.clone();
@@ -141,6 +143,7 @@ impl Core {
                     live: job.is_live(),
                     fits_mp4: media.is_some_and(|media| media.fits_mp4(job.choice.height)),
                     gentle,
+                    for_editing,
                 },
                 target,
                 done: job.done,

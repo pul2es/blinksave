@@ -55,6 +55,8 @@ pub enum Container {
     M4a,
     Mp3,
     Opus,
+    /// 48 kHz and 16 bit, whatever the site has.
+    Wav,
     /// Whatever the site has, not converted.
     Original,
 }

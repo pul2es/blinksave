@@ -24,6 +24,9 @@ pub struct DownloadSpec {
     pub fits_mp4: bool,
     /// Pauses between requests, for sites that watch an account.
     pub gentle: bool,
+    /// Asks for what programs for cutting video open, or what is easily made into it. `choice` stays
+    /// what the user chose.
+    pub for_editing: bool,
 }
 
 /// Only these addresses may be given to yt-dlp.
@@ -84,11 +87,11 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
             .collect();
         formats.push(format!("b[protocol^=m3u8]/{BOTH}"));
         args.add(["-f", &formats.join("/")]);
-        args.add(["-S", &resolution(job.choice.height)]);
+        args.add(["-S", &resolution(job)]);
     } else {
         match job.choice.kind {
             Kind::Video => args.video(job),
-            Kind::Audio => args.audio(job.choice.container, job.format_id.as_deref()),
+            Kind::Audio => args.audio(job),
         }
         args.subtitles(&job.choice.subs);
         // Without the first one, a piece that cannot be fetched is left out, and the file counts as
@@ -203,9 +206,12 @@ impl Args {
 
     fn video(&mut self, job: &DownloadSpec) {
         let (choice, format_id) = (&job.choice, job.format_id.as_deref());
-        let res = resolution(choice.height);
+        let res = resolution(job);
         let any = format!("{}{PAIR}", pairs(choice.height, ""));
         let (formats, sort, merge): (String, _, _) = match choice.container {
+            // The codecs do not matter then, since the file is made anew where it has to be. An MP4
+            // of VP8 cannot be made at all, and an SDR picture was not counted on in `fits_mp4`.
+            _ if job.for_editing => (any, format!("{res},{MP4_ORDER}"), Some("mp4/mkv")),
             Container::Mp4 => (
                 any,
                 format!("{res},{MP4_ORDER}"),
@@ -221,9 +227,11 @@ impl Args {
                 Some("webm/mkv"),
             ),
             // The sound containers belong to `Kind::Audio`; here they ask for nothing special.
-            Container::M4a | Container::Mp3 | Container::Opus | Container::Original => {
-                (any, format!("{res},fps"), None)
-            }
+            Container::M4a
+            | Container::Mp3
+            | Container::Opus
+            | Container::Wav
+            | Container::Original => (any, format!("{res},fps"), None),
         };
         self.add(["-f", &resuming(format_id, &formats)]);
         self.add(["-S", &sort]);
@@ -232,12 +240,14 @@ impl Args {
         }
     }
 
-    fn audio(&mut self, container: Container, format_id: Option<&str>) {
+    fn audio(&mut self, job: &DownloadSpec) {
+        let container = job.choice.container;
         // A site that has the wanted kind of sound gives it, so that nothing is lost by changing it.
         let (format, own) = match container {
             Container::M4a => ("m4a", Some("mp4a")),
             Container::Mp3 => ("mp3", None),
             Container::Opus => ("opus", Some("opus")),
+            Container::Wav => ("wav", None),
             Container::Original | Container::Mp4 | Container::Mkv | Container::Webm => {
                 ("best", None)
             }
@@ -247,9 +257,21 @@ impl Args {
             Some(codec) => format!("ba[acodec^={codec}][protocol!^=rtmp]/{any}"),
             None => any,
         };
-        self.add(["-f", &resuming(format_id, &formats), "-x"]);
-        self.add(["--audio-format", format, "--audio-quality", "0"]);
-        self.add(["--embed-metadata", "--embed-thumbnail"]);
+        self.add(["-f", &resuming(job.format_id.as_deref(), &formats), "-x"]);
+        // Some programs for cutting take an MP3 only if its rate is constant.
+        let is_constant = job.for_editing && container == Container::Mp3;
+        let quality = if is_constant { "320K" } else { "0" };
+        self.add(["--audio-format", format, "--audio-quality", quality]);
+        self.add(["--embed-metadata"]);
+        if container == Container::Wav {
+            // A plain WAV ends at 4 GB. The second one writes the file again with its title.
+            let args = "ExtractAudio+ffmpeg_o:-c:a pcm_s16le -ar 48000 -rf64 auto";
+            self.add(["--postprocessor-args", args]);
+            self.add(["--postprocessor-args", "Metadata+ffmpeg_o:-rf64 auto"]);
+        } else {
+            // A WAV has no place for a picture.
+            self.add(["--embed-thumbnail"]);
+        }
         // Both would hold the full address of the page, which can be signed.
         self.add(["--parse-metadata", ":(?P<meta_purl>)"]);
         self.add(["--parse-metadata", ":(?P<meta_comment>)"]);
@@ -280,8 +302,17 @@ impl Args {
 
 /// `res` is the smaller side in yt-dlp too. It is always named: without it the codec would come
 /// first, and a small H.264 picture would beat a large one.
-fn resolution(height: Option<u32>) -> String {
-    height.map_or_else(|| "res".into(), |height| format!("res:{}", room(height).1))
+///
+/// For editing, a picture in SDR comes before one of the same size in HDR, which would have to be
+/// changed into it.
+fn resolution(job: &DownloadSpec) -> String {
+    let height = job.choice.height;
+    let res = height.map_or_else(|| "res".into(), |height| format!("res:{}", room(height).1));
+    if job.for_editing {
+        res + ",hdr:SDR"
+    } else {
+        res
+    }
 }
 
 /// Asks for the format of the earlier run first. An id that the format language would read as
