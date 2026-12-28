@@ -258,7 +258,9 @@ fn press_escape(starter: HWND) {
     // SAFETY: plain calls.
     unsafe {
         let key = WM_KEYDOWN;
-        if !PeekMessageW(&mut waits, Some(starter), key, key, PM_NOREMOVE).as_bool() {
+        let some = PeekMessageW(&mut waits, Some(starter), key, key, PM_NOREMOVE).as_bool();
+        // The message that ends the app comes whatever was asked for.
+        if !some || waits.message != key {
             let _ = PostMessageW(Some(starter), key, escape, LPARAM(0));
         }
     }

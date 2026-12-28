@@ -1333,6 +1333,11 @@ impl WindowsPlatformInner {
                     }
                     // Blinksave: not while a drag of the app waits for the button or a key.
                     while !crate::input_is_kept_for_drag() && peek_msg(&mut msg, PM_QS_INPUT) {
+                        // Blinksave: it is for the main loop, and would be lost here.
+                        if msg.message == WM_QUIT {
+                            unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                            break;
+                        }
                         process_message(&msg);
                     }
                     // Allow the main loop to process other gpui events before going back into `run_foreground_task`
