@@ -3,11 +3,11 @@
 
 mod check;
 mod pace;
+mod stream;
 mod weigh;
 mod whole;
 pub(crate) mod work_dir;
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -30,7 +30,7 @@ use crate::ytdlp::{
 use check::{BREAKS_OFF, Facts, Promise, UNPLAYABLE, Verdict, judge};
 use pace::Pace;
 use weigh::Weigher;
-use whole::{Bad, Fault, inspect};
+use whole::{Bad, Cuts, Fault, inspect, inspect_unjoined};
 use work_dir::{Finished, KEPT, Placing};
 
 /// How often a run looks whether it has to stop or has ended.
@@ -50,6 +50,11 @@ const AGAIN: [Duration; 3] = [
 const PAGE: &str = "a web page came instead of the video, perhaps the sign-in page of this network";
 /// How yt-dlp says it.
 const NO_SOUND: &str = "unable to obtain file audio codec";
+/// Of an encrypted piece that is not whole.
+const UNLOCKED: &str = "must be padded to 16 byte boundary";
+const KEY: &str = "Incorrect AES key length";
+/// Of an answer without a byte.
+const NOTHING: &str = "Did not get any data blocks";
 /// How long ffprobe may look at a finished file.
 const CHECKING: Duration = Duration::from_secs(60);
 /// How long an antivirus may hold a temporary file. After that the engine tries again.
@@ -285,7 +290,7 @@ struct Heard {
     in_pieces: bool,
     bad: Option<Bad>,
     /// See `inspect`.
-    cut: BTreeMap<String, u64>,
+    cuts: Cuts,
     /// More bytes are needed than the disk has.
     too_large: bool,
     /// On air, which nobody knew.
@@ -366,22 +371,42 @@ impl Run<'_> {
             exact: None,
             in_pieces: false,
             bad: None,
-            cut: BTreeMap::new(),
+            cuts: Cuts::default(),
             too_large: false,
             live: false,
             elsewhere,
         };
         let choice = spec.choice.clone();
         let mut began_anew = false;
-        let mut faults: Vec<Fault> = Vec::new();
+        // Each with the file it was in.
+        let mut faults: Vec<(String, Fault)> = Vec::new();
         loop {
             if choice.kind == Kind::Audio && !spec.live {
                 work_dir::drop_half_converted(&dir, choice.container).map_err(problem)?;
             }
-            work_dir::drop_joined(&dir).map_err(problem)?;
+            work_dir::drop_joined(&dir, &mut heard.cuts).map_err(problem)?;
             heard.file = None;
             heard.errors.clear();
-            let exit = self.fetch(&spec, &mut heard)?;
+            let mut exit = self.fetch(&spec, &mut heard)?;
+            let says = |errors: &[String], what: &str| {
+                let mut errors = errors.iter().filter(|line| line.starts_with("ERROR:"));
+                errors.any(|line| line.contains(what))
+            };
+            if matches!(exit, Exit::Code(code) if code != 0) && !spec.live {
+                if says(&heard.errors, UNLOCKED) {
+                    heard.bad = inspect_unjoined(&dir);
+                } else if says(&heard.errors, NOTHING) {
+                    heard.bad = Some(Bad {
+                        fault: Fault::Empty,
+                        media: String::new(),
+                        files: Vec::new(),
+                        all: false,
+                    });
+                }
+                if heard.bad.is_some() {
+                    exit = Exit::Bad;
+                }
+            }
             let cut = spec.live && work_dir::recording(&dir).is_some();
             let failed = match exit {
                 Exit::Stopped => return Ok(End::Stopped),
@@ -403,13 +428,17 @@ impl Run<'_> {
                     // What is whole stays, also for a later `Retry`.
                     let reason = match bad.fault {
                         Fault::Page => PAGE,
-                        Fault::Cut => BREAKS_OFF,
+                        Fault::Cut | Fault::Rest => BREAKS_OFF,
+                        Fault::Empty => "the server answers with nothing",
                     };
-                    let is_vain = bad.all && faults.contains(&bad.fault);
-                    let Some(wait) = AGAIN.get(faults.len()).filter(|_| !is_vain) else {
+                    let is_same = |(media, _): &&(String, Fault)| *media == bad.media;
+                    let before: Vec<Fault> =
+                        faults.iter().filter(is_same).map(|(_, f)| *f).collect();
+                    let is_vain = bad.all && before.contains(&bad.fault);
+                    let Some(wait) = AGAIN.get(before.len()).filter(|_| !is_vain) else {
                         return Err(Problem::Other(reason.into()));
                     };
-                    faults.push(bad.fault);
+                    faults.push((bad.media, bad.fault));
                     heard.step = None;
                     if self.is_stopped_within(*wait) {
                         return Ok(End::Stopped);
@@ -447,7 +476,8 @@ impl Run<'_> {
                         whole: choice.kind == Kind::Video,
                         converted: heard.step == Some(Step::Converting),
                         in_pieces: heard.in_pieces,
-                        broken: !heard.cut.is_empty(),
+                        broken: heard.cuts.are_broken(),
+                        own_gaps: heard.cuts.are_gaps(),
                     };
                     let height =
                         match self.check(&dir, &name, &promise, spec.live, target.refused)? {
@@ -490,14 +520,16 @@ impl Run<'_> {
                     let is_page = match &failed {
                         // The site was read before, so this is not its page.
                         Err(Problem::Unsupported) => true,
-                        Err(Problem::SiteChanged) => faults.contains(&Fault::Page),
-                        // To a sign-in page that leads to itself.
-                        Err(Problem::Other(why)) => why.contains("redirect loop detected"),
+                        Err(Problem::SiteChanged) => faults.iter().any(|(_, f)| *f == Fault::Page),
+                        // To a sign-in page that leads to itself, or a page for a key.
+                        Err(Problem::Other(why)) => {
+                            why.contains("redirect loop detected") || why.contains(KEY)
+                        }
                         _ => false,
                     };
                     // Now also the first address gives it, and perhaps not for long.
                     if is_page && let Some(wait) = AGAIN.get(faults.len()) {
-                        faults.push(Fault::Page);
+                        faults.push((String::new(), Fault::Page));
                         heard.step = None;
                         if self.is_stopped_within(*wait) {
                             return Ok(End::Stopped);
@@ -505,7 +537,9 @@ impl Run<'_> {
                         continue;
                     }
                     let last = heard.errors.iter().rev().find(|l| l.starts_with("ERROR:"));
-                    let after = last.filter(|line| line.starts_with("ERROR: Postprocessing:"));
+                    let after = last.filter(|line| {
+                        line.starts_with("ERROR: Postprocessing:") || line.contains(UNLOCKED)
+                    });
                     match (failed, after) {
                         _ if is_page => Err(Problem::Other(PAGE.into())),
                         (Err(Problem::Other(_)), Some(line))
@@ -632,7 +666,7 @@ impl Run<'_> {
                 let (done, total) = heard.weigher.take(&progress);
                 let speed = (heard.pace).take(&progress.part, progress.speed, Instant::now());
                 if progress.finished && !spec.live {
-                    heard.bad = inspect(&spec.work_dir, &progress.part, &mut heard.cut);
+                    heard.bad = inspect(&spec.work_dir, &progress.part, &mut heard.cuts);
                     if heard.bad.is_some() {
                         return;
                     }
@@ -713,7 +747,7 @@ impl Run<'_> {
                     let (exit, packets, _) = self.ask(&question, &file, dir, limit);
                     match exit {
                         Ok(Exit::Stopped) => return Ok(Checked::Stopped),
-                        Ok(Exit::Code(0)) => reach = facts.reach(&packets),
+                        Ok(Exit::Code(0)) => reach = facts.reach(&packets, start == 0.0),
                         _ => {}
                     }
                     // One of the streams ends before. Where, only the whole file tells.
@@ -818,6 +852,7 @@ impl Run<'_> {
                     converted: true,
                     in_pieces: false,
                     broken: false,
+                    own_gaps: false,
                 };
                 // What was recorded cannot be fetched again, so it is kept as it is.
                 let height = match self.check(dir, KEPT, &promise, true, None)? {
