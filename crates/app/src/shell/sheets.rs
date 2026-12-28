@@ -7,9 +7,9 @@ use blinksave_engine::{
     settings::AT_ONCE,
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, ObjectFit,
+    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _,
     ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, rgb,
+    Window, div, rgb,
 };
 use gpui_component::input::Input;
 
@@ -19,6 +19,7 @@ use super::{
     dialog::Question,
     menu::{Entry, Menu},
     parts::{bar_beside, heading, tip},
+    picture::Frame,
     toast::Action,
 };
 use crate::{
@@ -42,12 +43,9 @@ impl Shell {
                         cx.listener(move |this, _, _, cx| this.remove(id, &title, cx))
                     });
                 let about: SharedString = state_name(&job.state).into();
-                self.row(
-                    job.thumb.clone(),
-                    title,
-                    about,
-                    Some(remove.into_any_element()),
-                )
+                let picture =
+                    self.picture(job.thumb.as_deref(), "film-strip", Frame::LARGE, window, cx);
+                self.row(picture, title, about, Some(remove.into_any_element()))
             })
             .collect();
         let list = self.scrolling("downloads-list", window, cx, |d| d.children(rows));
@@ -75,7 +73,14 @@ impl Shell {
             .rev()
             .map(|entry| {
                 let (title, site) = (entry.title.clone().into(), entry.site.clone().into());
-                self.row(entry.thumbnail.clone(), title, site, None)
+                let picture = self.picture(
+                    entry.thumbnail.as_deref(),
+                    "film-strip",
+                    Frame::LARGE,
+                    window,
+                    cx,
+                );
+                self.row(picture, title, site, None)
             })
             .collect();
         let list = self.scrolling("history-list", window, cx, |d| d.children(rows));
@@ -84,7 +89,7 @@ impl Shell {
 
     fn row(
         &self,
-        picture: Option<std::path::PathBuf>,
+        picture: Div,
         title: SharedString,
         about: SharedString,
         end: Option<AnyElement>,
@@ -96,20 +101,7 @@ impl Shell {
             .gap(px(14.))
             .flex()
             .items_center()
-            .child(
-                div()
-                    .w(px(114.))
-                    .h(px(64.))
-                    .flex_none()
-                    .rounded(px(8.))
-                    .bg(rgb(p.row_hovered()))
-                    .children(picture.map(|file| {
-                        img(file)
-                            .size_full()
-                            .rounded(px(8.))
-                            .object_fit(ObjectFit::Cover)
-                    })),
-            )
+            .child(picture)
             .child(
                 div()
                     .flex_1()
