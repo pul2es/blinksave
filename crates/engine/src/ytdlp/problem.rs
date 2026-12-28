@@ -6,6 +6,7 @@ use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 
 use super::output::marked;
+use super::shorten;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Problem {
@@ -256,7 +257,7 @@ fn last_words(stderr: &[String]) -> String {
     let is_message =
         |line: &&str| !line.is_empty() && !line.starts_with("WARNING:") && marked(line).is_none();
     let last = || lines().find(is_message);
-    scrub(error.or_else(last).unwrap_or_default().trim())
+    shorten(scrub(error.or_else(last).unwrap_or_default().trim()))
 }
 
 /// Makes a message fit to show and to store: user folders become `%USERPROFILE%`, and addresses

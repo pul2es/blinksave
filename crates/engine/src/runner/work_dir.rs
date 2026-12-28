@@ -22,6 +22,8 @@ use crate::ytdlp::{Choice, Container};
 const MEDIA: &str = "media.";
 /// What ffmpeg makes of a recording.
 pub(super) const KEPT: &str = "kept.mkv";
+/// For the temporary files of the programs. yt-dlp puts a copy of all cookies there.
+const TEMP: &str = "tmp";
 const FINISHED: &str = "finished.json";
 
 /// Endings of files that stand beside the media and are not media.
@@ -81,6 +83,25 @@ impl Finished {
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         write_atomic(&dir.join(FINISHED), &serde_json::to_vec(self)?)
     }
+}
+
+/// Makes an empty folder for temporary files.
+pub(super) fn make_temp(dir: &Path) -> io::Result<PathBuf> {
+    drop_temp(dir)?;
+    let temp = dir.join(TEMP);
+    fs::create_dir_all(&temp)?;
+    Ok(temp)
+}
+
+/// Deletes the temporary files, and the work folder too if it is empty then.
+pub(crate) fn drop_temp(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir.join(TEMP)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // Fails if something is in it.
+    let _ = fs::remove_dir(dir);
+    Ok(())
 }
 
 /// Makes the folder. `fresh` empties it: what is there belongs to a choice that no longer holds.

@@ -3,9 +3,10 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
@@ -21,6 +22,7 @@ use windows::Win32::System::JobObjects::{
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
     TerminateJobObject,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, OpenProcess, OpenThread,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -47,10 +49,12 @@ pub struct Child {
 }
 
 impl Child {
-    /// `lines` is called from two threads, one for each pipe.
+    /// `lines` is called from two threads, one for each pipe. `temp` is the folder for temporary
+    /// files; without one it is the user's.
     pub fn start(
         exe: &Path,
         args: &[OsString],
+        temp: Option<&Path>,
         lines: impl Fn(Line) + Send + Sync + 'static,
     ) -> io::Result<Child> {
         if !exe.is_absolute() {
@@ -61,9 +65,21 @@ impl Child {
             ));
         }
         let job = Job::new()?;
+        let system = system_folder()?;
+        let mut command = Command::new(exe);
+        if let Some(temp) = temp {
+            // Python looks at `TMPDIR` first.
+            for name in ["TMPDIR", "TEMP", "TMP"] {
+                command.env(name, temp);
+            }
+        }
         // Suspended, so that it cannot start a child of its own before it is in the job.
-        let mut child = Command::new(exe)
+        let mut child = command
             .args(args)
+            // Windows looks for a bare name in both. yt-dlp asks for helpers such as rtmpdump, and
+            // would find a program that lies there by chance or by intent.
+            .env("PATH", &system)
+            .current_dir(&system)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -284,6 +300,17 @@ fn resume(process: u32) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other("the new process has no thread"))
+    }
+}
+
+/// Usually "C:\Windows\System32".
+fn system_folder() -> io::Result<PathBuf> {
+    let mut path = [0; 260];
+    // SAFETY: the call writes no more than the slice holds.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    match path.get(..length) {
+        Some(path) if length > 0 => Ok(OsString::from_wide(path).into()),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 

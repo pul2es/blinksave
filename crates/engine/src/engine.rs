@@ -26,7 +26,7 @@ use crate::history::{History, HistoryEntry};
 use crate::net::Net;
 use crate::paths::Paths;
 use crate::queue::{Job, JobId, Opened, Queue, State};
-use crate::runner::{News, Stop};
+use crate::runner::{News, Stop, work_dir};
 use crate::settings::SettingsFile;
 use crate::store::Recovered;
 use crate::thumbs::Thumbs;
@@ -230,6 +230,8 @@ struct Core {
     /// Saved, but their work folders stay until the queue on the disk says so too. Until then only
     /// the folder knows that the file is in its place.
     placed: Vec<JobId>,
+    /// Their temporary files could not be deleted yet. A copy of all cookies can be among them.
+    temps: HashSet<JobId>,
     /// Since when a state file cannot be written, and whether the user knows.
     unwritten: Option<(Instant, bool)>,
     /// `CheckTools` or `RepairTools` is at work.
@@ -306,6 +308,7 @@ impl Core {
             nothing_newer: None,
             got_through: None,
             placed: Vec::new(),
+            temps: HashSet::new(),
             unwritten: None,
             tools_busy: Arc::default(),
             saved: 0,
@@ -340,20 +343,23 @@ impl Core {
         }
     }
 
-    /// Deletes work folders of jobs that are gone or saved, but only if the whole list is known.
-    fn sweep(&self, opened: Opened) {
+    /// Deletes the temporary files of programs that ended together with the app. Also deletes the
+    /// work folders of jobs that are gone or saved, but only if the whole list is known.
+    fn sweep(&mut self, opened: Opened) {
+        let folders = fs::read_dir(&self.jobs_dir).into_iter().flatten().flatten();
+        let id = |folder: fs::DirEntry| folder.file_name().to_str()?.parse().ok().map(JobId);
+        let ids: Vec<JobId> = folders.filter_map(id).collect();
+        self.temps.extend(&ids);
+        self.drop_temps();
         if !opened.is_fine() || self.queue.has_unread() {
             return;
         }
-        let folders = fs::read_dir(&self.jobs_dir).into_iter().flatten().flatten();
-        for folder in folders {
-            let name = folder.file_name();
-            let id = name.to_str().and_then(|name| name.parse().ok()).map(JobId);
+        for id in ids {
             let is_over = |id: &JobId| {
                 let job = self.queue.get(*id);
                 job.is_none_or(|job| matches!(job.state, State::Saved(_)))
             };
-            if let Some(id) = id.filter(is_over) {
+            if is_over(&id) {
                 self.discard(id);
             }
         }
@@ -425,6 +431,15 @@ impl Core {
         self.outbox.flush(&self.queue, &self.history);
     }
 
+    fn drop_temps(&mut self) {
+        let mut temps = std::mem::take(&mut self.temps);
+        temps.retain(|id| {
+            // A run deletes what is there before it begins, and what it made at its end.
+            !self.runs.contains_key(id) && work_dir::drop_temp(&self.work_dir(*id)).is_err()
+        });
+        self.temps = temps;
+    }
+
     fn discard_placed(&mut self) {
         if !self.unsaved && self.queue.is_written() {
             for id in std::mem::take(&mut self.placed) {
@@ -453,6 +468,7 @@ impl Core {
 
     /// Writes progress and what could not be written, and reads files that were held.
     fn tick(&mut self) {
+        self.drop_temps();
         self.queue.save_if_due();
         self.history.save_if_due();
         self.settings.save_if_due();

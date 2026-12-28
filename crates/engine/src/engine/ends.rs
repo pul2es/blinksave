@@ -9,7 +9,7 @@ use crate::api::{Note, Update};
 use crate::firefox;
 use crate::history::HistoryEntry;
 use crate::queue::{Job, JobId, SavedFile, State, Step};
-use crate::runner::{End, News};
+use crate::runner::{End, News, work_dir};
 use crate::settings::FirefoxMode;
 use crate::tools::{Channel, CheckResult, Why};
 use crate::ytdlp::{Barrier, Media, Problem, SignIn, ToolSet};
@@ -57,11 +57,17 @@ impl Core {
                     job.speed = None;
                 }
             }),
-            News::Live => self.change(id, |job| {
-                job.media.get_or_insert_default().live = true;
-                job.format_id = None;
-                (job.done, job.total, job.speed) = (0, None, None);
-            }),
+            News::Live => {
+                if let Some(run) = self.runs.get_mut(&id) {
+                    run.sign_in = SignIn::None;
+                    run.gentle = false;
+                }
+                self.change(id, |job| {
+                    job.media.get_or_insert_default().live = true;
+                    job.format_id = None;
+                    (job.done, job.total, job.speed) = (0, None, None);
+                });
+            }
             News::Ended(end) => self.ended(id, end),
         }
     }
@@ -89,6 +95,9 @@ impl Core {
         let Some(run) = self.runs.remove(&id) else {
             return;
         };
+        if work_dir::drop_temp(&self.work_dir(id)).is_err() {
+            self.temps.insert(id);
+        }
         match end {
             End::Stopped => self.change(id, |job| match run.after {
                 Some(After::Pause) => job.state = State::Paused,

@@ -36,12 +36,28 @@ const COPY_END: &str = ".part";
 /// One write to a slow disk must not take long, since a stop waits for it.
 const PIECE: usize = 1024 * 1024;
 
+pub(crate) const NOT_MEDIA: &str = "the site gave a file that is neither video nor sound";
+/// Endings of video and sound, and of subtitles.
+const MEDIA: [&str; 40] = [
+    "3g2", "3gp", "aac", "ac3", "aif", "aiff", "alac", "avi", "divx", "eac3", "f4a", "f4v", "flac",
+    "flv", "m2ts", "m4a", "m4b", "m4v", "mk3d", "mka", "mkv", "mov", "mp2", "mp3", "mp4", "mpeg",
+    "mpg", "mts", "oga", "ogg", "ogv", "opus", "spx", "srt", "ts", "wav", "weba", "webm", "wma",
+    "wmv",
+];
+
+/// Whether a file with this name plays, and does nothing else when it is opened. The site chooses
+/// the ending, so nothing else is saved, and the window asks this before it opens a file.
+pub fn is_media_ending(path: &Path) -> bool {
+    let ending = path.extension().and_then(|ending| ending.to_str());
+    ending.is_some_and(|ending| MEDIA.iter().any(|media| media.eq_ignore_ascii_case(ending)))
+}
+
 /// Is told what the video is moved from and to, before each attempt.
 pub(crate) type Before<'a> = &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>;
 
 /// Moves a video and its subtitles (language and file) to `folder`, as "title [id].mp4" and
 /// "title [id].en.srt". All get the same " (2)" if one of the names is taken. Either all are
-/// moved or none.
+/// moved or none. A file that is not media is refused, see `is_media_ending`.
 pub fn place(
     file: &Path,
     subs: &[(String, PathBuf)],
@@ -63,6 +79,10 @@ pub(crate) fn place_unless(
     id: &str,
     before: Before,
 ) -> io::Result<PathBuf> {
+    let mut all = subs.iter().map(|(_, path)| path.as_path()).chain([file]);
+    if !all.all(is_media_ending) {
+        return Err(io::Error::other(NOT_MEDIA));
+    }
     fs::create_dir_all(folder)?;
     let ending = |path: &Path| {
         let ending = path.extension().map(|kind| clean(&kind.to_string_lossy()));
