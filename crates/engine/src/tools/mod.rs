@@ -20,6 +20,7 @@ use async_channel::Sender;
 use serde::{Deserialize, Serialize};
 
 use crate::net::{Net, NetError};
+use crate::store::Recovered;
 use crate::ytdlp::ToolSet;
 use active::Active;
 use install::Place;
@@ -65,12 +66,6 @@ impl Tool {
             Tool::Ffmpeg => &["ffmpeg.exe", "ffprobe.exe"],
             Tool::Deno => &["deno.exe"],
         }
-    }
-
-    fn is_whole(self, folder: &Path) -> bool {
-        self.programs()
-            .iter()
-            .all(|program| folder.join(program).is_file())
     }
 }
 
@@ -158,13 +153,34 @@ enum Trouble {
     Bad(String),
 }
 
+/// How long to wait for things on this computer. Tests take short times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// For another program to let go of `active.json`.
+    pub held: Duration,
+    /// Before a new version that did not start is started once more.
+    pub second_start: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            held: Duration::from_secs(2),
+            second_start: Duration::from_secs(5),
+        }
+    }
+}
+
 pub struct Tools {
     dir: PathBuf,
+    limits: Limits,
     net: Arc<Net>,
     sources: Sources,
     events: Sender<ToolEvent>,
-    /// Held during a check, so that there is one at a time.
+    /// Held during a check, so that there is one at a time. Only a check writes `active.json`, so
+    /// the writes are in order too.
     checking: Mutex<()>,
+    /// Never held while a file is written, because `lease` and `status` need it at once.
     state: Mutex<State>,
     bell: Arc<Bell>,
     stop: AtomicBool,
@@ -172,11 +188,17 @@ pub struct Tools {
 
 struct State {
     active: Active,
+    /// Another program held `active.json` when it was read, so it may be newer than `active`.
+    unread: bool,
+    /// What keeps all three from being looked at.
+    problem: Option<String>,
     channel: Channel,
     automatic: bool,
     lent: Vec<Weak<Lent>>,
     now: Vec<Now>,
     failures: Failures,
+    /// Somebody asked for a check while one was running, so no pause follows it.
+    hurry: bool,
 }
 
 /// What is true of a tool until the app closes.
@@ -184,8 +206,13 @@ struct Now {
     tool: Tool,
     busy: Option<Busy>,
     problem: Option<String>,
-    /// The last check failed, or another channel was chosen since.
+    /// To be looked at again soon: the last check failed, another channel was chosen, or the active
+    /// version lost a file.
     again: bool,
+    /// The last check failed.
+    failed: bool,
+    /// Whether the active version was whole when it was last looked at.
+    whole: bool,
 }
 
 impl State {
@@ -193,10 +220,32 @@ impl State {
         self.now.iter_mut().find(|now| now.tool == tool)
     }
 
+    /// Looks at the files of all three. Returns whether an active version had to be given up.
+    fn look_over(&mut self, dir: &Path) -> bool {
+        let mut any_lost = false;
+        for now in &mut self.now {
+            let version = self.active.of_mut(now.tool);
+            let before = version.active.clone();
+            now.whole = version.mend(now.tool, dir);
+            if before.is_some() && version.active != before {
+                now.again = true;
+                any_lost = true;
+            }
+        }
+        any_lost
+    }
+
+    /// The folder of the active version, if it was whole when it was last looked at.
+    fn folder(&self, tool: Tool, dir: &Path) -> Option<PathBuf> {
+        self.now.iter().find(|now| now.tool == tool && now.whole)?;
+        let name = self.active.of(tool).active.as_ref()?;
+        Some(dir.join(tool.folder()).join(name))
+    }
+
     fn looks(&self, dir: &Path) -> Vec<(Tool, Look)> {
         let look = |now: &Now| {
             let version = self.active.of(now.tool);
-            let folder = version.folder(now.tool, dir);
+            let folder = self.folder(now.tool, dir);
             let look = Look {
                 missing: folder.is_none(),
                 again: now.again,
@@ -208,6 +257,24 @@ impl State {
             (now.tool, look)
         };
         self.now.iter().map(look).collect()
+    }
+
+    /// Ends a pause, and the one that the running check may bring.
+    fn no_pause(&mut self) {
+        self.failures.clear();
+        self.hurry = true;
+    }
+
+    fn note_failure(&mut self, why: Why) {
+        if self.hurry {
+            self.failures.clear();
+        } else {
+            self.failures.add(why, SystemTime::now());
+        }
+    }
+
+    fn is_any_missing(&self) -> bool {
+        self.now.iter().any(|now| !now.whole)
     }
 
     fn folders(&self) -> [Option<String>; 3] {
@@ -224,22 +291,40 @@ impl Tools {
         sources: Sources,
         events: Sender<ToolEvent>,
     ) -> Arc<Tools> {
+        Tools::open_with(dir, net, sources, events, Limits::default())
+    }
+
+    pub fn open_with(
+        dir: PathBuf,
+        net: Arc<Net>,
+        sources: Sources,
+        events: Sender<ToolEvent>,
+        limits: Limits,
+    ) -> Arc<Tools> {
         let idle = |tool| Now {
             tool,
             busy: None,
             problem: None,
             again: false,
+            failed: false,
+            whole: false,
         };
-        let state = State {
-            active: Active::load(&dir),
+        let (active, recovered) = Active::read(&dir, limits.held);
+        let mut state = State {
+            active: active.unwrap_or_default(),
+            unread: recovered == Recovered::Unreadable,
+            problem: None,
             channel: Channel::default(),
             automatic: true,
             lent: Vec::new(),
             now: Tool::ALL.map(idle).into(),
             failures: Failures::default(),
+            hurry: false,
         };
+        state.look_over(&dir);
         Arc::new(Tools {
             dir,
+            limits,
             net,
             sources,
             events,
@@ -261,31 +346,39 @@ impl Tools {
         Ok(())
     }
 
-    /// Ends the thread and what it does. From here on nothing is installed and `active.json` is
-    /// not written.
+    /// Ends the thread and what it does, without waiting for it. From here on no event comes,
+    /// nothing is installed, and no write of `active.json` begins.
     pub fn close(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.bell.close();
-        // A write that has begun is waited for.
+        // An event that is being sent right now is waited for.
         drop(self.state());
+    }
+
+    /// Ends the wait after a failed check, for a link that waits for the tools or a click on
+    /// `Retry`. It returns at once; the thread of `keep_current` does the work. If nothing is
+    /// missing or due, nothing happens.
+    pub fn try_now(&self) {
+        self.state().no_pause();
+        self.bell.settings();
     }
 
     /// The programs for a job, or None until all three are there.
     pub fn lease(&self) -> Option<Lease> {
-        let lease = self.lend();
-        if lease.is_none() {
-            // A tool can vanish between two checks, for example into an antivirus.
+        let mut state = self.state();
+        // Something can vanish between two checks, for example into an antivirus.
+        let lost = state.look_over(&self.dir);
+        let lease = self.lend(&mut state);
+        if lost || lease.is_none() {
             self.bell.settings();
         }
         lease
     }
 
-    fn lend(&self) -> Option<Lease> {
-        let mut state = self.state();
-        let mut folder = |tool: Tool| {
-            let version = state.active.of_mut(tool);
-            version.mend(tool, &self.dir);
-            Some((version.folder(tool, &self.dir)?, version.active.clone()?))
+    fn lend(&self, state: &mut State) -> Option<Lease> {
+        let folder = |tool: Tool| {
+            let name = state.active.of(tool).active.clone()?;
+            Some((state.folder(tool, &self.dir)?, name))
         };
         let (ytdlp, ytdlp_name) = folder(Tool::YtDlp)?;
         let (ffmpeg, ffmpeg_name) = folder(Tool::Ffmpeg)?;
@@ -312,6 +405,9 @@ impl Tools {
         // Taken before the wait: what another check installs meanwhile is new to this caller.
         let before = self.state().folders();
         let _one = lock(&self.checking);
+        if let Err(problem) = self.begin(why) {
+            return CheckResult::Failed(problem);
+        }
         let mut failed = None;
         for tool in Tool::ALL {
             // Asked again for each tool, because the ones before it can take minutes.
@@ -329,7 +425,7 @@ impl Tools {
         }
         self.finish(why);
         let state = self.state();
-        let usable = !is_any_missing(&state.looks(&self.dir));
+        let usable = !state.is_any_missing();
         // If the jobs can go on, an update counts more than a tool that failed. `status` tells
         // about that one.
         if usable && state.folders() != before {
@@ -343,6 +439,9 @@ impl Tools {
     /// use until their successors work.
     pub fn repair(&self) -> CheckResult {
         let _one = lock(&self.checking);
+        if let Err(problem) = self.begin(Why::Asked) {
+            return CheckResult::Failed(problem);
+        }
         let mut failed = None;
         for tool in Tool::ALL {
             self.state().active.of_mut(tool).bad.clear();
@@ -360,6 +459,8 @@ impl Tools {
         let mut state = self.state();
         if state.channel != channel {
             state.channel = channel;
+            // Someone who chooses does not want to wait for the end of a pause.
+            state.no_pause();
             if let Some(now) = state.now(Tool::YtDlp) {
                 now.again = true;
             }
@@ -374,20 +475,19 @@ impl Tools {
     }
 
     pub fn status(&self) -> Vec<ToolStatus> {
-        self.status_of(&self.state())
+        Tools::status_of(&self.state())
     }
 
-    fn status_of(&self, state: &State) -> Vec<ToolStatus> {
+    fn status_of(state: &State) -> Vec<ToolStatus> {
         let status = |now: &Now| {
             let version = state.active.of(now.tool);
-            let there = version.folder(now.tool, &self.dir).is_some();
-            let name = version.active.as_deref().filter(|_| there);
+            let name = version.active.as_deref().filter(|_| now.whole);
             ToolStatus {
                 tool: now.tool,
                 version: name.map(|name| install::version_of(name).into()),
                 checked: version.checked(),
                 busy: now.busy,
-                problem: now.problem.clone(),
+                problem: now.problem.clone().or_else(|| state.problem.clone()),
             }
         };
         state.now.iter().map(status).collect()
@@ -401,37 +501,92 @@ impl Tools {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// Changes what is shown of a tool, and tells it.
-    fn show(&self, tool: Tool, change: impl FnOnce(&mut Now)) {
+    /// Changes what `status` shows, and tells it.
+    fn show(&self, change: impl FnOnce(&mut State)) {
         let mut state = self.state();
-        if let Some(now) = state.now(tool) {
-            change(now);
-        }
-        let status = self.status_of(&state);
-        // Fails only when nobody listens any more.
-        let _ = self.events.try_send(ToolEvent::Status(status));
+        change(&mut state);
+        let status = Tools::status_of(&state);
+        self.tell(&state, ToolEvent::Status(status));
     }
 
-    fn save(&self, state: &State) -> io::Result<()> {
+    /// Asks for the locked state, so that nothing comes after `close` has returned.
+    fn tell(&self, _locked: &MutexGuard<State>, event: ToolEvent) {
+        if !self.is_closed() {
+            // Fails only when nobody listens any more.
+            let _ = self.events.try_send(event);
+        }
+    }
+
+    /// Only during a check, and without the lock of the state.
+    fn save(&self, active: &Active) -> io::Result<()> {
         if self.is_closed() {
             return Err(io::Error::other("the app is closing"));
         }
-        state.active.save(&self.dir)
+        active.write(&self.dir, self.limits.held)
+    }
+
+    /// The start of every check. The error is a whole sentence; then nothing may be changed.
+    fn begin(&self, why: Why) -> Result<(), String> {
+        let couldnt = |reason: &str| format!("Couldn't update the tools: {reason}");
+        if self.is_closed() {
+            return Err(couldnt(&NetError::Stopped.to_string()));
+        }
+        let unread = {
+            let mut state = self.state();
+            state.hurry = false;
+            state.unread
+        };
+        let problem = (unread && !self.read_again())
+            .then(|| couldnt("another program holds the file active.json"));
+        if let Some(problem) = problem {
+            self.show(|state| {
+                state.problem = Some(problem.clone());
+                state.note_failure(why);
+            });
+            self.bell.settings();
+            return Err(problem);
+        }
+        let mut state = self.state();
+        state.problem = None;
+        state.look_over(&self.dir);
+        Ok(())
+    }
+
+    /// Gets what another program kept from being read at the start. Returns whether `active.json`
+    /// may be written now.
+    fn read_again(&self) -> bool {
+        let (mut active, mut recovered) = Active::read(&self.dir, self.limits.held);
+        if recovered == Recovered::Unreadable {
+            if Active::move_unreadable(&self.dir).is_err() {
+                return false;
+            }
+            // It may have been let go of just now, and then it was not moved.
+            (active, recovered) = Active::read(&self.dir, Duration::ZERO);
+            if recovered == Recovered::Unreadable {
+                return false;
+            }
+        }
+        let mut state = self.state();
+        if let Some(active) = active {
+            state.active = active;
+        }
+        state.unread = false;
+        true
     }
 
     /// Brings one tool to the newest version. The error is a whole sentence.
     fn renew(&self, tool: Tool, anew: bool) -> Result<(), String> {
-        let missing = {
+        let (missing, channel) = {
             let state = self.state();
-            state.active.of(tool).folder(tool, &self.dir).is_none()
+            (state.folder(tool, &self.dir).is_none(), state.channel)
         };
         // The same name can hold another archive a moment later, when ffmpeg is built, and a
         // download that went on from an old part can be damaged. Both are cured by a new try.
-        let done = match self.try_renew(tool, anew) {
-            Err(Trouble::Mismatch) => self.try_renew(tool, anew),
+        let done = match self.try_renew(tool, channel, anew) {
+            Err(Trouble::Mismatch) => self.try_renew(tool, channel, anew),
             done => done,
         };
-        let (problem, again) = match done {
+        let (problem, failed) = match done {
             Ok(()) => (None, false),
             Err(Trouble::Bad(reason)) => (Some(reason), false),
             Err(Trouble::Later(reason)) => (Some(reason), true),
@@ -442,30 +597,40 @@ impl Tools {
         };
         let verb = if missing { "get" } else { "update" };
         let problem = problem.map(|reason| format!("Couldn't {verb} {}: {reason}", tool.name()));
-        if !again {
-            let mut state = self.state();
-            state.active.of_mut(tool).set_checked(SystemTime::now());
+        if !failed {
+            let active = {
+                let mut state = self.state();
+                state.active.of_mut(tool).set_checked(SystemTime::now());
+                state.active.clone()
+            };
             // Without the time on disk the next start only checks once more.
-            let _ = self.save(&state);
+            let _ = self.save(&active);
         }
-        self.show(tool, |now| {
-            now.busy = None;
-            now.again = again;
-            now.problem.clone_from(&problem);
+        self.show(|state| {
+            // Another channel may have been chosen while this one was asked.
+            let other = tool == Tool::YtDlp && state.channel != channel;
+            if let Some(now) = state.now(tool) {
+                now.busy = None;
+                now.failed = failed;
+                now.again = failed || other;
+                now.problem.clone_from(&problem);
+            }
         });
         problem.map_or(Ok(()), Err)
     }
 
-    fn try_renew(&self, tool: Tool, anew: bool) -> Result<(), Trouble> {
+    fn try_renew(&self, tool: Tool, channel: Channel, anew: bool) -> Result<(), Trouble> {
         if self.is_closed() {
             return Err(NetError::Stopped.into());
         }
-        let channel = self.state().channel;
         let mut release = Release::latest(&self.net, &self.sources, tool, channel)?;
         let folder = self.dir.join(tool.folder());
         if !anew {
-            let version = self.state().active.of(tool).clone();
-            let present = version.folder(tool, &self.dir).and(version.active);
+            let (present, version) = {
+                let state = self.state();
+                (state.folder(tool, &self.dir), state.active.of(tool).clone())
+            };
+            let present = present.and(version.active);
             if present.is_some_and(|name| install::version_of(&name) == release.version) {
                 return Ok(());
             }
@@ -476,7 +641,7 @@ impl Tools {
                 )));
             }
             // Left from before, as when the user goes back to the stable channel.
-            if tool.is_whole(&folder.join(&release.version)) {
+            if install::is_whole(tool, &folder.join(&release.version)) {
                 return self.switch(tool, release.version, None);
             }
         }
@@ -487,6 +652,7 @@ impl Tools {
             tool,
             folder: &folder,
             stop: &self.stop,
+            second_start: self.limits.second_start,
         };
         let mut told: Option<Instant> = None;
         let seen = |done, total: Option<u64>| {
@@ -498,7 +664,11 @@ impl Tools {
                 } else {
                     Busy::Fetching { done, total }
                 };
-                self.show(tool, |now| now.busy = Some(busy));
+                self.show(|state| {
+                    if let Some(now) = state.now(tool) {
+                        now.busy = Some(busy);
+                    }
+                });
             }
         };
         match place.install(&release, &sha256, seen) {
@@ -517,24 +687,29 @@ impl Tools {
     /// Makes a version the active one. `doubt` is given when the present one may be broken: then
     /// it becomes the last good one only if it still starts.
     fn switch(&self, tool: Tool, name: String, doubt: Option<&Place>) -> Result<(), Trouble> {
-        let version = self.state().active.of(tool).clone();
-        let present = version.folder(tool, &self.dir);
+        let present = self.state().folder(tool, &self.dir);
         let works =
             present.is_some_and(|folder| doubt.is_none_or(|place| place.starts(&folder).is_ok()));
+        let change = |active: &mut Active| {
+            let version = active.of_mut(tool);
+            let old = version.active.replace(name.clone());
+            if works {
+                version.good = old;
+            }
+        };
+
+        // On the disk first, so that what is lent is never newer than the file.
+        let mut active = self.state().active.clone();
+        change(&mut active);
+        self.save(&active)?;
 
         let mut state = self.state();
-        let before = state.active.clone();
-        let version = state.active.of_mut(tool);
-        let old = version.active.replace(name);
-        if works {
-            version.good = old;
+        change(&mut state.active);
+        if let Some(now) = state.now(tool) {
+            now.whole = true;
         }
-        if let Err(error) = self.save(&state) {
-            state.active = before;
-            return Err(error.into());
-        }
-        if !is_any_missing(&state.looks(&self.dir)) {
-            let _ = self.events.try_send(ToolEvent::NewSet);
+        if !state.is_any_missing() {
+            self.tell(&state, ToolEvent::NewSet);
         }
         Ok(())
     }
@@ -544,34 +719,36 @@ impl Tools {
         if self.is_closed() {
             return;
         }
-        let mut state = self.state();
-        state.lent.retain(|lent| lent.strong_count() > 0);
-        let lent: Vec<_> = state.lent.iter().filter_map(Weak::upgrade).collect();
-        for tool in Tool::ALL {
-            let version = state.active.of(tool);
-            let lent = lent.iter().flat_map(|lent| &lent.folders);
-            let used: Vec<&str> = lent
-                .filter(|(other, _)| *other == tool)
-                .map(|(_, name)| name)
-                .chain(&version.active)
-                .chain(&version.good)
-                .map(String::as_str)
-                .collect();
-            install::set_aside(&self.dir.join(tool.folder()), &used);
-        }
-        let automatic = state.automatic;
-        let looks = state.looks(&self.dir);
-        let failed = |(_, look): &(Tool, Look)| look.missing || (look.again && automatic);
-        if looks.iter().any(failed) {
-            state.failures.add(why, SystemTime::now());
-        } else {
-            state.failures.clear();
-        }
-        drop(state);
+        let used = {
+            let mut state = self.state();
+            state.lent.retain(|lent| lent.strong_count() > 0);
+            let lent: Vec<_> = state.lent.iter().filter_map(Weak::upgrade).collect();
+            let used = |tool: Tool| -> Vec<String> {
+                let version = state.active.of(tool);
+                let lent = lent.iter().flat_map(|lent| &lent.folders);
+                lent.filter(|(other, _)| *other == tool)
+                    .map(|(_, name)| name)
+                    .chain(&version.active)
+                    .chain(&version.good)
+                    .cloned()
+                    .collect()
+            };
+            let used = Tool::ALL.map(|tool| (tool, used(tool)));
+
+            let automatic = state.automatic;
+            let failed = |now: &Now| !now.whole || (now.failed && automatic);
+            if state.now.iter().any(failed) {
+                state.note_failure(why);
+            } else {
+                state.failures.clear();
+            }
+            used
+        };
         self.bell.settings();
-        // Without the lock, because removing takes time and a job may want its lease.
-        for tool in Tool::ALL {
-            install::sweep(&self.dir.join(tool.folder()));
+        // Without the lock, because this takes time and a job may want its lease. Such a lease
+        // gives the active version, which is among those that stay.
+        for (tool, used) in used {
+            install::tidy(&self.dir.join(tool.folder()), &used);
         }
     }
 
@@ -603,10 +780,14 @@ fn run(tools: &Weak<Tools>, bell: &Arc<Bell>) {
     let _watch = NetworkWatch::start(bell.clone());
     let mut why = Why::Start;
     loop {
-        match tools.upgrade() {
-            Some(tools) => tools.check(why),
-            None => return,
+        let Some(open) = tools.upgrade() else {
+            return;
         };
+        open.check(why);
+        if open.is_closed() {
+            return;
+        }
+        drop(open);
         why = Why::Timer;
         loop {
             let Some(next) = tools.upgrade().map(|tools| tools.next_check()) else {
@@ -625,10 +806,6 @@ fn run(tools: &Weak<Tools>, bell: &Arc<Bell>) {
             }
         }
     }
-}
-
-fn is_any_missing(looks: &[(Tool, Look)]) -> bool {
-    looks.iter().any(|(_, look)| look.missing)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
