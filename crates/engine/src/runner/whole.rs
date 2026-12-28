@@ -2,11 +2,12 @@
 //! is done before anything is joined, since a joined file hides it, and then only the bad pieces
 //! have to be fetched again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use super::stream::{self, PACKET, ends_early, is_stream};
 use super::work_dir::{PIECE, files, size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,73 +15,235 @@ pub(super) enum Fault {
     /// A network that asks for a sign-in answers everything with a page of its own.
     Page,
     Cut,
+    Empty,
+    /// A few bytes too many after the pieces, which nothing can be joined to. They are cut off.
+    Rest,
 }
 
 /// What has to be fetched again.
 pub(super) struct Bad {
     pub fault: Fault,
+    /// The file it belongs to. Picture and sound can be two.
+    pub media: String,
     /// To be deleted.
     pub files: Vec<PathBuf>,
     /// The file as a whole is meant, not some of its pieces.
     pub all: bool,
 }
 
-/// Looks at a file that yt-dlp calls finished, and at its pieces if there are any. `cut` holds the
-/// sizes of pieces that seemed to break off before. The same size again means that the site has
-/// them so, and then the joined file decides. Only those that still break off stay in it.
-pub(super) fn inspect(dir: &Path, media: &str, cut: &mut BTreeMap<String, u64>) -> Option<Bad> {
+/// The pieces that seemed to break off, by their names.
+#[derive(Default)]
+pub(super) struct Cuts {
+    seen: BTreeMap<String, Seen>,
+    /// The clock of the site jumps between some pieces.
+    has_jump: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    bytes: u64,
+    /// Told by the piece alone. Otherwise the next one only does not follow on it.
+    is_sure: bool,
+}
+
+impl Cuts {
+    /// A piece came broken twice in the same way.
+    pub fn are_broken(&self) -> bool {
+        self.seen.values().any(|seen| seen.is_sure)
+    }
+
+    /// A gap came twice in the same place, or the clock jumps, so it is the site's own.
+    pub fn are_gaps(&self) -> bool {
+        self.has_jump || self.seen.values().any(|seen| !seen.is_sure)
+    }
+}
+
+/// Looks at a file that yt-dlp calls finished, and at its pieces if there are any. If a piece that
+/// seems to break off comes with the same size again, the site has it so, and the joined file
+/// decides. Only such pieces stay in `cuts`.
+pub(super) fn inspect(dir: &Path, media: &str, cuts: &mut Cuts) -> Option<Bad> {
     let ending = media.rsplit('.').next().unwrap_or_default();
     if SUBTITLES.contains(&ending) {
         return None;
     }
     let joined = dir.join(media);
-    let is_piece = |name: &str| {
-        let rest = name.strip_prefix(media);
-        rest.is_some_and(|rest| rest.starts_with(PIECE)) && !name.ends_with(".part")
-    };
-    let pieces: Vec<_> = files(dir)
-        .into_iter()
-        .filter(|(name, _)| is_piece(name))
-        .map(|(name, path)| (look(&path, true), name, path))
-        .collect();
-    let with = |looks: Look| {
-        let found = pieces.iter().filter(move |(look, ..)| *look == looks);
-        found.map(|(_, name, path)| (name.clone(), path.clone()))
-    };
+    let pieces = pieces(dir, media);
     let bad = |fault, files: Vec<PathBuf>, all| {
         let files = files.into_iter().chain([joined.clone()]).collect();
-        Some(Bad { fault, files, all })
+        let media = media.to_owned();
+        Some(Bad {
+            fault,
+            media,
+            files,
+            all,
+        })
     };
 
-    let pages: Vec<PathBuf> = with(Look::Page).map(|(_, path)| path).collect();
+    let pages = pieces.iter().filter(|piece| piece.look == Look::Page);
+    let pages: Vec<PathBuf> = pages.map(|piece| piece.path.clone()).collect();
     if !pages.is_empty() {
         return bad(Fault::Page, pages, false);
     }
-    let broken: Vec<_> = with(Look::Cut).collect();
+    let whole = look(&joined, false);
+    let (mut broken, has_jump) = broken(&pieces, &joined);
+    cuts.has_jump |= has_jump;
     // Some sites split a file wherever it suits them.
-    let is_split = pieces.len() > 3 && broken.len() * 2 > pieces.len();
-    let is_broken = |name: &String| !is_split && broken.iter().any(|(other, _)| other == name);
-    cut.retain(|name, _| is_broken(name) || !name.starts_with(media));
-    if !is_split {
-        let is_new = |(name, path): &&(String, PathBuf)| {
-            let size = size(path).unwrap_or(0);
-            cut.insert(name.clone(), size) != Some(size)
+    let odd = broken.values().filter(|(_, seen)| seen.is_sure).count();
+    if pieces.len() > 3 && odd * 2 > pieces.len() && whole == Look::Fine {
+        broken.retain(|_, (_, seen)| !seen.is_sure);
+    }
+    cuts.seen
+        .retain(|name, _| broken.contains_key(name) || !name.starts_with(media));
+    let has_sure = broken.values().any(|(_, seen)| seen.is_sure);
+    let new: Vec<PathBuf> = broken
+        .into_iter()
+        .filter(|(name, (_, seen))| cuts.seen.insert(name.clone(), *seen) != Some(*seen))
+        .map(|(_, (path, _))| path)
+        .collect();
+    if !new.is_empty() {
+        return bad(Fault::Cut, new, false);
+    }
+    // A few bytes after each piece of a stream add up.
+    let has_rest = pieces
+        .iter()
+        .any(|piece| piece.kind == Kind::Stream && piece.has_rest());
+    let all: Vec<PathBuf> = pieces.into_iter().map(|piece| piece.path).collect();
+    match whole {
+        Look::Page => bad(Fault::Page, all, true),
+        Look::Cut if !has_rest => bad(Fault::Cut, all, true),
+        // A piece that breaks off swallows the beginning of the next one.
+        Look::Odd if has_sure => bad(Fault::Cut, all, true),
+        Look::Odd if drop_rests(&all) => bad(Fault::Rest, Vec::new(), false),
+        _ => None,
+    }
+}
+
+/// Looks for the piece that yt-dlp could not join to the others.
+pub(super) fn inspect_unjoined(dir: &Path) -> Option<Bad> {
+    let files = files(dir);
+    let media: BTreeSet<&str> = (files.iter())
+        .filter_map(|(name, _)| Some(&name[..name.find(PIECE)?]))
+        .collect();
+    media.into_iter().find_map(|media| {
+        let pieces = pieces(dir, media);
+        let find = |is_bad: &dyn Fn(&Piece) -> bool| -> Vec<PathBuf> {
+            let found = pieces.iter().filter(|piece| is_bad(piece));
+            found.map(|piece| piece.path.clone()).collect()
         };
-        let new: Vec<PathBuf> = (broken.iter().filter(is_new))
-            .map(|(_, path)| path.clone())
-            .collect();
-        if !new.is_empty() {
-            return bad(Fault::Cut, new, false);
+        let pages = find(&|piece| piece.look == Look::Page);
+        let (fault, files) = if pages.is_empty() {
+            // If it is encrypted, it comes in blocks.
+            let is_cut = |piece: &Piece| {
+                piece.bytes == 0
+                    || (piece.kind == Kind::Other && !piece.bytes.is_multiple_of(BLOCK))
+            };
+            (Fault::Cut, find(&is_cut))
+        } else {
+            (Fault::Page, pages)
+        };
+        // They come to light one after the other, so each counts for itself.
+        let media = files.first()?.to_string_lossy().into_owned();
+        Some(Bad {
+            fault,
+            media,
+            files,
+            all: false,
+        })
+    })
+}
+
+struct Piece {
+    name: String,
+    path: PathBuf,
+    bytes: u64,
+    look: Look,
+    kind: Kind,
+}
+
+impl Piece {
+    fn has_rest(&self) -> bool {
+        (1..=REST).contains(&(self.bytes % PACKET as u64))
+    }
+}
+
+/// What a piece begins like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Stream,
+    Boxes,
+    /// Also what is encrypted.
+    Other,
+}
+
+fn kind(path: &Path) -> Kind {
+    let mut start = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(512).read_to_end(&mut start));
+    match read {
+        Ok(_) if is_stream(&start) => Kind::Stream,
+        Ok(_) if start.get(4..8).is_some_and(is_box) => Kind::Boxes,
+        _ => Kind::Other,
+    }
+}
+
+/// In their order.
+fn pieces(dir: &Path, media: &str) -> Vec<Piece> {
+    let mut found: Vec<(u64, Piece)> = files(dir)
+        .into_iter()
+        .filter_map(|(name, path)| {
+            let number = name.strip_prefix(media)?.strip_prefix(PIECE)?;
+            let number = number.parse().ok()?;
+            let piece = Piece {
+                bytes: size(&path).unwrap_or(0),
+                look: look(&path, true),
+                kind: kind(&path),
+                name,
+                path,
+            };
+            Some((number, piece))
+        })
+        .collect();
+    found.sort_by_key(|(number, _)| *number);
+    found.into_iter().map(|(_, piece)| piece).collect()
+}
+
+/// Bytes in one block of AES.
+const BLOCK: u64 = 16;
+
+/// All that seem to break off.
+fn broken(pieces: &[Piece], joined: &Path) -> (BTreeMap<String, (PathBuf, Seen)>, bool) {
+    let most = |of: Kind| pieces.iter().filter(|p| p.kind == of).count() * 2 > pieces.len();
+    let usual = [Kind::Stream, Kind::Boxes].into_iter().find(|of| most(*of));
+    // What was encrypted is a stream only when it is joined.
+    let is_locked = usual.is_none() && kind(joined) == Kind::Stream;
+    let packet = PACKET as u64;
+    let is_sure = |piece: &Piece| {
+        // One to sixteen bytes are added.
+        let fits = (piece.bytes.max(1) - 1) / packet * packet + BLOCK >= piece.bytes;
+        piece.look == Look::Cut
+            || usual.is_some_and(|usual| piece.kind != usual)
+            || is_locked && (!piece.bytes.is_multiple_of(BLOCK) || !fits)
+    };
+    let mut found = BTreeMap::new();
+    let mut add = |piece: &Piece, is_sure| {
+        let bytes = piece.bytes;
+        let seen = (piece.path.clone(), Seen { bytes, is_sure });
+        found.entry(piece.name.clone()).or_insert(seen);
+    };
+    for piece in pieces.iter().filter(|piece| is_sure(piece)) {
+        add(piece, true);
+    }
+    let mut has_jump = false;
+    if usual == Some(Kind::Stream) {
+        // One that cannot be read counts as none, and then nothing is compared with it.
+        let read = |piece: &Piece| stream::Piece::open(&piece.path).unwrap_or_default();
+        let streams: Vec<stream::Piece> = pieces.iter().map(read).collect();
+        let (early, jumps) = ends_early(&streams);
+        has_jump = jumps;
+        for at in early {
+            add(&pieces[at], false);
         }
     }
-    let all = pieces.iter().map(|(.., path)| path.clone()).collect();
-    match look(&joined, false) {
-        Look::Page => bad(Fault::Page, all, true),
-        Look::Cut => bad(Fault::Cut, all, true),
-        // A piece that breaks off swallows the beginning of the next one.
-        Look::Odd if !broken.is_empty() => bad(Fault::Cut, all, true),
-        Look::Odd | Look::Fine => None,
-    }
+    (found, has_jump)
 }
 
 /// Subtitles can be pages of their own.
@@ -99,6 +262,10 @@ enum Look {
     Cut,
 }
 
+/// So few bytes at the end, such as a line break, are not a part that breaks off. If they are, the
+/// packets of the joined file tell it.
+const REST: u64 = 7;
+
 fn look(path: &Path, is_piece: bool) -> Look {
     let look = || -> io::Result<Look> {
         let mut file = File::open(path)?;
@@ -109,17 +276,20 @@ fn look(path: &Path, is_piece: bool) -> Look {
             return Ok(Look::Page);
         }
         if start.get(4..8).is_some_and(is_box) {
-            return boxes(&mut file, length);
+            return Ok(boxes(&mut file, length)?.0);
         }
         if start.starts_with(&EBML) || start.starts_with(&CLUSTER) {
             return elements(&mut file, length, is_piece);
         }
-        let is_stream = start.first() == Some(&0x47) && start.get(188) == Some(&0x47);
-        Ok(if is_stream && length % 188 != 0 {
-            Look::Cut
-        } else {
-            Look::Fine
-        })
+        let is_empty = is_piece && length == 0;
+        let rest = length % PACKET as u64;
+        Ok(
+            if is_empty || (length > REST && is_stream(&start) && rest > REST) {
+                Look::Cut
+            } else {
+                Look::Fine
+            },
+        )
     };
     // Whoever holds the file does not make it bad.
     look().unwrap_or(Look::Fine)
@@ -143,24 +313,46 @@ fn is_box(kind: &[u8]) -> bool {
     BOXES.iter().any(|known| known.as_slice() == kind)
 }
 
-fn boxes(file: &mut File, length: u64) -> io::Result<Look> {
+/// Cuts off what is too short for a box at the end of the files. Tells whether there was any.
+fn drop_rests(files: &[PathBuf]) -> bool {
+    let drop = |path: &PathBuf| -> io::Result<bool> {
+        if kind(path) != Kind::Boxes {
+            return Ok(false);
+        }
+        let mut file = File::options().read(true).write(true).open(path)?;
+        let length = file.metadata()?.len();
+        let (look, end) = boxes(&mut file, length)?;
+        let has_rest = look == Look::Fine && end < length;
+        if has_rest {
+            file.set_len(end)?;
+        }
+        Ok(has_rest)
+    };
+    let dropped = files.iter().filter(|path| drop(path).unwrap_or(false));
+    dropped.count() > 0
+}
+
+/// Also where the last whole box ends.
+fn boxes(file: &mut File, length: u64) -> io::Result<(Look, u64)> {
     let mut at = 0;
     let mut before = [0; 4];
     while at < length {
-        if length - at < 8 {
-            return Ok(Look::Cut);
+        // It announces what comes after it.
+        if length - at <= REST {
+            let is_rest = before != *b"moof";
+            return Ok((if is_rest { Look::Fine } else { Look::Cut }, at));
         }
         file.seek(SeekFrom::Start(at))?;
         let mut head = [0; 8];
         file.read_exact(&mut head)?;
         let kind = [head[4], head[5], head[6], head[7]];
         if !is_box(&kind) {
-            return Ok(Look::Odd);
+            return Ok((Look::Odd, at));
         }
         let size = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
             // It goes to the end.
-            0 => return Ok(Look::Fine),
-            1 if length - at < 16 => return Ok(Look::Cut),
+            0 => return Ok((Look::Fine, length)),
+            1 if length - at < 16 => return Ok((Look::Cut, at)),
             1 => {
                 let mut long = [0; 8];
                 file.read_exact(&mut long)?;
@@ -169,20 +361,20 @@ fn boxes(file: &mut File, length: u64) -> io::Result<Look> {
             size => size.into(),
         };
         if size < 8 {
-            return Ok(Look::Odd);
+            return Ok((Look::Odd, at));
         }
         if size > length - at {
-            return Ok(Look::Cut);
+            return Ok((Look::Cut, at));
         }
         at += size;
         before = kind;
     }
-    // It announces what comes after it.
-    Ok(if before == *b"moof" {
+    let look = if before == *b"moof" {
         Look::Cut
     } else {
         Look::Fine
-    })
+    };
+    Ok((look, at))
 }
 
 const EBML: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
@@ -256,6 +448,10 @@ mod tests {
         (stream[0], stream[188]) = (0x47, 0x47);
         assert_eq!(looks(&stream), Look::Fine);
         assert_eq!(looks(&stream[..300]), Look::Cut);
+        for rest in [&b"\n"[..], b"\0\0\0", b"1234567"] {
+            assert_eq!(looks(&[&stream[..], rest].concat()), Look::Fine);
+            assert_eq!(looks(&[&piece[..], rest].concat()), Look::Fine);
+        }
 
         for page in [
             "\u{feff}\r\n <!DOCTYPE html><p>é",
@@ -268,5 +464,40 @@ mod tests {
             assert_eq!(looks(other), Look::Fine);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_gap_that_comes_twice_is_the_sites_own() {
+        let dir = std::env::temp_dir().join(format!("blinksave-gap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut counts = [0; 2];
+        let mut whole: Vec<Vec<u8>> = (0..5)
+            .map(|n| stream::tests::piece(n * 20, &mut counts))
+            .collect();
+        let put = |pieces: &[Vec<u8>]| {
+            for (n, bytes) in pieces.iter().enumerate() {
+                std::fs::write(dir.join(format!("media.1.mp4.part-Frag{}", n + 1)), bytes).unwrap();
+            }
+            std::fs::write(dir.join("media.1.mp4"), pieces.concat()).unwrap();
+        };
+        let mut cuts = Cuts::default();
+        let mut look = || inspect(&dir, "media.1.mp4", &mut cuts).map(|bad| bad.files);
+        let third = [dir.join("media.1.mp4.part-Frag3"), dir.join("media.1.mp4")];
+
+        // Cut off once, at the end of a packet.
+        let good = whole[2].clone();
+        whole[2].truncate(20 * PACKET);
+        put(&whole);
+        assert_eq!(look().unwrap(), third);
+        let cut = std::mem::replace(&mut whole[2], good);
+        put(&whole);
+        assert_eq!(look(), None);
+        // Always so.
+        whole[2] = cut;
+        put(&whole);
+        assert_eq!(look().unwrap(), third);
+        assert_eq!(look(), None);
+        assert!(cuts.are_gaps() && !cuts.are_broken());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

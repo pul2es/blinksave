@@ -14,7 +14,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-use super::whole::{Bad, inspect};
+use super::whole::{Bad, Cuts, inspect};
 use crate::queue::SavedFile;
 use crate::store::{HELD, clear_way, while_held, write_atomic};
 use crate::ytdlp::{Choice, Container};
@@ -125,7 +125,7 @@ pub(super) fn prepare(dir: &Path, fresh: bool) -> io::Result<()> {
 /// Lets a video that comes in pieces be put together anew from its whole pieces. yt-dlp would add
 /// to what is joined already, but a run that was cut off can have left a piece in it twice or by
 /// half. Anything else goes on where it was.
-pub(super) fn drop_joined(dir: &Path) -> io::Result<()> {
+pub(super) fn drop_joined(dir: &Path, cuts: &mut Cuts) -> io::Result<()> {
     // The app may have been killed before it looked at them.
     let joined: BTreeSet<String> = files(dir)
         .iter()
@@ -133,7 +133,7 @@ pub(super) fn drop_joined(dir: &Path) -> io::Result<()> {
         .filter(|media| dir.join(media).exists())
         .collect();
     for media in joined {
-        if let Some(bad) = inspect(dir, &media, &mut BTreeMap::new()) {
+        if let Some(bad) = inspect(dir, &media, cuts) {
             drop_bad(&bad)?;
         }
     }
@@ -306,7 +306,7 @@ mod tests {
         ] {
             fs::write(dir.join(name), name).unwrap();
         }
-        drop_joined(&dir).unwrap();
+        drop_joined(&dir, &mut Cuts::default()).unwrap();
         let mut left: Vec<String> = files(&dir).into_iter().map(|(name, _)| name).collect();
         left.sort();
         let expected = [
