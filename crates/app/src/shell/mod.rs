@@ -73,6 +73,8 @@ pub struct Shell {
 
     menu: Fading<OpenMenu>,
     menu_shut: menu::Shut,
+    /// Where the button of the open menu is in this frame.
+    menu_at: Spot,
     question: Fading<OpenQuestion>,
     toast: Option<Toast>,
     zoom_note: Option<ZoomNote>,
@@ -84,6 +86,9 @@ pub struct Shell {
     old_palette: Option<(Palette, Instant)>,
     /// Of the window, at 100 % zoom.
     width: f32,
+    /// The place of the window that is not written down yet, and what waits for
+    /// it to rest.
+    place: Option<String>,
     place_timer: Option<Task<()>>,
     /// When the sheet that shows came in.
     shown_since: Option<Instant>,
@@ -95,6 +100,7 @@ pub struct Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        self.closing();
         // The engine finishes its work after this, without a window.
         leaving();
     }
@@ -116,6 +122,11 @@ impl Shell {
             }
         })
         .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = this.update(cx, |this, _| this.closing());
+            true
+        });
         cx.on_focus_lost(window, |this, window, cx| {
             // What had the focus is gone. The shortcuts need it somewhere.
             this.give_back(None, window, cx);
@@ -145,6 +156,7 @@ impl Shell {
             ringed: false,
             menu: Fading::default(),
             menu_shut: None,
+            menu_at: Spot::default(),
             question: Fading::default(),
             toast: None,
             zoom_note: None,
@@ -152,6 +164,7 @@ impl Shell {
             palette: theme_named(settings.theme.as_deref()),
             old_palette: None,
             width: 0.,
+            place: None,
             place_timer: None,
             shown_since: None,
             history_popped: None,
@@ -203,8 +216,14 @@ impl Shell {
                     self.history_popped = Some(cx.background_executor().now());
                 }
             }
-            Update::Order(order) => self.order = order,
+            Update::Order(order) => {
+                if order != self.order {
+                    self.list_changed(window, cx);
+                }
+                self.order = order;
+            }
             Update::Gone(id) => {
+                self.list_changed(window, cx);
                 self.jobs.remove(&id);
                 self.order.retain(|other| *other != id);
             }
@@ -332,21 +351,35 @@ impl Shell {
 
     fn resized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.fit(window);
+        self.close_menu(window, cx);
         self.store_place(window, cx);
         cx.notify();
     }
 
     /// Remembers the place of the window once it rests.
     fn store_place(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let place = SavedWindow::of(window, cx).to_text();
+        let place = SavedWindow::of(window, cx);
+        // A window that is being closed says at the end that it has no size.
+        if place.bounds.size.width <= gpui::px(0.) {
+            return;
+        }
+        self.place = Some(place.to_text());
         self.place_timer = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.change_settings(|settings| settings.window_place = Some(place), cx);
-            });
+            let _ = this.update(cx, |this, _| this.closing());
         }));
+    }
+
+    /// Writes down what still waits. To be called before the engine is shut
+    /// down; it can be called any number of times.
+    pub fn closing(&mut self) {
+        let place = self.place.take();
+        if place.is_some() && place != self.settings.window_place {
+            self.settings.window_place = place;
+            self.send(Command::Set(self.settings.clone()));
+        }
     }
 
     /// Something was closed that had the keyboard from `back`. What lies on top
@@ -425,6 +458,8 @@ impl Render for Shell {
             .key_context(keys::CONTEXT)
             .track_focus(&self.focus)
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                // Only the press that closes a menu sets it, right after this.
+                this.menu_shut = None;
                 if std::mem::take(&mut this.ringed) {
                     cx.notify();
                 }

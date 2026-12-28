@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, Bounds, ClickEvent, Context, ElementId, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels,
-    Point, Role, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Toggled, Window, anchored, deferred, div, point, prelude::FluentBuilder as _,
-    px as exact, rgb,
+    InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseDownEvent,
+    ParentElement as _, Pixels, Point, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Toggled, Window, actions, anchored, canvas,
+    deferred, div, point, prelude::FluentBuilder as _, px as exact, rgb,
 };
 
 use super::{
@@ -16,6 +16,16 @@ use super::{
     parts::{Spot, beside_words, floating, icon, spot, tabular, trapped},
 };
 use crate::{gliding::Glide, theme::mix, zoom::px};
+
+actions!(blinksave, [CloseMenu]);
+
+const CONTEXT: &str = "Menu";
+
+/// Tab would else be taken by the ring of controls before the menu sees it.
+pub(super) fn bind_keys(cx: &mut gpui::App) {
+    let key = |keys| KeyBinding::new(keys, CloseMenu, Some(CONTEXT));
+    cx.bind_keys([key("tab"), key("shift-tab")]);
+}
 
 const ROW: f32 = 32.;
 const PADDING: f32 = 6.;
@@ -179,6 +189,8 @@ pub struct OpenMenu {
     /// The button it belongs to.
     key: ElementId,
     at: Bounds<Pixels>,
+    /// The button was drawn with this menu, so without it the menu closes.
+    anchored: bool,
     /// As they were when it opened: what was picked may read otherwise at
     /// once, while the menu still fades.
     items: Items,
@@ -217,6 +229,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Stateful<gpui::Div> {
         let (at, key) = (Spot::default(), key.into());
+        let anchor = self.menu_anchor(&key);
         // The place counts from inside of the border, which the menu ignores.
         let edge = px(-2.);
         let whole = div()
@@ -227,7 +240,7 @@ impl Shell {
             .right(edge);
         button
             .relative()
-            .child(whole.child(spot(&at)))
+            .child(whole.child(spot(&at)).children(anchor))
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 let shut = this.menu_shut.take();
                 let press = match e {
@@ -242,6 +255,56 @@ impl Shell {
                     this.open_menu(key.clone(), at, menu(), press.is_none(), window, cx);
                 }
             }))
+    }
+
+    /// Lies in the element that the menu `key` belongs to, and is as large. The
+    /// menu goes where the element goes, and closes when that is gone. Buttons
+    /// of `opens_menu` have it. Without one the menu closes when the list
+    /// changes.
+    pub fn menu_anchor(&self, key: &ElementId) -> Option<impl IntoElement + use<>> {
+        self.menu_open(key).then(|| spot(&self.menu_at))
+    }
+
+    /// Looks where the button of the open menu is in this frame. It is drawn
+    /// after all buttons.
+    fn menu_follows(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let open = self.menu.as_ref()?;
+        let (was, anchored) = (open.at, open.anchored);
+        let (at, this) = (self.menu_at.clone(), cx.weak_entity());
+        let look = move |_: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::App| {
+            let now = at.take();
+            let same = match now {
+                Some(now) => anchored && now == was,
+                None => !anchored,
+            };
+            if same {
+                return;
+            }
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |this, cx| match (this.menu.as_mut(), now) {
+                    (Some(open), Some(now)) => {
+                        (open.at, open.anchored) = (now, true);
+                        cx.notify();
+                    }
+                    (Some(_), None) => this.close_menu(window, cx),
+                    (None, _) => {}
+                });
+            });
+        };
+        Some(canvas(look, |_, _, _, _| ()).absolute().size_0())
+    }
+
+    /// The list has changed. A menu that cannot follow its row closes.
+    pub(super) fn list_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.as_ref().is_some_and(|open| !open.anchored) {
+            self.close_menu(window, cx);
+        }
+    }
+
+    /// Whether the wheel turns inside of the open menu.
+    pub(super) fn menu_has(&self, place: Point<Pixels>) -> bool {
+        let open = self.menu.as_ref();
+        open.is_some_and(|open| open.scroll.bounds().contains(&place))
     }
 
     pub fn menu_open(&self, key: &ElementId) -> bool {
@@ -267,6 +330,7 @@ impl Shell {
             menu,
             key,
             at,
+            anchored: false,
             items,
             picked: None,
             focus,
@@ -277,11 +341,15 @@ impl Shell {
         if by_key {
             open.picked = open.step(1);
         }
+        self.menu_at.take();
         self.menu.open(open, cx);
         cx.notify();
     }
 
     pub fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_none() {
+            return;
+        }
         let back = self.menu.close(cx).and_then(|menu| menu.back.take());
         self.give_back(back, window, cx);
         cx.notify();
@@ -335,7 +403,7 @@ impl Shell {
                     self.run_from_menu(&run, window, cx);
                 }
             }
-            "escape" | "tab" => self.close_menu(window, cx),
+            "escape" => self.close_menu(window, cx),
             _ => return,
         }
         if let Some(open) = self.menu.as_ref()
@@ -384,6 +452,8 @@ impl Shell {
             .h(height.min(all.height - exact(16.)))
             .p(px(PADDING))
             .font_weight(FontWeight::MEDIUM)
+            .key_context(CONTEXT)
+            .on_action(cx.listener(|this, _: &CloseMenu, window, cx| this.close_menu(window, cx)))
             .on_key_down(cx.listener(Self::menu_key))
             .when(stage.live, |d| {
                 d.on_mouse_down_out(cx.listener(|this, e: &MouseDownEvent, window, cx| {
@@ -412,7 +482,8 @@ impl Shell {
                 stage,
                 point(px(0.), px(-6.)),
             ));
-        Some(deferred(place).with_priority(1))
+        let follows = self.menu_follows(cx);
+        Some(deferred(div().children(follows).child(place)).with_priority(1))
     }
 
     fn menu_item(&self, open: &OpenMenu, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -461,7 +532,8 @@ impl Shell {
             .cursor_pointer()
             .flex()
             .items_center()
-            .when(on, |d| d.child(open.glide.row(ix)))
+            // The keyboard stays with the menu, but this row is read out.
+            .when(on, |d| d.aria_active_descendant().child(open.glide.row(ix)))
             .active(move |d| d.bg(pressed))
             .map(|d| match entry.mark {
                 Mark::Ticked(on) => d

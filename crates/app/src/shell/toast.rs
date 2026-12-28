@@ -1,9 +1,6 @@
 //! Short messages at the bottom of the window, one at a time.
 
-use std::{
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
@@ -13,7 +10,7 @@ use gpui::{
 
 use super::{
     Shell,
-    parts::{arriving, floating, motion},
+    parts::{Way, arriving, floating},
 };
 use crate::zoom::{Layout, px};
 
@@ -66,14 +63,13 @@ impl Action {
 pub struct Toast {
     text: SharedString,
     action: Option<Action>,
-    since: Instant,
-    /// Set while it fades out.
-    leaving: Option<Instant>,
+    way: Way,
     /// `None` while the mouse or the keyboard is on it.
     timer: Option<Task<()>>,
     focus: FocusHandle,
-    /// Whether its button has the keyboard.
-    held: bool,
+    under_mouse: bool,
+    /// Its button has the keyboard.
+    has_keys: bool,
 }
 
 impl Shell {
@@ -83,15 +79,19 @@ impl Shell {
         action: Option<Action>,
         cx: &mut Context<Self>,
     ) {
+        // The mouse does not come anew to one that takes the place of another.
+        let under_mouse = self.toast_hovered();
         self.drop_toast(cx);
+        let mut way = Way::done(false);
+        way.turn(true, cx);
         self.toast = Some(Toast {
             text: text.into(),
             action,
-            since: cx.background_executor().now(),
-            leaving: None,
-            timer: Some(Self::toast_timer(SHOWN, cx)),
+            way,
+            timer: (!under_mouse).then(|| Self::toast_timer(SHOWN, cx)),
             focus: cx.focus_handle(),
-            held: false,
+            under_mouse,
+            has_keys: false,
         });
         cx.notify();
     }
@@ -101,7 +101,7 @@ impl Shell {
             cx.background_executor().timer(stays).await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(toast) = &mut this.toast {
-                    toast.leaving = Some(cx.background_executor().now());
+                    toast.way.turn(false, cx);
                     cx.notify();
                 }
             });
@@ -140,21 +140,23 @@ impl Shell {
     }
 
     pub(super) fn toast_hovered(&self) -> bool {
-        self.toast
-            .as_ref()
-            .is_some_and(|toast| toast.timer.is_none())
+        self.toast.as_ref().is_some_and(|toast| toast.under_mouse)
     }
 
-    fn hover_toast(&mut self, over: bool, cx: &mut Context<Self>) {
-        if let Some(toast) = self.toast.as_mut() {
-            if over {
-                toast.leaving = None;
-                toast.timer = None;
-            } else {
-                toast.timer = Some(Self::toast_timer(AFTER_HOVER, cx));
-            }
-            cx.notify();
+    /// The mouse or the keyboard has come to it or left it. It goes only when
+    /// both are elsewhere.
+    fn hold_toast(&mut self, change: impl FnOnce(&mut Toast), cx: &mut Context<Self>) {
+        let Some(toast) = self.toast.as_mut() else {
+            return;
+        };
+        change(toast);
+        if toast.under_mouse || toast.has_keys {
+            toast.way.turn(true, cx);
+            toast.timer = None;
+        } else {
+            toast.timer = Some(Self::toast_timer(AFTER_HOVER, cx));
         }
+        cx.notify();
     }
 
     pub(super) fn toast(
@@ -164,23 +166,17 @@ impl Shell {
     ) -> Option<impl IntoElement + use<>> {
         // It stays while its button is used by key.
         let toast = self.toast.as_ref()?;
-        let held = toast.focus.contains_focused(window, cx);
-        if held != toast.held {
-            self.hover_toast(held, cx);
-            if let Some(toast) = &mut self.toast {
-                toast.held = held;
-            }
+        let has_keys = toast.focus.contains_focused(window, cx);
+        if has_keys != toast.has_keys {
+            self.hold_toast(|toast| toast.has_keys = has_keys, cx);
         }
-        let gone = |since| motion(since, window, cx) == 1.;
-        if self.toast.as_ref()?.leaving.is_some_and(gone) {
+        let way = self.toast.as_ref()?.way;
+        let t = way.draw(window, cx);
+        if !way.on && t == 0. {
             self.drop_toast(cx);
         }
         let p = &self.palette;
         let toast = self.toast.as_ref()?;
-        let t = match toast.leaving {
-            Some(since) => 1. - motion(since, window, cx),
-            None => motion(toast.since, window, cx),
-        };
         let (hover, pressed) = (p.over(0.1), p.over(0.18));
         let action = toast.action.as_ref().map(|action| {
             div()
@@ -215,7 +211,9 @@ impl Shell {
             .track_focus(&toast.focus)
             // Only Tab brings the keyboard here.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_hover(cx.listener(|this, over: &bool, _, cx| this.hover_toast(*over, cx)))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                this.hold_toast(|toast| toast.under_mouse = *over, cx);
+            }))
             .min_w_0()
             .max_w(px(460.))
             .min_h(px(44.))
