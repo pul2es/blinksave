@@ -12,6 +12,8 @@ use super::shorten;
 pub enum Problem {
     /// The site wants an account. Worth one try with Firefox.
     NeedsSignIn,
+    /// Only some may see it, such as followers or adults. An account may be one of them.
+    Restricted,
     /// The site has replaced the cookies since Firefox saved them.
     CookiesStale,
     FirefoxMissing,
@@ -23,6 +25,8 @@ pub enum Problem {
     Gone,
     Region,
     Unsupported,
+    /// The page was read, and it holds none.
+    NoVideo,
     Drm,
     RateLimited,
     Network,
@@ -104,11 +108,27 @@ const RULES: &[(Problem, &[&str])] = &[
             "from your location",
             "in your country",
             "in your region",
+            "ip address is blocked from accessing",
         ],
     ),
     (Problem::Drm, &["drm protect", "drm-protect"]),
     // Before the sign-in: YouTube adds the same advice, but an account rarely helps here.
     (Problem::Private, &["private video", "video is private"]),
+    // Also before the sign-in, for the same reason.
+    (
+        Problem::Restricted,
+        &[
+            "available to everyone",
+            "certain audiences",
+            "who follow this account",
+            "account that has access",
+            "account that has been approved",
+            "limits who can view",
+            "not authorized to view",
+            "have permission to view",
+            "not available, facebook said",
+        ],
+    ),
     (
         Problem::NeedsSignIn,
         &[
@@ -116,6 +136,11 @@ const RULES: &[(Problem, &[&str])] = &[
             "only available for registered users",
             "sign in to",
             "log in to",
+            "log into",
+            "requires authentication",
+            "authentication is required",
+            "fresh cookies",
+            "content is unreachable",
             "login required",
             "members-only",
             "this channel's members",
@@ -128,6 +153,14 @@ const RULES: &[(Problem, &[&str])] = &[
             "unsupported url",
             "is not a valid url",
             "website is no longer supported",
+        ],
+    ),
+    (
+        Problem::NoVideo,
+        &[
+            "there is no video in this post",
+            "no video could be found in this tweet",
+            "no media found",
         ],
     ),
     (Problem::Stuck, &["did not get any data blocks"]),
@@ -236,7 +269,11 @@ pub fn classify(stderr: &[String]) -> Problem {
 
     // The reason behind an error can stand in a warning above it.
     let vague = matches!(found, None | Some(Problem::SiteChanged));
-    let account = vague || matches!(found, Some(Problem::NeedsSignIn | Problem::Private));
+    let account = vague
+        || matches!(
+            found,
+            Some(Problem::NeedsSignIn | Problem::Restricted | Problem::Private)
+        );
     if account && any("account cookies are no longer valid") {
         return Problem::CookiesStale;
     }

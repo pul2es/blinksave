@@ -141,6 +141,7 @@ impl Run {
         let open = match self.script.as_str() {
             "account" | "account2" => account,
             "closed" => false,
+            "odd" => self.fail("[site] x1: The cat sits on it"),
             _ => true,
         };
         if account {

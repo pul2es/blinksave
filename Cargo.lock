@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "blinksave"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "blinksave-engine",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "blinksave-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "image",

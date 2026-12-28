@@ -357,6 +357,7 @@ fn states(world: &mut World) {
 fn failed(world: &mut World) {
     let problems = [
         Problem::NeedsSignIn,
+        Problem::Restricted,
         Problem::CookiesStale,
         Problem::FirefoxMissing,
         Problem::FirefoxBlocked,
@@ -365,6 +366,7 @@ fn failed(world: &mut World) {
         Problem::Gone,
         Problem::Region,
         Problem::Unsupported,
+        Problem::NoVideo,
         Problem::Drm,
         Problem::RateLimited,
         Problem::Network,

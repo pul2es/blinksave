@@ -284,6 +284,13 @@ fn sign_in_is_tried_once_with_firefox() {
     assert_eq!(accounts(&trial, closed), [false, true]);
     trial.until(|trial| trial.notes.contains(&Note::UsedFirefox(open_job)));
 
+    // Nobody knows this wording. It may mean that a guest may not see it.
+    let odd = "http://site.test/odd/a";
+    let odd_job = trial.add(odd);
+    let words = Problem::Other("[site] x1: The cat sits on it".into());
+    assert_eq!(trial.until_failed(odd_job), words);
+    assert_eq!(accounts(&trial, odd), [false, true]);
+
     let mut trial = Trial::new("no-firefox", false, json!({}));
     let job = trial.add(closed);
     assert_eq!(trial.until_failed(job), Problem::FirefoxMissing);

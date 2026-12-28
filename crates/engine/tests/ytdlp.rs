@@ -222,7 +222,7 @@ fn every_problem_is_recognised() {
     }
     names.sort_unstable();
     names.dedup();
-    assert_eq!(names.len(), 16, "one line for each problem but Other");
+    assert_eq!(names.len(), 18, "one line for each problem but Other");
 
     let other = classify(&[
         r"ERROR: Postprocessing: cannot join 'C:\\Users\\Some One\\Videos\\a.mp4' (C:/Users/someone/b) from https://me:pass@localhost/v/a.mp4?sig=SECRET, /v?sig=SECRET".into(),

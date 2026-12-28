@@ -367,6 +367,11 @@ fn reason(job: &Job, problem: &Problem) -> (String, String) {
             "the site wants a sign-in. Sign in with Firefox, then retry",
             "Sign in with Firefox",
         ),
+        Problem::Restricted => (
+            "only some people may see this video. Sign in with Firefox to an account that may, \
+             then retry",
+            "Only some people may see it",
+        ),
         Problem::CookiesStale => (
             "the sign-in has ended. Sign in again with Firefox, then retry",
             "Sign in again with Firefox",
@@ -393,6 +398,7 @@ fn reason(job: &Job, problem: &Problem) -> (String, String) {
             "Not in your country",
         ),
         Problem::Unsupported => ("this site is not supported", "This site is not supported"),
+        Problem::NoVideo => ("there is no video at this link", "No video at this link"),
         Problem::Drm => ("this video is copy-protected", "Copy-protected video"),
         Problem::RateLimited => (
             "the site has had too many requests. Wait a while, then retry",
