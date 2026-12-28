@@ -1,0 +1,5 @@
+/target
+/docs/local
+/.superpowers
+*.key
+*.minisign-secret
