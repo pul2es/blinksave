@@ -2,6 +2,7 @@
 //! decides nothing about the job.
 
 mod check;
+mod pace;
 mod weigh;
 pub(crate) mod work_dir;
 
@@ -25,6 +26,7 @@ use crate::ytdlp::{
     classify, download_args, probe_args, read_line,
 };
 use check::{Promise, UNPLAYABLE, judge};
+use pace::Pace;
 use weigh::Weigher;
 use work_dir::{Finished, KEPT, Placing};
 
@@ -252,6 +254,7 @@ enum Checked {
 /// What yt-dlp told during a download.
 struct Heard {
     weigher: Weigher,
+    pace: Pace,
     title: String,
     id: String,
     formats: bool,
@@ -330,6 +333,7 @@ impl Run<'_> {
 
         let mut heard = Heard {
             weigher,
+            pace: Pace::default(),
             title: target.title,
             id: target.id,
             formats: false,
@@ -521,17 +525,14 @@ impl Run<'_> {
             Some(Event::Progress(progress)) if heard.formats && heard.step.is_none() => {
                 heard.progress = true;
                 let (done, total) = heard.weigher.take(&progress);
+                let speed = (heard.pace).take(&progress.part, progress.speed, Instant::now());
                 if progress.finished {
                     work_dir::drop_pieces(&spec.work_dir);
                 }
                 let is_due = heard.told.is_none_or(|told| told.elapsed() >= PROGRESS);
                 if !spec.live && (is_due || progress.finished) {
                     heard.told = Some(Instant::now());
-                    (self.tell)(News::Progress {
-                        done,
-                        total,
-                        speed: progress.speed,
-                    });
+                    (self.tell)(News::Progress { done, total, speed });
                 }
             }
             Some(Event::Post {

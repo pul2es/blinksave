@@ -103,6 +103,10 @@ impl Release {
         Ok(sum)
     }
 
+    pub fn size(&self, net: &Net) -> Option<u64> {
+        net.size(&format!("{}/{}", self.files, self.archive))
+    }
+
     pub fn fetch(
         &self,
         net: &Net,

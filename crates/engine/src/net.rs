@@ -121,7 +121,7 @@ impl Net {
 
     /// The address the server sends us on to, without going there.
     pub fn redirect(&self, url: &str) -> Result<String, NetError> {
-        let (answer, _) = self.get_one(url, None, None)?;
+        let (answer, _) = self.get_one(url, None, None, false)?;
         if !answer.status().is_redirection() {
             good(answer)?;
             return Err(NetError::Unexpected("the server did not name a release"));
@@ -138,6 +138,12 @@ impl Net {
         let mut answer = good(answer)?;
         let body = answer.body_mut().with_config().limit(LONGEST_TEXT);
         body.read_to_string().map_err(|error| broken(&host, error))
+    }
+
+    /// How long a file is, if the server tells.
+    pub fn size(&self, url: &str) -> Option<u64> {
+        let (answer, _) = self.follow(url, None, Some(TEXT), true).ok()?;
+        header(&good(answer).ok()?, CONTENT_LENGTH)?.parse().ok()
     }
 
     /// Downloads to `<to>.partial`, goes on with what is there from an earlier time, and gives the
@@ -257,19 +263,29 @@ impl Net {
         file.sync_all().map_err(NetError::File)
     }
 
-    /// Follows redirects here and not in `ureq`, so that an error names the host that failed.
-    /// Returns that of the answer, too.
     fn get(
         &self,
         url: &str,
         from: Option<u64>,
         whole: Option<Duration>,
     ) -> Result<(Response<Body>, String), NetError> {
+        self.follow(url, from, whole, false)
+    }
+
+    /// Follows redirects here and not in `ureq`, so that an error names the host that failed.
+    /// Returns that of the answer, too.
+    fn follow(
+        &self,
+        url: &str,
+        from: Option<u64>,
+        whole: Option<Duration>,
+        head: bool,
+    ) -> Result<(Response<Body>, String), NetError> {
         let started = Instant::now();
         let mut url = url.to_owned();
         for _ in 0..REDIRECTS {
             let left = whole.map(|whole| whole.saturating_sub(started.elapsed()));
-            let (answer, host) = self.get_one(&url, from, left)?;
+            let (answer, host) = self.get_one(&url, from, left, head)?;
             let next = header(&answer, LOCATION).filter(|_| answer.status().is_redirection());
             let Some(next) = next else {
                 return Ok((answer, host));
@@ -284,16 +300,22 @@ impl Net {
         Err(NetError::Unexpected("the server leads in a circle"))
     }
 
-    /// `whole` limits the time until the last byte of the answer.
+    /// `whole` limits the time until the last byte of the answer. With `head` only the head of the
+    /// answer is asked for.
     fn get_one(
         &self,
         url: &str,
         from: Option<u64>,
         whole: Option<Duration>,
+        head: bool,
     ) -> Result<(Response<Body>, String), NetError> {
         let host = host(url).ok_or(NetError::Unexpected("the address makes no sense"))?;
         let proxy = proxy_for(url, &host);
-        let mut request = self.agent.get(url);
+        let mut request = if head {
+            self.agent.head(url)
+        } else {
+            self.agent.get(url)
+        };
         if let Some(from) = from {
             request = request.header(RANGE, format!("bytes={from}-"));
         }
