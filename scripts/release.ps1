@@ -1,10 +1,11 @@
 # Makes a release in target\dist\<version>: installer, zip, and the signed latest.json that the
 # app looks for. Works in Windows PowerShell 5.1 and in PowerShell 7.
 #
-#   scripts\release.ps1 -Version 0.1.0 -Notes 'What is new'
+#   scripts\release.ps1 -Version 0.1.0 -Notes 'What is new' -Key <the secret key>
 #
+# The path of the secret key can stand in the environment variable BLINKSAVE_KEY instead.
 # It uploads only with -Publish. A trial can take a program that is built already (-Exe) and
-# another key pair (-Key, -PublicKey); what comes out of a trial cannot be published.
+# another public key (-PublicKey); what comes out of a trial cannot be published.
 #
 # A plain `cargo build --release` leaves the builder's home folder in the program (in panic
 # messages) and needs the Visual C++ runtime. This one does not.
@@ -12,15 +13,15 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string]$Notes = '',
     [string]$Exe,
-    [string]$Key,
+    [string]$Key = $env:BLINKSAVE_KEY,
     [string]$PublicKey,
     [string]$Out,
     [switch]$Publish
 )
 
 $ErrorActionPreference = 'Stop'
-if ($Publish -and ($Exe -or $Key -or $PublicKey)) {
-    throw 'A trial cannot be published: leave out -Exe, -Key and -PublicKey.'
+if ($Publish -and ($Exe -or $PublicKey)) {
+    throw 'A trial cannot be published: leave out -Exe and -PublicKey.'
 }
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'target\dist'
@@ -36,8 +37,9 @@ function Find-Program([string[]]$Places, [string]$Advice) {
 }
 
 # Everything that can be missing is looked for before the long build.
-if (-not $Key) { $Key = Join-Path $userHome 'blinksave.key' }
-if (-not (Test-Path -LiteralPath $Key)) { throw "The secret key is missing: $Key" }
+if (-not $Key) { throw 'Name the secret key with -Key or in the environment variable BLINKSAVE_KEY.' }
+if (-not (Test-Path -LiteralPath $Key)) { throw "The secret key is not there: $Key" }
+$Key = (Resolve-Path -LiteralPath $Key).ProviderPath
 if (-not $PublicKey) { $PublicKey = Join-Path $root 'crates\engine\keys\update.pub' }
 $rsign = Find-Program (Join-Path $cargoHome 'bin\rsign.exe') `
     'rsign is missing: cargo install rsign2 --version 0.7.0 --locked'

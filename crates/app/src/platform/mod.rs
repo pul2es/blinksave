@@ -1,6 +1,7 @@
 //! What depends on the operating system.
 
 mod clock;
+mod dlls;
 mod handle;
 mod hands;
 mod motion;
@@ -12,6 +13,7 @@ mod taskbar;
 mod window_fit;
 
 pub use clock::{Day, Local};
+pub use dlls::from_windows_only;
 pub use handle::{give_way, handle_of, is_in_front, say};
 pub use motion::animations_enabled;
 pub use open::{Outcome, open_file, show_in_folder};

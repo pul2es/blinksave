@@ -98,6 +98,7 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
     let wide = |text: String| (!tiny).then_some(text);
     let what = || what(&job.choice, height(job));
     Some(match &job.state {
+        State::Reading | State::Waiting if around.no_tools => Line::plain("Waiting for the tools"),
         State::Reading if around.slow => Line::plain("Reading the link..."),
         State::Starting if around.slow => Line::plain("Starting..."),
         State::Pausing if around.slow => Line::plain("Pausing..."),
@@ -107,7 +108,6 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             Line::plain(around.hidden.clone().unwrap_or_default())
         }
         State::Ready => Line::plain(joined([Some(site(job)), around.hidden.clone()])),
-        State::Waiting if around.no_tools => Line::plain("Waiting for the tools"),
         State::Waiting => {
             let size = wanted(job).filter(|_| around.videos.is_none());
             let size = size.map(self::size).and_then(wide);

@@ -63,6 +63,7 @@ impl Global for OnlyInstance {}
 
 /// The whole life of the app, in the order in which things must start.
 pub fn run() {
+    platform::from_windows_only();
     let exe = std::env::current_exe().expect("Windows names the running program");
     let started = how_started(std::env::args_os().skip(1));
     let paths = Paths::from_env();
