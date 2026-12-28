@@ -24,6 +24,8 @@ pub enum Event {
         title: String,
         format_id: String,
         parts: Vec<Option<u64>>,
+        /// It comes in many small pieces, each a file of its own until the end.
+        in_pieces: bool,
     },
     /// Whether it is on air, which is not known before of a video in a playlist.
     Live(bool),
@@ -171,6 +173,8 @@ struct RawVideo {
     id: Option<String>,
     title: Option<String>,
     format_id: Option<String>,
+    /// Of joined formats all of them: "https+m3u8_native".
+    protocol: Option<String>,
     #[serde(flatten)]
     size: Size,
 }
@@ -193,10 +197,14 @@ impl Size {
 }
 
 fn formats((video, parts): (RawVideo, Vec<Size>)) -> Event {
+    let protocol = video.protocol.unwrap_or_default();
     Event::Formats {
         id: shorten(video.id.unwrap_or_default()),
         title: shorten(video.title.unwrap_or_default()),
         format_id: video.format_id.unwrap_or_default(),
+        in_pieces: ["m3u8", "dash_segments", "ism", "f4m"]
+            .iter()
+            .any(|kind| protocol.contains(kind)),
         parts: if parts.is_empty() {
             vec![video.size.bytes()]
         } else {

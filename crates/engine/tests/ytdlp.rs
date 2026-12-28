@@ -130,13 +130,14 @@ fn markers_are_read_on_both_pipes() {
     );
     assert_eq!(
         both(
-            r#"@@META [{"id": "abc", "title": "Cat \ud83d\ude3a @@DONE x", "format_id": "137+140"},[{"format_id": "137", "filesize": 20000}, {"format_id": "140"}]]"#
+            r#"@@META [{"id": "abc", "title": "Cat \ud83d\ude3a @@DONE x", "format_id": "137+140", "protocol": "https+m3u8_native"},[{"format_id": "137", "filesize": 20000}, {"format_id": "140"}]]"#
         ),
         Some(Event::Formats {
             id: "abc".into(),
             title: "Cat 😺 @@DONE x".into(),
             format_id: "137+140".into(),
             parts: vec![Some(20000), None],
+            in_pieces: true,
         })
     );
     assert_eq!(both("@@LIVE true"), Some(Event::Live(true)));
@@ -150,6 +151,7 @@ fn markers_are_read_on_both_pipes() {
             title: "Cat".into(),
             format_id: "18".into(),
             parts: vec![Some(7)],
+            in_pieces: false,
         })
     );
     assert_eq!(
@@ -205,6 +207,18 @@ fn every_problem_is_recognised() {
         ]);
         let expected = "Postprocessing: Conversion failed!";
         assert_eq!(found, Problem::Other(expected.into()), "{warning}");
+    }
+
+    // The reason stands above the error when a piece is missing.
+    for (cause, expected) in [
+        ("Connection aborted.", Problem::Network),
+        ("HTTP Error 404: Not Found", Problem::SiteChanged),
+    ] {
+        let found = classify(&[
+            format!("ERROR: \r[download] Got error: {cause}. Giving up after 10 retries"),
+            "ERROR: fragment 15 not found, unable to continue".into(),
+        ]);
+        assert_eq!(found, expected);
     }
 
     // The marker lines share the pipe, but they are no message.

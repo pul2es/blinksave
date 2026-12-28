@@ -321,6 +321,7 @@ impl Run<'_> {
             if choice.kind == Kind::Audio && !spec.live {
                 work_dir::drop_half_converted(&dir, choice.container).map_err(problem)?;
             }
+            work_dir::drop_joined(&dir).map_err(problem)?;
             heard.file = None;
             heard.errors.clear();
             let exit = self.fetch(&spec, &mut heard)?;
@@ -442,13 +443,14 @@ impl Run<'_> {
                 title,
                 format_id,
                 parts,
+                in_pieces,
             }) => {
                 let joins = parts.len() > 1;
                 heard.weigher.expect(parts);
                 let present = work_dir::bytes(&spec.work_dir);
                 if let Some(size) = heard.weigher.expected().filter(|_| !spec.live) {
-                    // Joining makes a second copy.
-                    let copy = if joins { size } else { 0 };
+                    // Joining makes a second copy, of formats as of pieces.
+                    let copy = if joins || in_pieces { size } else { 0 };
                     let missing = size.saturating_sub(present) + copy;
                     let other = heard.elsewhere.as_deref();
                     heard.too_large = self.is_full(&spec.work_dir, missing)
@@ -467,6 +469,9 @@ impl Run<'_> {
             Some(Event::Progress(progress)) if heard.formats && heard.step.is_none() => {
                 heard.progress = true;
                 let (done, total) = heard.weigher.take(&progress);
+                if progress.finished {
+                    work_dir::drop_pieces(&spec.work_dir);
+                }
                 let is_due = heard.told.is_none_or(|told| told.elapsed() >= PROGRESS);
                 if !spec.live && (is_due || progress.finished) {
                     heard.told = Some(Instant::now());
