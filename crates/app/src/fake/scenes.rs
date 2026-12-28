@@ -130,9 +130,6 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
             for ix in 0..FILMS.len() {
                 saved(world, ix, ix == 2);
             }
-            if let State::Saved(file) = &world.rows[4].job.state {
-                let _ = fs::remove_file(&file.path);
-            }
         }
         "failed" => failed(world),
         "playlist" => {
@@ -173,6 +170,11 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
     }
     world.tools_held = scene == "first" || scene == "tools-failed";
     history(world, if scene == "history-500" { 500 } else { 8 });
+    if scene == "saved"
+        && let Some(State::Saved(file)) = world.rows.get(4).map(|row| &row.job.state)
+    {
+        let _ = fs::remove_file(&file.path);
+    }
 }
 
 // ---- Rows ----
@@ -403,6 +405,8 @@ pub fn videos(world: &mut World, of: &Job, count: usize) -> Vec<Job> {
     let video = |ix| {
         let id = world.new_id();
         let mut job = film_job(world, id, ix, State::Ready, 0);
+        // Others for each round, if there are more.
+        job.thumb = picture(FILMS[ix % FILMS.len()].1 + ix / FILMS.len() * 6);
         job.group = Some(of.id);
         job.choice = of.choice.clone();
         job

@@ -265,7 +265,7 @@ fn reason(problem: &Problem) -> (String, String) {
     let (long, short) = match problem {
         Problem::NeedsSignIn => (
             "the site wants a sign-in. Sign in with Firefox, then retry",
-            "Sign in with Firefox, then retry",
+            "Sign in with Firefox",
         ),
         Problem::CookiesStale => (
             "the sign-in has ended. Sign in again with Firefox, then retry",
@@ -281,7 +281,7 @@ fn reason(problem: &Problem) -> (String, String) {
         ),
         Problem::AgeCheck => (
             "the site wants your account to prove its age",
-            "The site wants a proof of age",
+            "Your age is not proven",
         ),
         Problem::Private => ("this video is private", "This video is private"),
         Problem::Gone => (
@@ -290,22 +290,19 @@ fn reason(problem: &Problem) -> (String, String) {
         ),
         Problem::Region => (
             "this video is not available in your country",
-            "Not available in your country",
+            "Not in your country",
         ),
         Problem::Unsupported => ("this site is not supported", "This site is not supported"),
-        Problem::Drm => (
-            "this video is copy-protected",
-            "This video is copy-protected",
-        ),
+        Problem::Drm => ("this video is copy-protected", "Copy-protected video"),
         Problem::RateLimited => (
             "the site has had too many requests. Wait a while, then retry",
-            "Too many requests, wait a while",
+            "Too many requests",
         ),
         Problem::Network => ("the site did not answer", "The site did not answer"),
         Problem::DiskFull => ("there is no room on the disk", "No room on the disk"),
         Problem::NoAccess => (
             "the folder cannot be written to",
-            "The folder is write-protected",
+            "Can't write to the folder",
         ),
         Problem::SiteChanged => ("the site has changed", "The site has changed"),
         Problem::Stuck => ("nothing arrived for a long time", "Nothing arrived"),

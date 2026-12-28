@@ -22,11 +22,14 @@ const LOOKS: [Colours; 6] = [
 
 /// Writes them into `folder` and gives their paths. Without them the window
 /// shows its stand-in, so a failure is no matter.
-pub fn draw(folder: &Path) -> Vec<PathBuf> {
+pub fn draw(folder: &Path, count: usize) -> Vec<PathBuf> {
     let _ = fs::create_dir_all(folder);
-    let files = LOOKS.iter().enumerate().map(|(ix, look)| {
+    let files = LOOKS.iter().cycle().take(count).enumerate();
+    let files = files.map(|(ix, look)| {
         let file = folder.join(format!("scene-{ix}.bmp"));
-        let _ = fs::write(&file, bitmap(look, ix as f32));
+        if !file.exists() {
+            let _ = fs::write(&file, bitmap(look, ix as f32));
+        }
         file
     });
     files.collect()

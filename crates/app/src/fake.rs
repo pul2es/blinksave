@@ -42,7 +42,10 @@ impl FakeBackend {
         thread::Builder::new()
             .name("fake engine".into())
             .spawn(move || {
-                let pictures = pictures::draw(&Paths::from_env().local.join("thumbnails"));
+                // Enough to fill the picture memory more than once.
+                let count = if scene.ends_with("-500") { 240 } else { 6 };
+                let folder = Paths::from_env().local.join("thumbnails");
+                let pictures = pictures::draw(&folder, count);
                 let mut world = World::new(tell, settings);
                 scenes::set_up(&mut world, &scene, &pictures);
                 world.run(&heard);

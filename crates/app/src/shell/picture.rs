@@ -143,7 +143,7 @@ impl Pictures {
             .justify_center()
             // Its colour would show at the round corners of the picture.
             .when(shown < 1., |d| {
-                d.bg(rgb(p.row_hovered()))
+                d.bg(p.over(0.07))
                     .child(icon(sign, p.on_page(0.6)).opacity(1. - shown))
             })
             .children(picture.map(|(image, t)| {
