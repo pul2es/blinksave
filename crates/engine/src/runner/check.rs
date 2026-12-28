@@ -57,8 +57,6 @@ const UNEVEN: f64 = 2.0;
 const HOLE: f64 = 0.2;
 /// A still picture is one long frame, but most films have frames of one length.
 const STILL: f64 = 10.0;
-/// A hole that a promise in whole seconds cannot tell.
-const ROUNDED: f64 = 1.0;
 
 /// Shorter by more than this, and by more than a tenth, is too short. Some sites round to minutes.
 const MISSING: f64 = 30.0;
@@ -326,11 +324,7 @@ pub(super) fn judge(facts: &Facts, reach: Option<Reach>, bytes: u64, promise: &P
     let short = told
         .zip(promised)
         .is_some_and(|(length, promised)| is_too_short(length, promised));
-    let has_holes = reach.as_ref().zip(told).is_some_and(|(reach, told)| {
-        // Streams with advertisements jump in time, and are still as long as the site says.
-        let is_all = promised.is_some_and(|promised| told - reach.holes >= promised - 1.0);
-        promise.in_pieces && reach.holes > HOLE && (!is_all || reach.holes <= ROUNDED)
-    });
+    let has_holes = promise.in_pieces && reach.as_ref().is_some_and(|reach| reach.holes > HOLE);
     let ends_apart = |(reach, told): (&Reach, f64)| told - reach.end > UNEVEN;
     let uneven = has_holes || reach.as_ref().zip(told).is_some_and(ends_apart);
     let uneven = uneven && !promise.own_gaps;
@@ -370,7 +364,7 @@ mod tests {
     #[test]
     fn a_hole_beside_a_broken_piece_is_never_the_sites_own() {
         let answer = r#"{"streams": [{"index": 0, "codec_type": "audio", "codec_name": "aac"}],
-            "format": {"format_name": "mov,mp4", "duration": "60"}}"#;
+            "format": {"format_name": "mov,mp4", "duration": "60.9"}}"#;
         let facts = Facts::read(answer).unwrap();
         let of = |broken, packets: &str| {
             let promise = Promise {
@@ -393,6 +387,8 @@ mod tests {
         let hole = &packets(50..51);
         assert!(matches!(of(true, hole), Verdict::Bad(BREAKS_OFF)));
         assert!(matches!(of(false, hole), Verdict::Doubtful(_)));
+        // As long as the site says in whole seconds, even without what is missing.
+        assert!(matches!(of(false, &packets(50..53)), Verdict::Doubtful(_)));
         assert!(matches!(of(true, &packets(0..0)), Verdict::Good(_)));
         assert!(matches!(of(false, ""), Verdict::Bad(UNPLAYABLE)));
         // The head says 60 seconds, and there are 40.

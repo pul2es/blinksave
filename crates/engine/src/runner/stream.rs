@@ -140,6 +140,12 @@ impl Piece {
         Piece(tracks)
     }
 
+    /// Where its picture and sound end, as one number to compare.
+    pub fn end(&self) -> u64 {
+        let ends = self.0.values().map(|track| track.last as u64);
+        ends.fold(0, |all, end| all.wrapping_mul(31).wrapping_add(end))
+    }
+
     /// The end of the sound after that of the picture.
     fn lag(&self) -> Option<i64> {
         let last = |sound| {
@@ -217,7 +223,7 @@ pub(super) fn ends_early(pieces: &[Piece]) -> (Vec<usize>, bool) {
             });
             // A still picture may stay for long, if the sound goes on.
             (a.is_sound || !has_sound) && is_wide
-                || a.is_cut() && (a.is_sound || breaks(id, border) == Some(true))
+                || a.is_cut()
                 || counted.get(&id) == Some(&true) && breaks(id, border) == Some(true)
         })
     };
@@ -225,14 +231,19 @@ pub(super) fn ends_early(pieces: &[Piece]) -> (Vec<usize>, bool) {
         .filter(|at| is_early(&borders[*at]))
         .collect();
 
-    let has_jump = borders.iter().any(|(one, next)| {
-        let both = one
+    // Before another film nothing tells whether it is whole.
+    let jumps = |(one, next): &(&Piece, &Piece)| {
+        let mut both = one
             .0
             .iter()
             .filter_map(|(id, a)| Some((a, next.0.get(id)?)));
-        both.into_iter()
-            .any(|(a, b)| is_jump(after(a.last, b.first)))
-    });
+        both.any(|(a, b)| is_jump(after(a.last, b.first)))
+    };
+    let jumps: Vec<usize> = (0..borders.len())
+        .filter(|at| jumps(&borders[*at]))
+        .collect();
+    let has_jump = !jumps.is_empty();
+    early.extend(jumps);
 
     // Nothing follows the last one.
     if let Some(last) = pieces.last() {
@@ -319,7 +330,7 @@ pub(super) mod tests {
         // An advertisement with a clock of its own, counted anew.
         let mut jump = whole.clone();
         jump[2] = piece(50_000, &mut [3, 9]);
-        assert_eq!(early(&jump), [0; 0]);
+        assert_eq!(early(&jump), [1, 2]);
         let jump: Vec<Piece> = jump.iter().map(|bytes| Piece::read(bytes)).collect();
         assert!(ends_early(&jump).1);
         // A site that counts anew in each piece.
