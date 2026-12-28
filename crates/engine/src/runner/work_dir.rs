@@ -1,6 +1,6 @@
 //! The folder one job works in. Only files in it are ever deleted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
@@ -24,6 +24,8 @@ const MEDIA: &str = "media.";
 pub(super) const KEPT: &str = "kept.mkv";
 /// For the temporary files of the programs. yt-dlp puts a copy of all cookies there.
 const TEMP: &str = "tmp";
+/// Between the name of a file and the number of its piece.
+const PIECE: &str = ".part-Frag";
 const FINISHED: &str = "finished.json";
 
 /// Endings of files that stand beside the media and are not media.
@@ -70,6 +72,7 @@ impl Finished {
             path: placing.to,
             bytes: placing.bytes,
             without_subs: placing.without_subs,
+            height: None,
         })
     }
 
@@ -110,6 +113,43 @@ pub(super) fn prepare(dir: &Path, fresh: bool) -> io::Result<()> {
         fs::remove_dir_all(dir)?;
     }
     fs::create_dir_all(dir)
+}
+
+/// Lets a video that comes in pieces be put together anew from its whole pieces. yt-dlp would add
+/// to what is joined already, but a run that was cut off can have left a piece in it twice or by
+/// half. Anything else goes on where it was.
+pub(super) fn drop_joined(dir: &Path) -> io::Result<()> {
+    drop_pieces(dir);
+    let files = files(dir);
+    let media = |name: &str| {
+        let end = name
+            .find(PIECE)
+            .or_else(|| name.strip_suffix(".ytdl").map(str::len));
+        end.map(|end| name[..end].to_owned())
+    };
+    let in_pieces: BTreeSet<String> = files.iter().filter_map(|(name, _)| media(name)).collect();
+    for (name, path) in files {
+        let is_joined = [".part", ".ytdl"].iter().any(|ending| {
+            let media = name.strip_suffix(ending);
+            media.is_some_and(|media| in_pieces.contains(media))
+        });
+        let is_half = name.contains(PIECE) && name.ends_with(".part");
+        if is_joined || is_half {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the pieces of those files that are whole.
+pub(super) fn drop_pieces(dir: &Path) {
+    for (name, path) in files(dir) {
+        let media = name.find(PIECE).map(|end| dir.join(&name[..end]));
+        if media.is_some_and(|media| media.exists()) {
+            // What stays goes with the folder.
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Removes what a stopped conversion has left. yt-dlp would take half a file for a whole one.
@@ -216,4 +256,37 @@ fn files(dir: &Path) -> Vec<(String, PathBuf)> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_whole_pieces_are_used_again() {
+        let dir = std::env::temp_dir().join(format!("blinksave-pieces-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // The first is whole, the second was being joined, the third was never in pieces.
+        for name in [
+            "media.a+b.fa.mp4",
+            "media.a+b.fa.mp4.part-Frag1",
+            "media.a+b.fb.m4a.part",
+            "media.a+b.fb.m4a.ytdl",
+            "media.a+b.fb.m4a.part-Frag1",
+            "media.a+b.fb.m4a.part-Frag2.part",
+            "media.22.mp4.part",
+        ] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        drop_joined(&dir).unwrap();
+        let mut left: Vec<String> = files(&dir).into_iter().map(|(name, _)| name).collect();
+        left.sort();
+        let expected = [
+            "media.22.mp4.part",
+            "media.a+b.fa.mp4",
+            "media.a+b.fb.m4a.part-Frag1",
+        ];
+        assert_eq!(left, expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

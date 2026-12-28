@@ -166,6 +166,7 @@ fn state(header: &Job, videos: &[&Job], done: u64) -> State {
         path: header.folder.clone(),
         bytes: 0,
         without_subs: false,
+        height: None,
     };
     for job in videos {
         if let State::Saved(file) = &job.state {

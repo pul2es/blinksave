@@ -25,6 +25,14 @@ fn main() {
             print_lines();
             exit(7);
         }
+        // Tells what reached it: the arguments, two variables and the folder.
+        Some("tell") => {
+            let var = |name| std::env::var(name).unwrap_or_default();
+            let dir = std::env::current_dir().expect("a folder");
+            println!("{:?}", &args[1..]);
+            println!("{}|{}|{}", var("path"), var("TMP"), dir.display());
+            println!("{}", std::io::stdin().lines().count());
+        }
         Some("sleep") => sleep(Duration::from_secs(60)),
         // Stands for a tool that is started for the first time. The archive says if it works.
         _ if args.last().is_some_and(|arg| arg.ends_with("-version")) => {

@@ -60,6 +60,10 @@ pub struct SavedFile {
     /// Chosen subtitles are missing, because the site refused them.
     #[serde(default)]
     pub without_subs: bool,
+    /// Of the picture in it, by the usual name: 1080 also for a wide film of 1920x804. None: it is
+    /// sound only, or not known.
+    #[serde(default)]
+    pub height: Option<u32>,
 }
 
 /// One link: a video, or the header of a playlist, whose videos are jobs with its id as `group`.
@@ -354,31 +358,6 @@ impl Queue {
         change(self.jobs.iter_mut().find(|job| job.id == id)?);
         self.changed();
         self.get(id)
-    }
-
-    /// Goes through all jobs and writes once.
-    pub fn change_all(&mut self, change: impl FnMut(&mut Job)) {
-        self.jobs.iter_mut().for_each(change);
-        self.changed();
-    }
-
-    pub fn progress(&mut self, id: JobId, done: u64, total: Option<u64>, speed: Option<f64>) {
-        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
-            job.done = done;
-            job.total = total;
-            job.speed = speed;
-            self.saving.unsaved = true;
-            self.save_if_due();
-        }
-    }
-
-    /// Moves a job to this place in the list, or to the end if the list is shorter.
-    pub fn move_to(&mut self, id: JobId, place: usize) {
-        if let Some(at) = self.jobs.iter().position(|job| job.id == id) {
-            let job = self.jobs.remove(at);
-            self.jobs.insert(place.min(self.jobs.len()), job);
-            self.changed();
-        }
     }
 
     /// Brings the jobs into this order. Those it does not name come last.

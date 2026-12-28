@@ -48,6 +48,7 @@ fn saved() -> State {
         path: PathBuf::from("C:\\Videos\\v.mp4"),
         bytes: 7,
         without_subs: false,
+        height: Some(1080),
     })
 }
 
@@ -63,6 +64,7 @@ fn entry(title: &str) -> HistoryEntry {
             path: PathBuf::from("C:\\Videos\\v.mp4"),
             bytes: 7,
             without_subs: false,
+            height: Some(1080),
         },
         when: SystemTime::now(),
         thumbnail: None,
@@ -244,7 +246,7 @@ fn a_held_queue_file_is_read_later_and_not_lost() {
     let (mut queue, _) = Queue::open_with(&folder.0, Waits { held, again });
     let started = Instant::now();
     queue.change(kept, |job| job.state = State::Waiting);
-    queue.move_to(kept, 1);
+    queue.set_order(&[removed, kept, newest]);
     assert!(started.elapsed() < held);
 
     let (mut queue, opened) = Queue::open_with(&folder.0, SHORT);
