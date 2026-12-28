@@ -517,11 +517,12 @@ impl World {
                     self.history.sort_by_key(|entry| entry.when);
                 }
             }
-            // As with the engine, the entry stays.
+            // As with the engine, the entry stays, and the answer comes later.
             HistoryCommand::DeleteFile(id) => {
                 if let Some(entry) = self.history.iter().find(|entry| entry.id == id) {
-                    files::recycle(entry.file.path.clone());
+                    files::delete(id, entry.file.path.clone(), self.tell.clone());
                 }
+                return;
             }
             HistoryCommand::Again(id) => {
                 let entry = self.history.iter().find(|entry| entry.id == id);

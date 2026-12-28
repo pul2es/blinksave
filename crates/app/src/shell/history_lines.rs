@@ -3,6 +3,7 @@
 //! view has to be drawn. Everything here counts in pixels at 100 % zoom.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     ops::Range,
     time::{Duration, Instant},
@@ -58,6 +59,9 @@ impl Line {
 pub(super) struct Index {
     /// In the order of the history.
     entries: Vec<(Day, String)>,
+    /// Their places, the newest first. The clock may have been moved back, so
+    /// the order in which they came is not enough.
+    newest: Vec<usize>,
 }
 
 impl Index {
@@ -67,8 +71,11 @@ impl Index {
             let text = format!("{} {} {what}", entry.title, entry.site);
             (Local::of(entry.when).day, text.to_lowercase())
         });
+        let mut newest: Vec<_> = (0..history.len()).collect();
+        newest.sort_by_key(|ix| Reverse((history[*ix].when, history[*ix].id)));
         Self {
             entries: entries.collect(),
+            newest,
         }
     }
 }
@@ -85,7 +92,8 @@ impl Lines {
         let search = search.to_lowercase();
         let words: Vec<_> = search.split_whitespace().collect();
         let (mut all, mut y, mut last) = (Vec::new(), 0., None);
-        for (ix, (entry, (day, text))) in history.iter().zip(&index.entries).enumerate().rev() {
+        for &ix in &index.newest {
+            let (entry, (day, text)) = (&history[ix], &index.entries[ix]);
             if !words.iter().all(|word| text.contains(word)) {
                 continue;
             }

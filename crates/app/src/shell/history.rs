@@ -3,7 +3,7 @@
 use std::{cell::Cell, ops::Range, path::PathBuf, time::Duration};
 
 use blinksave_engine::{
-    api::{Command, HistoryCommand},
+    api::{Command, Deleted, HistoryCommand},
     history::HistoryEntry,
     settings::Tab,
 };
@@ -20,7 +20,7 @@ use super::{
     Shell,
     controls::{row_button, small_button, small_menu_button},
     history_lines::{DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What},
-    looking::{Looking, went_away},
+    looking::Looking,
     menu::{Entry, Menu},
     parts::{bar_beside, heading, tip},
     picture::Frame,
@@ -59,8 +59,8 @@ pub(super) struct HistoryPage {
     picked: Option<u64>,
     /// The mouse is over the list, and over nothing that covers it.
     mouse: bool,
-    /// The row under the mouse in the last frame.
-    under_mouse: Cell<Option<u64>>,
+    /// The row that was lit in the last frame.
+    lit: Cell<Option<u64>>,
     looking: Looking,
     /// Their files are on the way to the Recycle Bin.
     deleting: Vec<u64>,
@@ -119,7 +119,7 @@ impl HistoryPage {
             glide: Glide::default(),
             picked: None,
             mouse: false,
-            under_mouse: Cell::default(),
+            lit: Cell::default(),
             looking,
             deleting: Vec::new(),
             _clock: clock,
@@ -174,11 +174,11 @@ impl Shell {
         page.looking.look_again();
         page.index = Index::of(&self.history);
         let first = !std::mem::replace(&mut page.told, true);
-        self.finish_deleting(cx);
 
         let page = &mut self.history_page;
         let ids: std::collections::HashSet<_> = self.history.iter().map(|e| e.id).collect();
         page.looking.keep(|id| ids.contains(&id));
+        page.deleting.retain(|id| ids.contains(id));
         page.today = Local::now().day;
         let search = self.search.read(cx).value();
         let lines = Lines::new(&self.history, &page.index, &search, page.today);
@@ -284,41 +284,23 @@ impl Shell {
         }
     }
 
-    /// The engine tells the history again after it has tried to delete a file.
-    /// Whether it is gone has to be looked for. Only then the entry goes too.
-    fn finish_deleting(&mut self, cx: &mut Context<Self>) {
-        for id in self.history_page.deleting.clone() {
-            let Some(entry) = self.entry(id) else {
-                self.history_page.deleting.retain(|other| *other != id);
-                continue;
-            };
-            let (file, title) = (entry.file.path.clone(), quoted(&entry.title));
-            let gone = went_away(file.clone());
-            cx.spawn(async move |this, cx| {
-                let gone = gone.recv().await.unwrap_or(false);
-                let _ = this.update(cx, |this, cx| this.deleted(id, &title, file, gone, cx));
-            })
-            .detach();
-        }
-    }
-
-    fn deleted(&mut self, id: u64, title: &str, file: PathBuf, gone: bool, cx: &mut Context<Self>) {
-        // Another look at it was quicker.
-        if !self.history_page.deleting.contains(&id) || self.entry(id).is_none() {
-            return;
-        }
-        if !gone {
-            self.history_page.deleting.retain(|other| *other != id);
-            self.show_toast(
-                format!("Couldn't delete {title}: another program may be using it"),
-                None,
-                cx,
-            );
-            return;
-        }
+    pub(super) fn file_deleted(&mut self, id: u64, outcome: Deleted, cx: &mut Context<Self>) {
+        self.history_page.deleting.retain(|other| *other != id);
+        let Some(entry) = self.entry(id) else { return };
+        let (file, title) = (entry.file.path.clone(), quoted(&entry.title));
+        let (text, undo) = match outcome {
+            Deleted::InBin => {
+                let undo = Action::undo(move |this, _, cx| this.undo_delete(id, file.clone(), cx));
+                (format!("{title} moved to the Recycle Bin"), Some(undo))
+            }
+            Deleted::ForGood => (format!("{title} deleted"), None),
+            Deleted::Not(reason) => {
+                self.show_toast(format!("Couldn't delete {title}: {reason}"), None, cx);
+                return;
+            }
+        };
         self.send(Command::History(HistoryCommand::Remove(id)));
-        let undo = Action::undo(move |this, _, cx| this.undo_delete(id, file.clone(), cx));
-        self.show_toast(format!("{title} moved to the Recycle Bin"), Some(undo), cx);
+        self.show_toast(text, undo, cx);
     }
 
     fn undo_delete(&mut self, id: u64, file: PathBuf, cx: &mut Context<Self>) {
@@ -373,7 +355,11 @@ impl Shell {
         let many = (((view.end - view.start) / ROW) as isize - 1).max(1);
         // On a button of the row, these keys are for the button.
         let on_row = page.focus.is_focused(window);
+        // The mouse has left the list, so no row shows: these keys only bring
+        // the picked one back.
+        let shows = page.lit.get() == Some(picked);
         let next = match e.keystroke.key.as_str() {
+            "enter" | "delete" if on_row && !shows => Some(picked),
             "down" => lines.step(picked, 1),
             "up" => match lines.step(picked, -1) {
                 None => {
@@ -428,6 +414,21 @@ impl Shell {
         }
     }
 
+    /// While the list has the keyboard, the row that the mouse lights is the one
+    /// that the keys act on.
+    fn follow_mouse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.history_page.focus.clone();
+        if window.last_input_was_keyboard() || !focus.contains_focused(window, cx) {
+            return;
+        }
+        let lit = self.lit_row(window, cx);
+        if lit.is_some() && lit != self.history_page.picked {
+            self.history_page.picked = lit;
+            // A button of the other row may have had it.
+            focus.focus(window, cx);
+        }
+    }
+
     /// The row whose ground shows: there is never more than one.
     fn lit_row(&self, window: &Window, cx: &Context<Self>) -> Option<u64> {
         let page = &self.history_page;
@@ -449,7 +450,7 @@ impl Shell {
     // ---- Drawing ----
 
     /// Call this before the sheet is drawn.
-    pub(super) fn prepare_history(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn prepare_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.follow_clock(cx);
         let page = &mut self.history_page;
         if page
@@ -471,6 +472,10 @@ impl Shell {
                 _ => None,
             });
         }
+        self.follow_mouse(window, cx);
+        let page = &mut self.history_page;
+        let view = page.view(window);
+        let seen = page.lines.between(view.start, view.end);
         let files = seen.iter().filter_map(|line| match line.what {
             What::Entry(ix) => self.history.get(ix),
             What::Day(_) => None,
@@ -511,7 +516,7 @@ impl Shell {
         let p = &self.palette;
         let page = &self.history_page;
         let lit = self.lit_row(window, cx);
-        page.under_mouse.set(lit);
+        page.lit.set(lit);
         let view = page.view(window);
         let more = if page.moving.is_some() { FARTHEST } else { 0. };
         let mut drawn = Vec::new();
@@ -565,7 +570,7 @@ impl Shell {
                     }))
                     .on_mouse_move(cx.listener(|this, _: &MouseMoveEvent, window, cx| {
                         let lit = this.lit_row(window, cx);
-                        if lit != this.history_page.under_mouse.get() {
+                        if lit != this.history_page.lit.get() {
                             cx.notify();
                         }
                     }))

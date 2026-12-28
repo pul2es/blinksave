@@ -6,11 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{Receiver, Sender, channel},
     thread,
-    time::Duration,
 };
-
-/// A file that another program holds can go a moment later.
-const AGAIN: Duration = Duration::from_millis(700);
 
 /// The id of an entry of the history, and its file.
 type Wanted = Vec<(u64, PathBuf)>;
@@ -105,20 +101,4 @@ fn look(wanted: &Receiver<(u32, Wanted)>, tell: &async_channel::Sender<Answer>) 
             next += 1;
         }
     }
-}
-
-/// Whether the file went away. Tells once.
-pub(super) fn went_away(file: PathBuf) -> async_channel::Receiver<bool> {
-    let (tell, answer) = async_channel::bounded(1);
-    let look = move || {
-        if file.exists() {
-            thread::sleep(AGAIN);
-        }
-        let _ = tell.try_send(!file.exists());
-    };
-    // Without the thread the channel closes, which is no answer.
-    let _ = thread::Builder::new()
-        .name("deleted file".into())
-        .spawn(look);
-    answer
 }

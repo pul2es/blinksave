@@ -153,7 +153,7 @@ impl Shell {
                 (row, check(false))
             }
             None => (
-                row("No newer version was looked for yet".into()),
+                row("Not checked yet".into()),
                 check(false),
             ),
         };

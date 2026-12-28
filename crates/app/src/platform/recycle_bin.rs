@@ -1,10 +1,15 @@
 //! Brings a file back from the Recycle Bin, for `Undo`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use windows::{
     Win32::{
-        Foundation::PROPERTYKEY,
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, PROPERTYKEY},
+        Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW},
         System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
         UI::Shell::{
             BHID_EnumItems, FMTID_Displaced, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
@@ -18,6 +23,9 @@ use windows::{
 
 use super::open::{Outcome, reason, with_shell};
 
+/// How long the file may be held by another program.
+const HELD: Duration = Duration::from_secs(5);
+
 /// What the Recycle Bin knows of its files.
 const DELETED_FROM: PROPERTYKEY = PROPERTYKEY {
     fmtid: FMTID_Displaced,
@@ -28,7 +36,8 @@ const DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
     pid: 3,
 };
 
-/// Puts the file that was deleted last from `path` back there.
+/// Puts the file that was deleted last from `path` back there. It never
+/// replaces a file that has come there in the meantime.
 pub fn restore_file(path: PathBuf) -> Outcome {
     with_shell("restore file", move || {
         if path.exists() {
@@ -37,11 +46,24 @@ pub fn restore_file(path: PathBuf) -> Outcome {
         // SAFETY: COM is running on this thread.
         let deleted = unsafe { find(&path) }.map_err(reason)?;
         let deleted = deleted.ok_or("it is not in the Recycle Bin")?;
+        let parked = parked_name(&path);
         // SAFETY: as above.
-        unsafe { put_back(&deleted, &path) }.map_err(reason)?;
-        match path.exists() {
-            true => Ok(()),
-            false => Err("Windows did not put it back".into()),
+        unsafe { move_out(&deleted, &parked) }.map_err(reason)?;
+        if !parked.exists() {
+            return Err("Windows did not put it back".into());
+        }
+        match rename_held(&parked, &path) {
+            Ok(()) => Ok(()),
+            // It stays beside the other one, under a name that tells its own.
+            Err(error) => Err(format!(
+                "{}. It is in the folder as {}",
+                if is_taken(&error) {
+                    "another file has its name now".into()
+                } else {
+                    reason(error)
+                },
+                parked.file_name().unwrap_or_default().display()
+            )),
         }
     })
 }
@@ -126,11 +148,24 @@ unsafe fn take(text: PWSTR) -> Option<String> {
     }
 }
 
+/// A name beside `path` that no file has. The time makes it one of its kind.
+fn parked_name(path: &Path) -> PathBuf {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let number = since.map_or(0, |since| since.as_millis());
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(" (restored {number})"));
+    if let Some(ending) = path.extension() {
+        name.push(".");
+        name.push(ending);
+    }
+    path.with_file_name(name)
+}
+
 /// # Safety
 /// COM must be running on this thread.
-unsafe fn put_back(deleted: &IShellItem2, path: &Path) -> windows::core::Result<()> {
-    let folder = path.parent().unwrap_or(path);
-    let name = HSTRING::from(path.file_name().unwrap_or_default());
+unsafe fn move_out(deleted: &IShellItem2, to: &Path) -> windows::core::Result<()> {
+    let folder = to.parent().unwrap_or(to);
+    let name = HSTRING::from(to.file_name().unwrap_or_default());
     // SAFETY: the caller has started COM.
     unsafe {
         let folder: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(folder), None)?;
@@ -139,4 +174,27 @@ unsafe fn put_back(deleted: &IShellItem2, path: &Path) -> windows::core::Result<
         work.MoveItem(deleted, &folder, &name, None)?;
         work.PerformOperations()
     }
+}
+
+/// Never replaces a file, unlike `fs::rename`. An antivirus may hold a file
+/// that has just come.
+fn rename_held(from: &Path, to: &Path) -> windows::core::Result<()> {
+    let (old, new) = (HSTRING::from(from), HSTRING::from(to));
+    let end = Instant::now() + HELD;
+    loop {
+        // SAFETY: both names live longer than the call.
+        let done = unsafe { MoveFileExW(&old, &new, MOVEFILE_WRITE_THROUGH) };
+        match done {
+            Err(error) if !is_taken(&error) && Instant::now() < end => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn is_taken(error: &windows::core::Error) -> bool {
+    [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
+        .iter()
+        .any(|code| error.code() == code.to_hresult())
 }

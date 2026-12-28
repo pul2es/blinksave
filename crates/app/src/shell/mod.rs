@@ -272,6 +272,8 @@ impl Shell {
                 self.settings.firefox_told = settings.firefox_told;
                 self.settings.bad_app_version = settings.bad_app_version;
             }
+            Update::SettingsRead(settings) => self.take_settings(settings, window, cx),
+            Update::FileDeleted { id, outcome } => self.file_deleted(id, outcome, cx),
             Update::Note(note) => self.hear(note, window, cx),
         }
         // The active tab gets the number or loses it.
@@ -309,6 +311,24 @@ impl Shell {
         if self.settings != before {
             self.send(Command::Set(self.settings.clone()));
             cx.notify();
+        }
+    }
+
+    /// The file could not be read at the start, but now it could. What the window
+    /// has shown until now were the usual settings.
+    fn take_settings(
+        &mut self,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let other_tab = settings.tab != self.settings.tab;
+        self.close_menu(window, cx);
+        self.settings = settings;
+        self.fit(window);
+        self.show_theme(cx);
+        if other_tab {
+            self.give_back(None, window, cx);
         }
     }
 
