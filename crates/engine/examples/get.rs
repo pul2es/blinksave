@@ -8,7 +8,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use blinksave_engine::api::{Backend, Command, Note, Update};
+use blinksave_engine::api::{Backend, Command, Deleted, Note, Update};
 use blinksave_engine::engine::{Engine, Limits, Options};
 use blinksave_engine::paths::Paths;
 use blinksave_engine::queue::State;
@@ -29,6 +29,7 @@ fn main() -> ExitCode {
         firefox: Vec::new(),
         limits: Limits::default(),
         updater: None,
+        recycle: Box::new(|_| Deleted::Not("this is a trial".into())),
     });
     let updates = engine.updates();
 

@@ -20,11 +20,11 @@ use crate::queue::{SavedFile, Step};
 use crate::store::is_held;
 use crate::tools::Lease;
 use crate::ytdlp::{
-    DownloadSpec, Event, Kind, Media, Problem, SignIn, classify, download_args, probe_args,
-    read_line,
+    Barrier, Choice, DownloadSpec, Event, Kind, Media, Problem, SignIn, SubChoice, barrier,
+    classify, download_args, probe_args, read_line,
 };
 use weigh::Weigher;
-use work_dir::{Finished, KEPT};
+use work_dir::{Finished, KEPT, Placing};
 
 /// How often a run looks whether it has to stop or has ended.
 const TICK: Duration = Duration::from_millis(50);
@@ -48,6 +48,8 @@ pub struct Limits {
     pub waits: Vec<Duration>,
     /// Free bytes below which nothing is downloaded.
     pub least_free: u64,
+    /// The state files cannot be written, until the user is told.
+    pub unwritten: Duration,
 }
 
 impl Default for Limits {
@@ -58,6 +60,7 @@ impl Default for Limits {
             finishing: Duration::from_secs(600),
             waits: [10, 30, 60].map(Duration::from_secs).into(),
             least_free: 100 * 1024 * 1024,
+            unwritten: Duration::from_secs(10),
         }
     }
 }
@@ -78,7 +81,7 @@ pub(crate) enum Work {
     /// Makes a file of a recording that was cut off.
     Finish {
         work_dir: PathBuf,
-        kind: Kind,
+        choice: Choice,
         target: Target,
     },
 }
@@ -102,6 +105,8 @@ pub(crate) enum News {
         speed: Option<f64>,
     },
     Step(Step),
+    /// It turned out to be on air, so it is begun anew as a recording.
+    Live,
     /// Always the last one.
     Ended(End),
 }
@@ -114,6 +119,8 @@ pub(crate) enum End {
     Saved(SavedFile),
     /// A recording has ended without a finished file, but there is something to make one of.
     Cut,
+    /// `Problem::Network`, and what is known about it.
+    Unreachable(Barrier),
     Failed(Problem),
 }
 
@@ -176,9 +183,9 @@ pub(crate) fn start(
             } => run.download(spec, target, Weigher::new(done, total)),
             Work::Finish {
                 work_dir,
-                kind,
+                choice,
                 target,
-            } => run.finish(&work_dir, kind, target),
+            } => run.finish(&work_dir, choice, target),
         }));
         // Without an answer the job would hang for ever.
         let end = match done {
@@ -187,7 +194,7 @@ pub(crate) fn start(
             Err(_) => End::Failed(Problem::Other("an error in Blinksave itself".into())),
         };
         let end = match end {
-            End::Failed(_) | End::Cut if run.stop.is_wanted() => End::Stopped,
+            End::Failed(_) | End::Unreachable(_) | End::Cut if run.stop.is_wanted() => End::Stopped,
             end => end,
         };
         drop(run);
@@ -210,6 +217,8 @@ enum Exit {
     Stopped,
     Silent,
     DiskFull,
+    /// It is on air, and yt-dlp was not told to record it.
+    Live,
 }
 
 /// What yt-dlp told during a download.
@@ -225,6 +234,10 @@ struct Heard {
     errors: Vec<String>,
     /// More bytes are needed than the disk has.
     too_large: bool,
+    /// On air, which nobody knew.
+    live: bool,
+    /// The user's folder, if it is on another drive than the work folder.
+    elsewhere: Option<PathBuf>,
 }
 
 impl Run<'_> {
@@ -245,9 +258,9 @@ impl Run<'_> {
             Exit::Code(0) => Media::read(answer)
                 .map(|media| End::Read(Box::new(media)))
                 .ok_or_else(|| Problem::Other("the answer of yt-dlp cannot be read".into())),
-            Exit::Code(_) => Err(classify(&errors)),
+            Exit::Code(_) => verdict(&errors),
             Exit::Stopped => Ok(End::Stopped),
-            Exit::Silent => Err(Problem::Stuck),
+            Exit::Silent | Exit::Live => Err(Problem::Stuck),
             Exit::DiskFull => Err(Problem::DiskFull),
         }
     }
@@ -259,18 +272,25 @@ impl Run<'_> {
         weigher: Weigher,
     ) -> Result<End, Problem> {
         let dir = spec.work_dir.clone();
+        if let Some(file) = Finished::placed(&dir, &spec.choice) {
+            return Ok(End::Saved(file));
+        }
+        if let Some(finished) = Finished::read(&dir, &spec.choice) {
+            return self.put(&dir, finished, &spec.choice.subs, &target.folder);
+        }
         // Without a format nothing of worth was fetched yet, or something else was chosen since.
         let fresh = spec.format_id.is_none() && !spec.live;
         work_dir::prepare(&dir, fresh).map_err(problem)?;
-        if let Some(finished) = Finished::read(&dir) {
-            return self.put(&dir, finished, &spec.choice, &target.folder);
-        }
         if spec.live && work_dir::recording(&dir).is_some() {
             return Ok(End::Cut);
         }
         // Better now than after the whole download.
         std::fs::create_dir_all(&target.folder).map_err(|_| Problem::NoAccess)?;
-        if self.is_full(&dir, 0) {
+        let job = dir.file_name().unwrap_or_default().to_string_lossy();
+        work_dir::try_folder(&target.folder, &job).map_err(problem)?;
+        let elsewhere = work_dir::is_elsewhere(&dir, &target.folder);
+        let elsewhere = elsewhere.then(|| target.folder.clone());
+        if self.is_full(&dir, 0) || self.is_full(&target.folder, 0) {
             return Err(Problem::DiskFull);
         }
 
@@ -285,6 +305,8 @@ impl Run<'_> {
             file: None,
             errors: Vec::new(),
             too_large: false,
+            live: false,
+            elsewhere,
         };
         let choice = spec.choice.clone();
         loop {
@@ -297,6 +319,14 @@ impl Run<'_> {
             let cut = spec.live && work_dir::recording(&dir).is_some();
             let failed = match exit {
                 Exit::Stopped => return Ok(End::Stopped),
+                Exit::Live => {
+                    (self.tell)(News::Live);
+                    spec.live = true;
+                    // What is there was not made to be cut off.
+                    work_dir::prepare(&dir, true).map_err(problem)?;
+                    heard.weigher = Weigher::new(0, None);
+                    continue;
+                }
                 Exit::Code(0) => {
                     let Some(name) = heard.file.as_deref().and_then(|file| whole(file, &dir))
                     else {
@@ -315,9 +345,12 @@ impl Run<'_> {
                         file: name,
                         title: heard.title,
                         id: heard.id,
+                        choice,
+                        placing: None,
                     };
                     finished.write(&dir).map_err(problem)?;
-                    return self.put(&dir, finished, &choice, &target.folder);
+                    let subs = finished.choice.subs.clone();
+                    return self.put(&dir, finished, &subs, &target.folder);
                 }
                 Exit::Code(_) => {
                     let refused = |line: &String| {
@@ -328,12 +361,12 @@ impl Run<'_> {
                         spec.choice.subs.clear();
                         continue;
                     }
-                    classify(&heard.errors)
+                    verdict(&heard.errors)
                 }
-                Exit::Silent => Problem::Stuck,
-                Exit::DiskFull => Problem::DiskFull,
+                Exit::Silent => Err(Problem::Stuck),
+                Exit::DiskFull => Err(Problem::DiskFull),
             };
-            return if cut { Ok(End::Cut) } else { Err(failed) };
+            return if cut { Ok(End::Cut) } else { failed };
         }
     }
 
@@ -348,6 +381,10 @@ impl Run<'_> {
             if let Some(line) = line {
                 last_sign = Instant::now();
                 self.hear(line, spec, heard);
+                if heard.live {
+                    heard.live = false;
+                    return Some(Exit::Live);
+                }
                 if heard.too_large {
                     return Some(Exit::DiskFull);
                 }
@@ -367,7 +404,8 @@ impl Run<'_> {
                         speed: None,
                     });
                 }
-                if self.is_full(dir, 0) {
+                let other = heard.elsewhere.as_deref();
+                if self.is_full(dir, 0) || other.is_some_and(|other| self.is_full(other, 0)) {
                     return Some(Exit::DiskFull);
                 }
             }
@@ -385,11 +423,13 @@ impl Run<'_> {
             keep(&mut heard.errors, text);
         }
         match event {
+            Some(Event::Formats { live: true, .. }) if !spec.live => heard.live = true,
             Some(Event::Formats {
                 id,
                 title,
                 format_id,
                 parts,
+                ..
             }) => {
                 let joins = parts.len() > 1;
                 heard.weigher.expect(parts);
@@ -398,7 +438,9 @@ impl Run<'_> {
                     // Joining makes a second copy.
                     let copy = if joins { size } else { 0 };
                     let missing = size.saturating_sub(present) + copy;
-                    heard.too_large = self.is_full(&spec.work_dir, missing);
+                    let other = heard.elsewhere.as_deref();
+                    heard.too_large = self.is_full(&spec.work_dir, missing)
+                        || other.is_some_and(|other| self.is_full(other, size));
                 }
                 if !title.is_empty() {
                     heard.title.clone_from(&title);
@@ -447,10 +489,13 @@ impl Run<'_> {
         }
     }
 
-    fn finish(&self, dir: &Path, kind: Kind, target: Target) -> Result<End, Problem> {
-        let no_subs = Default::default();
-        if let Some(finished) = Finished::read(dir) {
-            return self.put(dir, finished, &no_subs, &target.folder);
+    fn finish(&self, dir: &Path, choice: Choice, target: Target) -> Result<End, Problem> {
+        if let Some(file) = Finished::placed(dir, &choice) {
+            return Ok(End::Saved(file));
+        }
+        // A recording has no subtitles, so none are missing.
+        if let Some(finished) = Finished::read(dir, &choice) {
+            return self.put(dir, finished, &[], &target.folder);
         }
         let Some(recording) = work_dir::recording(dir) else {
             return Err(Problem::Other("nothing was recorded".into()));
@@ -459,7 +504,7 @@ impl Run<'_> {
         let mut args: Vec<OsString> = ["-nostdin", "-y", "-i"].map(Into::into).into();
         args.push(recording.into());
         args.extend(["-c", "copy"].map(Into::into));
-        if kind == Kind::Audio {
+        if choice.kind == Kind::Audio {
             args.push("-vn".into());
         }
         args.push(kept.clone().into());
@@ -489,16 +534,18 @@ impl Run<'_> {
                     file: KEPT.into(),
                     title: target.title,
                     id: target.id,
+                    choice,
+                    placing: None,
                 };
                 finished.write(dir).map_err(problem)?;
-                self.put(dir, finished, &no_subs, &target.folder)
+                self.put(dir, finished, &[], &target.folder)
             }
             Exit::Stopped => Ok(End::Stopped),
             Exit::Code(_) => Err(match classify(&errors) {
                 Problem::DiskFull => Problem::DiskFull,
                 _ => Problem::Other("ffmpeg could not close the recording".into()),
             }),
-            Exit::Silent => Err(Problem::Stuck),
+            Exit::Silent | Exit::Live => Err(Problem::Stuck),
             Exit::DiskFull => Err(Problem::DiskFull),
         }
     }
@@ -507,22 +554,37 @@ impl Run<'_> {
     fn put(
         &self,
         dir: &Path,
-        finished: Finished,
-        choice: &crate::ytdlp::Choice,
+        mut finished: Finished,
+        chosen: &[SubChoice],
         folder: &Path,
     ) -> Result<End, Problem> {
         let file = dir.join(&finished.file);
         let subs = work_dir::subtitles(dir);
         let is_missing = |lang: &String| !subs.iter().any(|(there, _)| there == lang);
-        let mut chosen = choice.subs.iter().map(|sub| &sub.lang);
-        let without_subs = chosen.any(|lang| lang != "live_chat" && is_missing(lang));
+        let mut chosen = chosen.iter().map(|sub| &sub.lang);
+        let without_subs = match &finished.placing {
+            // An earlier try may have moved the subtitles already.
+            Some(placing) => placing.without_subs,
+            None => chosen.any(|lang| lang != "live_chat" && is_missing(lang)),
+        };
+        let (title, id) = (finished.title.clone(), finished.id.clone());
+        let mut before = |from: &Path, to: &Path| {
+            finished.placing = Some(Placing {
+                from: from.into(),
+                to: to.into(),
+                bytes: work_dir::size(from).unwrap_or(0),
+                without_subs,
+            });
+            finished.write(dir)
+        };
         let path = place_unless(
             &self.stop.wanted,
             &file,
             &subs,
             folder,
-            &finished.title,
-            &finished.id,
+            &title,
+            &id,
+            &mut before,
         );
         let path = match path {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(End::Stopped),
@@ -589,6 +651,14 @@ impl Run<'_> {
     fn is_full(&self, dir: &Path, bytes: u64) -> bool {
         let needed = bytes.saturating_add(self.limits.least_free);
         work_dir::free_space(dir).is_some_and(|free| free < needed)
+    }
+}
+
+/// What the error pipe says about a run that has failed.
+fn verdict(errors: &[String]) -> Result<End, Problem> {
+    match classify(errors) {
+        Problem::Network => Ok(End::Unreachable(barrier(errors))),
+        problem => Err(problem),
     }
 }
 

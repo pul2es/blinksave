@@ -131,7 +131,7 @@ impl Args {
         self.add([
             "--print",
             &format!(
-                "before_dl:{META} [%(.{{id,title,format_id,filesize,filesize_approx}})j,\
+                "before_dl:{META} [%(.{{id,title,format_id,filesize,filesize_approx,is_live}})j,\
                  %(requested_formats.:.{{format_id,filesize,filesize_approx}}|[])j]"
             ),
         ]);

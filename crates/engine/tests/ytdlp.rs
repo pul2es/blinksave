@@ -137,17 +137,19 @@ fn markers_are_read_on_both_pipes() {
             title: "Cat 😺 @@DONE x".into(),
             format_id: "137+140".into(),
             parts: vec![Some(20000), None],
+            live: false,
         })
     );
     assert_eq!(
         both(
-            r#"@@META [{"id": "abc", "title": "Cat", "format_id": "18", "filesize_approx": 7.9},[]]"#
+            r#"@@META [{"id": "abc", "title": "Cat", "format_id": "18", "filesize_approx": 7.9, "is_live": true},[]]"#
         ),
         Some(Event::Formats {
             id: "abc".into(),
             title: "Cat".into(),
             format_id: "18".into(),
             parts: vec![Some(7)],
+            live: true,
         })
     );
     assert_eq!(

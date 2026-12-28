@@ -28,6 +28,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
+# The macro that makes a COM object names this crate.
+windows-core = "0.62"
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 sha2 = "0.11"
 minisign-verify = "0.3.2"

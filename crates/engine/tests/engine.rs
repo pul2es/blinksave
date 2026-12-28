@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::Receiver;
-use blinksave_engine::api::{Backend, Command, Note, Update};
+use blinksave_engine::api::{Backend, Command, Deleted, HistoryCommand, Note, Update};
 use blinksave_engine::app_update::{AppUpdateState, AppUpdater, Setup};
 use blinksave_engine::engine::{Engine, Limits, Options};
 use blinksave_engine::net::Net;
@@ -34,11 +35,18 @@ struct Trial {
     progress: HashMap<JobId, Vec<(u64, Option<u64>)>>,
     notes: Vec<Note>,
     history: usize,
+    deleted: Vec<(u64, Deleted)>,
+    read_later: Option<u32>,
+    limits: Limits,
     app: Vec<AppUpdateState>,
 }
 
 impl Trial {
     fn new(name: &str, firefox: bool, settings: Value) -> Trial {
+        Trial::with(name, firefox, settings, Limits::default())
+    }
+
+    fn with(name: &str, firefox: bool, settings: Value, limits: Limits) -> Trial {
         let name = format!("blinksave-engine-{name}-{}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         let mut active = json!({});
@@ -75,7 +83,7 @@ impl Trial {
         fs::create_dir_all(dir.join("roaming")).unwrap();
         fs::write(dir.join("roaming/settings.json"), all.to_string()).unwrap();
 
-        let engine = start(&dir);
+        let engine = start(&dir, &limits);
         Trial {
             updates: engine.updates(),
             dir,
@@ -85,15 +93,19 @@ impl Trial {
             progress: HashMap::new(),
             notes: Vec::new(),
             history: 0,
+            deleted: Vec::new(),
+            read_later: None,
+            limits,
             app: Vec::new(),
         }
     }
 
     /// Starts the app again after `shut_down`.
     fn open_again(&mut self) {
-        self.engine = start(&self.dir);
+        self.engine = start(&self.dir, &self.limits);
         self.updates = self.engine.updates();
         self.jobs.clear();
+        self.history = 0;
     }
 
     fn send(&self, command: Command) {
@@ -128,6 +140,8 @@ impl Trial {
                 Update::Gone(id) => drop(self.jobs.remove(&id)),
                 Update::Order(order) => self.order = order,
                 Update::Note(note) => self.notes.push(note),
+                Update::FileDeleted { id, outcome } => self.deleted.push((id, outcome)),
+                Update::SettingsRead(settings) => self.read_later = Some(settings.zoom),
                 Update::App(state) => self.app.push(state),
                 Update::History(entries) => self.history = entries.len(),
                 _ => {}
@@ -203,7 +217,7 @@ impl Drop for Trial {
     }
 }
 
-fn start(dir: &Path) -> Engine {
+fn start(dir: &Path, limits: &Limits) -> Engine {
     let paths = Paths {
         roaming: dir.join("roaming"),
         local: dir.join("local"),
@@ -219,8 +233,16 @@ fn start(dir: &Path) -> Engine {
             github: "http://127.0.0.1:9".into(),
         },
         firefox: vec![dir.join("firefox")],
-        limits: Limits::default(),
+        limits: limits.clone(),
         updater: Some(Arc::new(updater)),
+        // The true Recycle Bin belongs to the user.
+        recycle: Box::new(|file| {
+            if fs::read_to_string(file).unwrap() == "recorded" {
+                return Deleted::Not("not deleted".into());
+            }
+            fs::remove_file(file).unwrap();
+            Deleted::InBin
+        }),
     })
 }
 
@@ -292,6 +314,83 @@ fn nothing_is_saved_without_a_file_and_a_good_end() {
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn a_file_in_its_place_is_not_fetched_again() {
+    let mut trial = Trial::new("placed", false, json!({}));
+    let link = "http://site.test/two/a";
+    let job = trial.add(link);
+    trial.until_state(job, State::Running);
+    // From here on the queue on the disk learns nothing.
+    let queue = trial.dir.join("roaming/queue.json");
+    let mut held = None;
+    while held.is_none() {
+        let mut options = fs::OpenOptions::new();
+        held = options.read(true).share_mode(0).open(&queue).ok();
+    }
+    trial.until_saved(job);
+    trial.shut_down();
+    drop(held);
+    assert!(trial.stored_jobs()[0]["state"]["Saved"].is_null());
+
+    trial.open_again();
+    trial.until_state(job, State::Paused);
+    trial.send(Command::Resume(job));
+    trial.until_saved(job);
+    assert_eq!(trial.saved_files(), ["One title [x1].mp4"]);
+    let mut runs = trial.runs("start", link);
+    runs.retain(|run| !has_arg(run, "-J"));
+    assert_eq!(runs.len(), 1);
+    // Now that it is written, nobody needs the work folder.
+    let work_dir = trial.dir.join("local/jobs").join(job.0.to_string());
+    trial.until(|_| !work_dir.exists());
+    trial.shut_down();
+    let history = fs::read_to_string(trial.dir.join("roaming/history.jsonl")).unwrap();
+    assert_eq!(history.lines().count(), 1);
+}
+
+#[test]
+fn a_video_that_turns_out_to_be_live_is_recorded() {
+    let mut trial = Trial::new("hidden", false, json!({}));
+    let list = trial.add("http://site.test/listhidden/1");
+    trial.until(|trial| trial.order.len() == 2);
+    let video = trial.order[1];
+    assert_eq!(trial.jobs[&video].group, Some(list));
+    trial.until_state(video, State::Live);
+    let runs = trial.runs("start", "http://site.test/hidden/1");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1]["files"], json!([]));
+    let recording = (trial.dir.join("local/jobs")).join(video.0.to_string());
+    trial.until(|_| recording.join("media.91.mp4.part").exists());
+    trial.send(Command::StopAndKeep(video));
+    let file = trial.until_saved(video);
+    assert_eq!(fs::read_to_string(file.path).unwrap(), "recorded");
+}
+
+#[test]
+fn a_site_at_fault_is_given_up_and_a_lost_line_is_not() {
+    let limits = Limits {
+        waits: vec![Duration::from_millis(50)],
+        ..Limits::default()
+    };
+    let mut trial = Trial::with("fault", false, json!({}), limits);
+    let (dead, unknown) = ("http://site.test/dead/a", "http://site.test/network/a");
+    let job = trial.add(unknown);
+    let tries = |trial: &Trial, link: &str| {
+        let mut runs = trial.runs("start", link);
+        runs.retain(|run| has_arg(run, "-J") == (link == dead));
+        runs.len()
+    };
+    // Nothing else gets through, so the line may be down.
+    trial.until(|trial| tries(trial, unknown) > 6);
+    assert!(!matches!(trial.state(job), State::Failed(_)));
+
+    let dead_job = trial.add(dead);
+    assert_eq!(trial.until_failed(dead_job), Problem::Network);
+    assert_eq!(tries(&trial, dead), 4);
+    // That server has answered, so the other name is at fault.
+    assert_eq!(trial.until_failed(job), Problem::Network);
 }
 
 #[test]
@@ -495,6 +594,49 @@ fn the_app_looks_for_its_update_when_it_may() {
     trial.send(Command::CheckApp);
     trial.until(|trial| !trial.app.is_empty());
     assert!(matches!(trial.app[..], [AppUpdateState::Failed(_)]));
+}
+
+#[test]
+fn a_deleted_file_leaves_the_history() {
+    let mut trial = Trial::new("delete", false, json!({}));
+    let film = trial.add("http://site.test/two/a");
+    trial.until_saved(film);
+    let live = trial.add("http://site.test/live/a");
+    trial.until_state(live, State::Live);
+    let work_dir = trial.dir.join("local/jobs").join(live.0.to_string());
+    trial.until(|_| work_dir.join("media.91.mp4.part").exists());
+    trial.send(Command::StopAndKeep(live));
+    trial.until_saved(live);
+    trial.until(|trial| trial.history == 2);
+    for id in [1, 2, 9] {
+        trial.send(Command::History(HistoryCommand::DeleteFile(id)));
+    }
+    trial.until(|trial| trial.deleted.len() == 3 && trial.history == 1);
+    let of = |id: u64| {
+        let mut deleted = trial.deleted.iter();
+        &deleted.find(|(other, _)| *other == id).unwrap().1
+    };
+    assert_eq!(*of(1), Deleted::InBin);
+    assert_eq!(*of(2), Deleted::Not("not deleted".into()));
+    assert!(matches!(of(9), Deleted::Not(_)));
+    // The window may remove what is gone already, and can still take it back.
+    trial.send(Command::History(HistoryCommand::Remove(1)));
+    trial.send(Command::History(HistoryCommand::UndoRemove(1)));
+    trial.until(|trial| trial.history == 2);
+}
+
+#[test]
+fn settings_that_were_held_at_the_start_come_whole() {
+    let mut trial = Trial::new("late", false, json!({"zoom": 130}));
+    trial.shut_down();
+    let file = trial.dir.join("roaming/settings.json");
+    let held = (fs::OpenOptions::new().read(true).share_mode(0).open(&file)).unwrap();
+    trial.open_again();
+    trial.send(Command::CheckApp);
+    trial.until(|trial| !trial.app.is_empty());
+    assert_eq!(trial.read_later, None);
+    drop(held);
+    trial.until(|trial| trial.read_later == Some(130));
 }
 
 #[test]

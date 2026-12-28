@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender};
 
-use crate::api::{Backend, Command, FirefoxStatus, Note, Update};
+use crate::api::{Backend, Command, Deleted, FirefoxStatus, Note, Update};
 use crate::app_update::{AppUpdateState, AppUpdater};
 use crate::files::{self, Task};
 use crate::firefox;
@@ -34,6 +34,7 @@ use crate::tools::{Sources, ToolEvent, Tools};
 use crate::ytdlp::{SignIn, ToolSet};
 use outbox::Outbox;
 
+pub use crate::files::Recycle;
 pub use crate::runner::Limits;
 
 /// Between two writes of the queue, so that many changes in a row become one.
@@ -58,6 +59,7 @@ pub struct Options {
     pub limits: Limits,
     /// Looks for new versions of the app. Without one `CheckApp` does nothing.
     pub updater: Option<Arc<AppUpdater>>,
+    pub recycle: Recycle,
 }
 
 impl Engine {
@@ -69,6 +71,7 @@ impl Engine {
             firefox: firefox::places(),
             limits: Limits::default(),
             updater: Some(updater),
+            recycle: Box::new(files::recycle),
         })
     }
 
@@ -108,13 +111,16 @@ enum Msg {
     News(JobId, News),
     Tools(ToolEvent),
     App(AppUpdateState),
-    /// The tools were looked at because of this job, and it can go on or not.
+    /// The tools were looked at because of these jobs, and they can go on or not.
     Looked {
-        job: JobId,
+        jobs: Vec<JobId>,
         newer: bool,
+        /// A check has answered that there is nothing newer.
+        same: bool,
     },
     Thumb(JobId, PathBuf),
-    Recycled,
+    /// What became of the file of this entry of the history.
+    Deleted(u64, Deleted),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -162,6 +168,8 @@ struct Attempt {
     urgent: bool,
     offline: usize,
     stuck: u32,
+    /// Since when the name of its site is not known.
+    no_host: Option<Instant>,
     /// The whole playlist is wanted. This and the next stay through a retry.
     whole: bool,
     /// Starts as soon as the link is read.
@@ -198,6 +206,13 @@ struct Core {
     no_tools: Option<Instant>,
     /// The last look for a newer yt-dlp because of a job found none.
     nothing_newer: Option<Instant>,
+    /// When something came through the connection last.
+    got_through: Option<Instant>,
+    /// Saved, but their work folders stay until the queue on the disk says so too. Until then only
+    /// the folder knows that the file is in its place.
+    placed: Vec<JobId>,
+    /// Since when a state file cannot be written, and whether the user knows.
+    unwritten: Option<(Instant, bool)>,
     /// `CheckTools` or `RepairTools` is at work.
     tools_busy: Arc<std::sync::atomic::AtomicBool>,
     /// Saved since the last `Note::AllDone`.
@@ -213,6 +228,7 @@ impl Core {
             firefox: firefox_places,
             limits,
             updater,
+            recycle,
         } = options;
         let (settings, _) = SettingsFile::open(&paths.roaming);
         let (queue, opened) = Queue::open(&paths.roaming);
@@ -238,7 +254,9 @@ impl Core {
         let found = move |id, path| drop(to.send(Msg::Thumb(id, path)));
         let thumbs = Thumbs::open(paths.local.join("thumbs"), net, found).ok();
         let to = inbox.clone();
-        let files = files::start(move || drop(to.send(Msg::Recycled)));
+        let files = files::start(recycle, move |id, outcome| {
+            drop(to.send(Msg::Deleted(id, outcome)))
+        });
         // A sender without a receiver: nothing is deleted then.
         let files = files.unwrap_or_else(|_| mpsc::channel().0);
 
@@ -267,6 +285,9 @@ impl Core {
             ticked: Instant::now(),
             no_tools: None,
             nothing_newer: None,
+            got_through: None,
+            placed: Vec::new(),
+            unwritten: None,
             tools_busy: Arc::default(),
             saved: 0,
             closing: false,
@@ -300,7 +321,7 @@ impl Core {
         }
     }
 
-    /// Deletes work folders of jobs that are gone, but only if the whole list is known.
+    /// Deletes work folders of jobs that are gone or saved, but only if the whole list is known.
     fn sweep(&self, opened: Opened) {
         if !opened.is_fine() || self.queue.has_unread() {
             return;
@@ -309,9 +330,11 @@ impl Core {
         for folder in folders {
             let name = folder.file_name();
             let id = name.to_str().and_then(|name| name.parse().ok()).map(JobId);
-            if let Some(id) = id
-                && self.queue.get(id).is_none()
-            {
+            let is_over = |id: &JobId| {
+                let job = self.queue.get(*id);
+                job.is_none_or(|job| matches!(job.state, State::Saved(_)))
+            };
+            if let Some(id) = id.filter(is_over) {
                 self.discard(id);
             }
         }
@@ -356,9 +379,9 @@ impl Core {
             Msg::Tools(ToolEvent::Status(status)) => self.outbox.send(Update::Tools(status)),
             Msg::App(state) => self.outbox.send(Update::App(state)),
             Msg::Tools(ToolEvent::NewSet) => self.no_tools = None,
-            Msg::Looked { job, newer } => self.looked(job, newer),
+            Msg::Looked { jobs, newer, same } => self.looked(&jobs, newer, same),
             Msg::Thumb(id, path) => self.change(id, |job| job.thumb = Some(path)),
-            Msg::Recycled => self.outbox.history(),
+            Msg::Deleted(id, outcome) => self.deleted(id, outcome),
         }
     }
 
@@ -377,7 +400,34 @@ impl Core {
             self.queue.save_edits();
             self.saved_at = Some(Instant::now());
         }
+        self.discard_placed();
         self.outbox.flush(&self.queue, &self.history);
+    }
+
+    fn discard_placed(&mut self) {
+        if !self.unsaved && self.queue.is_written() {
+            for id in std::mem::take(&mut self.placed) {
+                self.discard(id);
+            }
+        }
+    }
+
+    /// Tells once if a state file cannot be written for long.
+    fn watch_writing(&mut self) {
+        let problems = [
+            self.queue.problem(),
+            self.history.problem(),
+            self.settings.problem(),
+        ];
+        if problems.iter().all(Option::is_none) {
+            self.unwritten = None;
+            return;
+        }
+        let (since, told) = self.unwritten.get_or_insert((Instant::now(), false));
+        if !*told && since.elapsed() >= self.limits.unwritten {
+            *told = true;
+            self.outbox.note(Note::NotWritten);
+        }
     }
 
     /// Writes progress and what could not be written, and reads files that were held.
@@ -392,8 +442,10 @@ impl Core {
             self.outbox.history();
         }
         if self.settings.reread() {
-            self.settings_changed();
+            let settings = self.apply_settings();
+            self.outbox.send(Update::SettingsRead(settings));
         }
+        self.watch_writing();
     }
 
     /// How long nothing has to be done, if no message comes.
@@ -468,6 +520,9 @@ impl Core {
         }
         self.show_headers();
         self.queue.save();
+        self.unsaved = false;
+        // What is not deleted before the app ends is found at the next start.
+        self.discard_placed();
         if self.history.problem().is_some() {
             self.history.save();
         }

@@ -7,7 +7,7 @@ use std::thread;
 
 use super::ends::goes_on;
 use super::{After, Attempt, Core, RunKind, groups};
-use crate::api::{Command, HistoryCommand, Note, Update};
+use crate::api::{Command, Deleted, HistoryCommand, Note, Update};
 use crate::files::Task;
 use crate::queue::{Job, JobId, State, Step};
 use crate::settings::Settings;
@@ -89,7 +89,8 @@ impl Core {
                 refused = true;
                 continue;
             }
-            if let Some(id) = self.listed(link, None, |_| true) {
+            // Someone may want the sound of a video that is saved.
+            if let Some(id) = self.unsaved(link, None) {
                 self.outbox.note(Note::AlreadyThere(id));
                 continue;
             }
@@ -110,10 +111,13 @@ impl Core {
         }
     }
 
-    fn listed(&self, url: &str, item: Option<u32>, counts: fn(&State) -> bool) -> Option<JobId> {
+    /// The job for this address that is not saved yet.
+    fn unsaved(&self, url: &str, item: Option<u32>) -> Option<JobId> {
         let same = |job: &&Job| {
             let page = job.media.as_ref().map(|media| media.page.as_str());
-            job.item == item && (job.url == url || page == Some(url)) && counts(&job.state)
+            job.item == item
+                && (job.url == url || page == Some(url))
+                && !matches!(job.state, State::Saved(_))
         };
         self.queue.jobs().iter().find(same).map(|job| job.id)
     }
@@ -162,8 +166,15 @@ impl Core {
                 }
                 _ => video == id && is_header,
             });
-            // A stopped run may still be there.
-            if !fits || self.runs.contains_key(&video) {
+            // A stopped download may still be there. Reading a link does not ask for the choice.
+            let run = self.runs.get(&video);
+            if !fits || run.is_some_and(|run| run.kind != RunKind::Probe) {
+                continue;
+            }
+            if is_header && video == id {
+                // Its bar belongs to its videos.
+                self.change(id, |job| job.choice = choice.clone());
+                self.changed_groups.insert(id);
                 continue;
             }
             self.change(video, |job| {
@@ -324,6 +335,12 @@ impl Core {
     }
 
     pub(super) fn settings_changed(&mut self) {
+        let settings = self.apply_settings();
+        self.outbox.send(Update::Settings(settings));
+    }
+
+    /// Passes the settings on to everybody but the window.
+    pub(super) fn apply_settings(&mut self) -> Settings {
         let settings = self.settings.get().clone();
         self.tools.set_channel(settings.channel);
         self.tools.set_automatic(settings.tool_updates);
@@ -331,7 +348,7 @@ impl Core {
             updater.set_automatic(settings.app_updates);
         }
         self.look_for_firefox();
-        self.outbox.send(Update::Settings(settings));
+        settings
     }
 
     /// One at a time: a second click while the first is at work does nothing.
@@ -369,13 +386,30 @@ impl Core {
             }
             HistoryCommand::DeleteFile(id) => {
                 let entry = self.history.entries().iter().find(|entry| entry.id == id);
-                if let Some(entry) = entry {
-                    // Without the thread nothing is deleted, and the window sees that.
-                    let _ = self.files.send(Task::Recycle(entry.file.path.clone()));
-                }
+                let reason = match entry {
+                    None => "it is not in the history any more",
+                    Some(entry) => {
+                        let task = Task::Recycle(id, entry.file.path.clone());
+                        if self.files.send(task).is_ok() {
+                            return;
+                        }
+                        "Blinksave could not begin"
+                    }
+                };
+                self.deleted(id, Deleted::Not(reason.into()));
             }
             HistoryCommand::Again(id) => self.again(id),
         }
+    }
+
+    pub(super) fn deleted(&mut self, id: u64, outcome: Deleted) {
+        if !matches!(outcome, Deleted::Not(_)) {
+            if let Some(entry) = self.history.remove(id) {
+                self.removed_history.insert(id, entry);
+            }
+            self.outbox.history();
+        }
+        self.outbox.send(Update::FileDeleted { id, outcome });
     }
 
     /// Downloads an entry of the history once more, with the same choice and without a question.
@@ -387,8 +421,7 @@ impl Core {
         if !is_web_address(&entry.page) {
             return;
         }
-        let unsaved = |state: &State| !matches!(state, State::Saved(_));
-        if let Some(id) = self.listed(&entry.page, entry.item, unsaved) {
+        if let Some(id) = self.unsaved(&entry.page, entry.item) {
             self.outbox.note(Note::AlreadyThere(id));
             return;
         }

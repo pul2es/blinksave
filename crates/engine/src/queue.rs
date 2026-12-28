@@ -339,6 +339,11 @@ impl Queue {
         }
     }
 
+    /// Whether everything is on the disk.
+    pub fn is_written(&self) -> bool {
+        !self.saving.unsaved && self.saving.problem.is_none()
+    }
+
     /// Whether the file holds jobs this version cannot read. Their work folders must stay.
     pub fn has_unread(&self) -> bool {
         !self.unread.is_empty()

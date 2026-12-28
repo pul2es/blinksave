@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NOT_SAME_DEVICE};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    SetFileAttributesW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, SetFileAttributesW,
 };
 use windows::core::PCWSTR;
 
-use crate::store::is_held;
+use crate::store::{is_held, write_atomic};
 
 /// In UTF-16 units, as Windows counts, with the " (2)" and the endings.
 const LONGEST_NAME: usize = 180;
@@ -29,6 +29,15 @@ const LONGEST_ID: usize = 48;
 const NUMBER: usize = 4;
 /// How long an antivirus may hold the new file.
 const HELD: Duration = Duration::from_secs(10);
+/// In the work folder: the copies that were begun in the user's folder.
+const COPIES: &str = "copies.json";
+const COPY_START: &str = ".blinksave-";
+const COPY_END: &str = ".part";
+/// One write to a slow disk must not take long, since a stop waits for it.
+const PIECE: usize = 1024 * 1024;
+
+/// Is told what the video is moved from and to, before each attempt.
+pub(crate) type Before<'a> = &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>;
 
 /// Moves a video and its subtitles (language and file) to `folder`, as "title [id].mp4" and
 /// "title [id].en.srt". All get the same " (2)" if one of the names is taken. Either all are
@@ -40,7 +49,8 @@ pub fn place(
     title: &str,
     id: &str,
 ) -> io::Result<PathBuf> {
-    place_unless(&AtomicBool::new(false), file, subs, folder, title, id)
+    let never = AtomicBool::new(false);
+    place_unless(&never, file, subs, folder, title, id, &mut |_, _| Ok(()))
 }
 
 /// `place` that gives up when `stop` becomes true. Then nothing has been moved.
@@ -51,6 +61,7 @@ pub(crate) fn place_unless(
     folder: &Path,
     title: &str,
     id: &str,
+    before: Before,
 ) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let ending = |path: &Path| {
@@ -74,17 +85,41 @@ pub(crate) fn place_unless(
         room.saturating_sub(longest.unwrap_or(0) + NUMBER),
     );
 
-    match move_all(stop, &files, folder, &stem) {
+    match move_all(stop, &files, folder, &stem, before) {
         Err(error) if is(&error, ERROR_NOT_SAME_DEVICE.0) => {
-            let copies = Copies::make(stop, &files, folder)?;
-            let placed = move_all(stop, &copies.0, folder, &stem)?;
-            for (original, _) in &files {
-                // The work folder is deleted soon anyway.
-                let _ = fs::remove_file(original);
-            }
-            Ok(placed)
+            place_copies(stop, &files, folder, &stem, before)
         }
         done => done,
+    }
+}
+
+/// For a folder on another drive.
+fn place_copies(
+    stop: &AtomicBool,
+    files: &[(PathBuf, String)],
+    folder: &Path,
+    stem: &str,
+    before: Before,
+) -> io::Result<PathBuf> {
+    let copies = Copies::make(stop, files, folder)?;
+    let placed = move_all(stop, &copies.0, folder, stem, before)?;
+    for (original, _) in files {
+        // The work folder is deleted soon anyway.
+        let _ = fs::remove_file(original);
+    }
+    Ok(placed)
+}
+
+/// Deletes the copies that a try from this work folder has left when it was cut off.
+pub(crate) fn drop_copies(work_dir: &Path) {
+    let list = fs::read(work_dir.join(COPIES)).unwrap_or_default();
+    let copies: Vec<PathBuf> = serde_json::from_slice(&list).unwrap_or_default();
+    let is_ours = |path: &&PathBuf| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with(COPY_START) && name.ends_with(COPY_END)
+    };
+    for copy in copies.iter().filter(is_ours) {
+        let _ = fs::remove_file(copy);
     }
 }
 
@@ -93,19 +128,25 @@ struct Copies(Vec<(PathBuf, String)>);
 
 impl Copies {
     fn make(stop: &AtomicBool, files: &[(PathBuf, String)], folder: &Path) -> io::Result<Copies> {
+        let work_dir = files.first().and_then(|(file, _)| file.parent());
+        let work_dir = work_dir.unwrap_or(Path::new(""));
+        drop_copies(work_dir);
+        // The folder has the name of the job, which no other job ever gets.
+        let job = work_dir.file_name().unwrap_or_default().to_string_lossy();
+        let name = |number| folder.join(format!("{COPY_START}{job}-{number}{COPY_END}"));
+        let names: Vec<PathBuf> = (0..files.len()).map(name).collect();
+        // First, so that they are found again even if the app is ended in the middle.
+        write_atomic(&work_dir.join(COPIES), &serde_json::to_vec(&names)?)?;
+
         let mut copies = Copies(Vec::new());
-        for (from, ending) in files {
-            let mut number = 0;
-            let (to, copy) = loop {
-                let name = format!(".blinksave-{}-{number}.part", std::process::id());
-                let to = folder.join(name);
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                match options.attributes(FILE_ATTRIBUTE_HIDDEN.0).open(&to) {
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
-                    copy => break (to, copy?),
-                }
-            };
+        for ((from, ending), to) in files.iter().zip(names) {
+            let _ = fs::remove_file(&to);
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            options.attributes(FILE_ATTRIBUTE_HIDDEN.0);
+            // Else the end of a large copy to a slow disk would be one long wait.
+            options.custom_flags(FILE_FLAG_WRITE_THROUGH.0);
+            let copy = options.open(&to)?;
             copies.0.push((to.clone(), ending.clone()));
             copy_all(stop, from, copy)?;
             show(&to)?;
@@ -125,7 +166,7 @@ impl Drop for Copies {
 
 fn copy_all(stop: &AtomicBool, from: &Path, mut to: File) -> io::Result<()> {
     let mut from = File::open(from)?;
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut buffer = vec![0; PIECE];
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(stopped());
@@ -143,6 +184,7 @@ fn move_all(
     files: &[(PathBuf, String)],
     folder: &Path,
     stem: &str,
+    before: Before,
 ) -> io::Result<PathBuf> {
     let mut number = 0;
     'names: loop {
@@ -156,6 +198,9 @@ fn move_all(
         let targets: Vec<PathBuf> = files.iter().map(|(_, ending)| name(ending)).collect();
         if targets.iter().any(|path| path.symlink_metadata().is_ok()) {
             continue;
+        }
+        if let (Some((from, _)), Some(to)) = (files.last(), targets.last()) {
+            before(from, to)?;
         }
         for (at, ((from, _), to)) in files.iter().zip(&targets).enumerate() {
             if let Err(error) = move_new(stop, from, to) {
@@ -309,4 +354,43 @@ fn is_reserved(name: &str) -> bool {
     ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&base.as_str())
         || numbered("COM")
         || numbered("LPT")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_that_was_cut_off_does_not_stay() {
+        let dir = std::env::temp_dir().join(format!("blinksave-copies-{}", std::process::id()));
+        let (work_dir, folder) = (dir.join("77"), dir.join("saved"));
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        let file = work_dir.join("media.1.mp4");
+        fs::write(&file, vec![7; 3 * PIECE]).unwrap();
+        let files = [(file, ".mp4".to_owned())];
+        let there = || {
+            let files = fs::read_dir(&folder).unwrap().map(|file| file.unwrap());
+            let names = files.map(|file| file.file_name().into_string().unwrap());
+            names.collect::<Vec<_>>()
+        };
+        let (go, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+        // As if the app was ended: nothing cleans up.
+        let cut = || std::mem::forget(Copies::make(&go, &files, &folder).unwrap());
+
+        cut();
+        assert_eq!(there(), [".blinksave-77-0.part"]);
+        drop_copies(&work_dir);
+        assert!(there().is_empty());
+
+        cut();
+        let stopped = place_copies(&stop, &files, &folder, "Cat", &mut |_, _| Ok(()));
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(there().is_empty());
+
+        cut();
+        place_copies(&go, &files, &folder, "Cat", &mut |_, _| Ok(())).unwrap();
+        assert_eq!(there(), ["Cat.mp4"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
