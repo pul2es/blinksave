@@ -213,7 +213,13 @@ impl Drop for Trial {
         self.send(Command::Shutdown(answer));
         // Closed if the test has shut it down.
         let _ = answered.recv_blocking();
-        let _ = fs::remove_dir_all(&self.dir);
+        // The engine may still be deleting a work folder.
+        for _ in 0..50 {
+            if fs::remove_dir_all(&self.dir).is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(20));
+        }
     }
 }
 
