@@ -138,6 +138,11 @@ impl Shell {
             _timer: timer,
         });
         if percent != self.settings.zoom {
+            let grown = percent as f32 / self.settings.zoom as f32;
+            for scroll in [&self.settings_page.scroll, self.history_page.scroll()] {
+                let offset = scroll.offset();
+                scroll.set_offset(point(offset.x, offset.y * grown));
+            }
             self.change_settings(|settings| settings.zoom = percent, cx);
             self.fit(window);
             self.restyle(cx);

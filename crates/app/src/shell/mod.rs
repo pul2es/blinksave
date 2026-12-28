@@ -1,16 +1,24 @@
 //! The window: tabs, the sheet below them, and what floats over both.
 
+pub mod app_update;
 pub mod controls;
+mod days;
 pub mod dialog;
 mod field;
 mod files;
+mod history;
+mod history_lines;
 mod keys;
+mod licences;
+mod looking;
 pub mod menu;
 mod outline;
 pub mod parts;
 pub mod picture;
+mod settings;
 mod sheets;
 mod tabs;
+mod theme_tiles;
 pub mod toast;
 pub mod words;
 
@@ -35,7 +43,7 @@ use gpui::{
     IntoElement, MouseDownEvent, ParentElement as _, Render, Styled as _, Task, Window, div,
     prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 
 use crate::{
     fading::Fading,
@@ -45,11 +53,15 @@ use crate::{
     themes::{self, themes},
     zoom::{Layout, px},
 };
+use app_update::AppUpdate;
 use dialog::OpenQuestion;
+use history::HistoryPage;
 use keys::ZoomNote;
+use licences::Licences;
 use menu::OpenMenu;
 use parts::{Spot, motion, spot};
 use picture::Pictures;
+use settings::SettingsPage;
 use tabs::Gliding;
 use toast::{Action, Toast};
 
@@ -69,8 +81,10 @@ pub struct Shell {
 
     link: Entity<InputState>,
     search: Entity<InputState>,
-    /// Of the sheet of the settings, which has no field.
-    focus: FocusHandle,
+    history_page: HistoryPage,
+    settings_page: SettingsPage,
+    /// What the updater of the app has told last.
+    app_update: Option<AppUpdate>,
     tab_focus: [FocusHandle; 3],
     /// The field was reached by key, so it shows that it has the keyboard.
     ringed: bool,
@@ -80,6 +94,7 @@ pub struct Shell {
     menu: Fading<OpenMenu>,
     menu_shut: menu::Shut,
     question: Fading<OpenQuestion>,
+    licences: Fading<Licences>,
     toast: Option<Toast>,
     zoom_note: Option<ZoomNote>,
     /// What the wheel has turned towards the next step.
@@ -116,6 +131,7 @@ impl Shell {
         cx.observe_window_bounds(window, Self::resized).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             cx.set_reduce_motion(!animations_enabled());
+            this.history_page.look_again();
             // The user can come back from a file of a theme.
             if window.is_window_active() && themes::reload() {
                 this.show_theme(cx);
@@ -138,6 +154,12 @@ impl Shell {
             input
         };
         let (link, search) = (field("Paste a link"), field("Search history"));
+        cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.search_history(cx);
+            }
+        })
+        .detach();
         let mut shell = Self {
             jobs: HashMap::new(),
             order: Vec::new(),
@@ -146,13 +168,16 @@ impl Shell {
             firefox: None,
             link,
             search,
-            focus: cx.focus_handle(),
+            history_page: HistoryPage::new(cx),
+            settings_page: SettingsPage::new(cx),
+            app_update: None,
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             ringed: false,
             pictures: Pictures::new(cx),
             menu: Fading::default(),
             menu_shut: None,
             question: Fading::default(),
+            licences: Fading::default(),
             toast: None,
             zoom_note: None,
             wheel_rest: 0.,
@@ -215,8 +240,11 @@ impl Shell {
                 self.jobs.remove(&id);
                 self.order.retain(|other| *other != id);
             }
-            Update::History(entries) => self.history = entries,
-            Update::Tools(tools) => self.tools = tools,
+            Update::History(entries) => self.set_history(entries, window, cx),
+            Update::Tools(tools) => {
+                self.tools = tools;
+                self.settings_page.tools_asked = None;
+            }
             Update::Firefox(status) => self.firefox = Some(status),
             // The window has set all the rest itself, and may know better by now.
             Update::Settings(settings) => {
@@ -402,10 +430,13 @@ impl Focusable for Shell {
         if let Some(open) = self.menu.as_ref() {
             return open.focus.clone();
         }
+        if let Some(open) = self.licences.as_ref() {
+            return open.focus.clone();
+        }
         match self.settings.tab {
             Tab::Downloads => self.link.focus_handle(cx),
             Tab::History => self.search.focus_handle(cx),
-            Tab::Settings => self.focus.clone(),
+            Tab::Settings => self.settings_page.focus.clone(),
         }
     }
 }
@@ -415,9 +446,14 @@ impl Render for Shell {
         frame_drawn();
         self.menu.sweep(cx);
         self.question.sweep(cx);
+        self.licences.sweep(cx);
         self.blend_colours(window, cx);
         self.tab_at.set(None);
         self.pictures.sweep(window, cx);
+        if self.settings.tab == Tab::History {
+            self.prepare_history(window, cx);
+        }
+        let covered = self.question.is_some() || self.licences.is_some();
         let toast = self.toast(window, cx);
         div()
             .id("shell")
@@ -431,17 +467,17 @@ impl Render for Shell {
             .line_height(px(20.))
             .font_family(FONT)
             .key_context(keys::CONTEXT)
-            .track_focus(&self.focus)
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 if std::mem::take(&mut this.ringed) {
                     cx.notify();
                 }
             }))
             .child(self.wheel(cx))
-            .when(self.question.is_none(), |d| self.keys(d, cx))
+            .when(!covered, |d| self.keys(d, cx))
             .child(self.ground())
             .child(self.top_row(window, cx))
             .child(self.sheet(window, cx))
+            .children(self.licences_panel(window, cx))
             .children(self.menu(window, cx))
             .children(self.question(window, cx))
             .children(self.zoom_note(window, cx))

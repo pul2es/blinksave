@@ -13,6 +13,7 @@ use gpui::{
 use super::{
     Shell,
     controls::{Ticked, checkbox},
+    history::entry_of_menu,
     parts::{Spot, beside_words, floating, icon, spot, tabular, trapped},
 };
 use crate::{gliding::Glide, theme::mix, zoom::px};
@@ -187,6 +188,11 @@ pub struct OpenMenu {
 }
 
 impl OpenMenu {
+    /// The entry of the history that it belongs to.
+    pub(super) fn row(&self) -> Option<u64> {
+        entry_of_menu(&self.key)
+    }
+
     /// The next row up or down, round the ends.
     fn step(&self, way: isize) -> Option<usize> {
         let count = self.items.len() as isize;

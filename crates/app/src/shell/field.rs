@@ -38,7 +38,7 @@ impl Shell {
             .px(px(self.side()))
     }
 
-    /// The field for a link or for the search, in its place: 48 high, and 18
+    /// The field for a link or for the search, in its place: 48 high, and 28
     /// below it for a `note`. Both tabs have it at the same place.
     /// Make `field` with [`field`](Self::field).
     pub fn field_box(&self, field: Stateful<Div>, note: Option<&'static str>) -> Div {
@@ -50,11 +50,11 @@ impl Shell {
         };
         self.column().flex_none().pt(px(top)).child(field).child(
             div()
-                .h(px(18.))
-                .pt(px(2.))
+                .h(px(28.))
+                .pt(px(6.))
                 .pl(px(16.))
                 .text_size(px(12.5))
-                .line_height(px(16.))
+                .line_height(px(20.))
                 .text_color(rgb(p.warning()))
                 .truncate()
                 .children(note),
