@@ -9857,6 +9857,7 @@ SOFTWARE.
 MIT License (MIT)
 
 Used by:
+  minisign-verify 0.3.2 - https://github.com/jedisct1/rust-minisign-verify
   rust-i18n-macro 4.2.4 - https://github.com/longbridge/rust-i18n
   rust-i18n-support 4.2.4 - https://github.com/longbridge/rust-i18n
   seahash 4.1.0 - https://gitlab.redox-os.org/redox-os/seahash

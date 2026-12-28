@@ -39,6 +39,10 @@ use crate::{
 /// headings wrong for long.
 const LOOK_AT_CLOCK: Duration = Duration::from_secs(10 * 60);
 
+/// Below this width, which only a high zoom gives, the title needs the room of
+/// the picture.
+const SLIM: f32 = 280.;
+
 /// What the sheet remembers for itself.
 pub(super) struct HistoryPage {
     /// The list is one stop for Tab; the arrows go through its rows.
@@ -641,7 +645,9 @@ impl Shell {
             .gap(px(if tiny { 12. } else { 14. }))
             .flex()
             .items_center()
-            .child(picture.when(missing, |d| d.opacity(0.5)))
+            .when(self.width >= SLIM, |d| {
+                d.child(picture.when(missing, |d| d.opacity(0.5)))
+            })
             .child(
                 div()
                     .flex_1()
@@ -775,6 +781,10 @@ impl Shell {
         } else {
             room().into_any_element()
         };
+        if self.width < SLIM {
+            // The menu has it too.
+            return flush(buttons.child(more));
+        }
         flush(buttons.child(folder).child(more))
     }
 }
