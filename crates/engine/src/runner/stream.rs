@@ -223,7 +223,7 @@ pub(super) fn ends_early(pieces: &[Piece]) -> (Vec<usize>, bool) {
             });
             // A still picture may stay for long, if the sound goes on.
             (a.is_sound || !has_sound) && is_wide
-                || a.is_cut() && (a.is_sound || breaks(id, border) == Some(true))
+                || a.is_cut()
                 || counted.get(&id) == Some(&true) && breaks(id, border) == Some(true)
         })
     };
