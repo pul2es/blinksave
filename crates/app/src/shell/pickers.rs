@@ -7,7 +7,7 @@ use blinksave_engine::{
     settings::Settings,
     ytdlp::{Choice, Container, Kind, SubChoice},
 };
-use gpui::{AnyElement, Context, ElementId, IntoElement as _};
+use gpui::{AnyElement, Context, ElementId, IntoElement as _, StatefulInteractiveElement as _};
 
 use super::{
     Shell,
