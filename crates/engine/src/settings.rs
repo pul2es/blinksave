@@ -1,11 +1,15 @@
 //! What the user has set, and what the app remembers for itself.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 
+use crate::store::{Recovered, read_or_backup, write_atomic};
+use crate::tools::Channel;
 use crate::ytdlp::{Choice, Container, Kind};
 
 pub const AT_ONCE: std::ops::RangeInclusive<u32> = 1..=5;
@@ -33,6 +37,7 @@ pub struct Settings {
     pub zoom: u32,
     pub app_updates: bool,
     pub tool_updates: bool,
+    /// Which builds of yt-dlp are used.
     pub channel: Channel,
     /// What was chosen for the last link.
     pub last: Option<Choice>,
@@ -51,14 +56,6 @@ pub enum FirefoxMode {
     WhenNeeded,
     Always,
     Never,
-}
-
-/// Which builds of yt-dlp are used.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Channel {
-    #[default]
-    Stable,
-    Nightly,
 }
 
 /// The tab that was open last.
@@ -94,6 +91,72 @@ impl Default for Settings {
             tab: Tab::Downloads,
         }
     }
+}
+
+impl Settings {
+    /// A value that is missing, of the wrong type or out of range costs only itself.
+    pub fn open(dir: &Path) -> (Settings, Recovered) {
+        let (stored, recovered) = read_or_backup::<Map<String, Value>>(&file(dir));
+        let mut settings = Settings::default();
+        settings.take(stored.unwrap_or_default());
+        settings.tidy();
+        (settings, recovered)
+    }
+
+    /// To be called on each change.
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        write_atomic(&file(dir), &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// Brings values into their range.
+    pub fn tidy(&mut self) {
+        self.at_once = self.at_once.clamp(*AT_ONCE.start(), *AT_ONCE.end());
+        self.zoom = self.zoom.clamp(*ZOOM.start(), *ZOOM.end());
+        self.quality = self.quality.filter(|side| *side > 0);
+        if !matches!(
+            self.video_container,
+            Container::Mp4 | Container::Mkv | Container::Webm
+        ) {
+            self.video_container = Container::Mp4;
+        }
+        if !matches!(
+            self.audio_container,
+            Container::M4a | Container::Mp3 | Container::Opus | Container::Original
+        ) {
+            self.audio_container = Container::M4a;
+        }
+        if !self.folder.is_absolute() {
+            self.folder = downloads_folder();
+        }
+        // yt-dlp would take anything with a slash for a path.
+        self.firefox_profile = self
+            .firefox_profile
+            .take()
+            .filter(|name| !name.is_empty() && !name.contains(['/', '\\', ':']));
+    }
+
+    /// Tries the values one by one, each together with those that are good already.
+    fn take(&mut self, stored: Map<String, Value>) {
+        let Ok(Value::Object(mut good)) = serde_json::to_value(&*self) else {
+            return;
+        };
+        for (name, value) in stored {
+            let Some(place) = good.get_mut(&name) else {
+                continue;
+            };
+            let before = std::mem::replace(place, value);
+            match Settings::deserialize(&good) {
+                Ok(settings) => *self = settings,
+                Err(_) => {
+                    good.insert(name, before);
+                }
+            }
+        }
+    }
+}
+
+fn file(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
 }
 
 /// The user may have moved it, so Windows is asked.

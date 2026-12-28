@@ -5,6 +5,7 @@ use async_channel::{Receiver, Sender};
 use crate::history::HistoryEntry;
 use crate::queue::{Job, JobId};
 use crate::settings::Settings;
+use crate::tools::ToolStatus;
 use crate::ytdlp::Choice;
 
 /// From the window to the engine.
@@ -67,6 +68,7 @@ pub enum Update {
     Gone(JobId),
     /// All of it, the oldest first.
     History(Vec<HistoryEntry>),
+    Tools(Vec<ToolStatus>),
     Firefox(FirefoxStatus),
     Settings(Settings),
     Note(Note),
