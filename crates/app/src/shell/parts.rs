@@ -205,6 +205,14 @@ pub fn tabular<E: Styled>(element: E) -> E {
     element.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
 }
 
+/// The size of small text in a row.
+pub fn small_line(ink: u32) -> Div {
+    div()
+        .text_size(px(12.5))
+        .line_height(px(18.))
+        .text_color(rgb(ink))
+}
+
 /// How long things move. They only fade and slide, and take keys and clicks
 /// from the first frame.
 const MOVE: Duration = Duration::from_millis(150);

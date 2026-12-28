@@ -1,6 +1,7 @@
 //! What the scenes hold.
 
 use std::{
+    fs,
     path::PathBuf,
     sync::OnceLock,
     time::{Duration, SystemTime},
@@ -9,6 +10,7 @@ use std::{
 use blinksave_engine::{
     api::{FirefoxStatus, Note, Profile, Update},
     history::HistoryEntry,
+    paths::Paths,
     queue::{Job, JobId, SavedFile, State, Step},
     settings::Settings,
     tools::{Busy, Tool, ToolStatus},
@@ -128,6 +130,9 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
             for ix in 0..FILMS.len() {
                 saved(world, ix, ix == 2);
             }
+            if let State::Saved(file) = &world.rows[4].job.state {
+                let _ = fs::remove_file(&file.path);
+            }
         }
         "failed" => failed(world),
         "playlist" => {
@@ -135,12 +140,11 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
             running_playlist(world);
         }
         "playlist-failed" => {
-            let id = playlist(world, "Open movies", 12, |ix| match ix {
+            playlist(world, "Open movies", 12, |ix| match ix {
                 2 => State::Failed(Problem::Private),
                 7 => State::Failed(Problem::Network),
-                _ => State::Saved(file("Video", 0)),
+                _ => State::Saved(file("Video", FILMS[ix].3)),
             });
-            change(world, id, |job| job.state = State::Failed(Problem::Network));
         }
         "playlist-500" => {
             playlist(world, "Every open movie there is", 500, |_| State::Ready);
@@ -271,10 +275,29 @@ fn release(world: &mut World, id: JobId) {
 
 fn file(title: &str, mb: u64) -> SavedFile {
     SavedFile {
-        path: PathBuf::from(format!("C:\\Videos\\{title}.mp4")),
+        path: made_file(title, Container::Mp4),
         bytes: mb * MB,
         without_subs: false,
     }
+}
+
+/// An empty file, so that a saved row finds what it saved.
+pub fn made_file(title: &str, container: Container) -> PathBuf {
+    let end = match container {
+        Container::Mkv => "mkv",
+        Container::Webm => "webm",
+        Container::M4a => "m4a",
+        Container::Mp3 => "mp3",
+        Container::Opus => "opus",
+        _ => "mp4",
+    };
+    let name = title.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "");
+    let folder = Paths::from_env().local.join("saved files");
+    let path = folder.join(format!("{name}.{end}"));
+    // Without it the row says that the file is gone, which is no matter.
+    let _ = fs::create_dir_all(folder);
+    let _ = fs::File::create(&path);
+    path
 }
 
 fn saved(world: &mut World, ix: usize, without_subs: bool) {
@@ -293,13 +316,13 @@ fn states(world: &mut World) {
     });
     film(world, 0, State::Waiting, 0);
     film(world, 2, State::Starting, 0);
-    film(world, 9, State::Pausing, 60);
-    // Far enough away for a picture.
-    let again_at = SystemTime::now() + Duration::from_secs(3600);
-    film(world, 4, State::Offline { again_at }, 180);
+    // It counts down by itself.
+    let again_at = SystemTime::now() + Duration::from_secs(10);
+    let offline = film(world, 4, State::Offline { again_at }, 180);
+    release(world, offline);
     let live = film(world, 5, State::Live, 84);
     change(world, live, |job| {
-        (job.total, job.speed) = (None, Some(0.6e6));
+        (job.total, job.speed, job.thumb) = (None, Some(0.6e6), picture(7));
         if let Some(media) = &mut job.media {
             media.title = "Open Movie Night".into();
             (media.live, media.seconds) = (true, None);
@@ -314,6 +337,7 @@ fn states(world: &mut World) {
         }
     });
     saved(world, 10, true);
+    film(world, 9, State::Pausing, 60);
 }
 
 fn failed(world: &mut World) {
@@ -412,8 +436,6 @@ fn playlist(world: &mut World, title: &str, count: usize, state: impl Fn(usize) 
         media.seconds = None;
         media.entries = videos.iter().map(entry_of).collect();
     }
-    header.total = Some(videos.iter().filter_map(|video| video.total).sum());
-    header.done = videos.iter().map(|video| video.done).sum();
     world.put(header, true);
     for video in videos {
         world.put(video, true);
@@ -426,10 +448,6 @@ fn running_playlist(world: &mut World) {
         0..3 => State::Saved(file(FILMS[ix].0, FILMS[ix].3)),
         3 => State::Running,
         _ => State::Waiting,
-    });
-    change(world, id, |job| {
-        job.state = State::Running;
-        job.speed = Some(3.6e6);
     });
     let running =
         |row: &&mut super::Row| row.job.group == Some(id) && row.job.state == State::Running;

@@ -1,0 +1,744 @@
+//! A row of Downloads: its picture, title, words, bar and buttons, for each
+//! state of a download.
+
+use std::time::{Duration, Instant};
+
+use blinksave_engine::{
+    queue::{Job, JobId, State},
+    ytdlp::{Kind, Problem, SignIn},
+};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _, MouseButton,
+    MouseDownEvent, ParentElement as _, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Toggled, Window, div, ease_out_quint,
+    prelude::FluentBuilder as _, rgb, transparent_black,
+};
+
+use super::{
+    Shell,
+    bar::{CROSSING_STILL, Fill, bar, crossing},
+    carry::OPEN_HAND,
+    controls::{Ticked, checkbox, row_button, small_button},
+    line::{Line, title},
+    look::Look,
+    parts::{icon, small_line, tabular, tip},
+    pickers::in_row,
+    picture::{Frame, length_label},
+    places::{Fold, Key, part},
+    words::length,
+};
+use crate::{
+    lively::Lively,
+    theme::mix,
+    zoom::{Layout, px},
+};
+
+/// The bar of a saved row fades, and then the words move to the middle.
+const BAR_GOES: Duration = Duration::from_millis(120);
+const TO_MIDDLE: Duration = Duration::from_millis(150);
+/// Half of what the bar takes.
+const HALF_BAR: f32 = 7.5;
+
+/// How a line of the list looks in this frame.
+#[derive(Clone, Copy)]
+pub struct Shown {
+    pub top: f32,
+    pub height: f32,
+    pub opacity: f32,
+    /// The mouse or the keyboard is on it.
+    pub lit: bool,
+    pub ringed: bool,
+    /// The keyboard would go on from here.
+    pub current: bool,
+}
+
+/// What the main button of a row does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    Download,
+    Pause,
+    Resume,
+    StartNow,
+    RetryNow,
+    StopAndKeep,
+    Folder,
+    Retry,
+    Nightly,
+    ChangeFolder,
+    Again,
+}
+
+impl Act {
+    pub fn label(self) -> &'static str {
+        match self {
+            Act::Download => "Download",
+            Act::Pause => "Pause",
+            Act::Resume => "Resume",
+            Act::StartNow => "Start now",
+            Act::RetryNow => "Retry now",
+            Act::StopAndKeep => "Stop and keep",
+            Act::Folder => "Show in folder",
+            Act::Retry => "Retry",
+            Act::Nightly => "Try the nightly version",
+            Act::ChangeFolder => "Change folder",
+            Act::Again => "Download again",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Act::Download => "download-simple",
+            Act::Pause => "pause",
+            Act::Resume | Act::StartNow => "play",
+            Act::StopAndKeep => "stop",
+            Act::Folder | Act::ChangeFolder => "folder-open",
+            Act::RetryNow | Act::Retry | Act::Nightly | Act::Again => "arrow-clockwise",
+        }
+    }
+
+    /// The key that does the same, for the tooltip.
+    fn key(self) -> &'static str {
+        match self {
+            Act::Pause | Act::Resume => "Space",
+            _ => "Enter",
+        }
+    }
+
+    /// Whether its button has a word and not only a sign.
+    fn in_words(self, tiny: bool) -> bool {
+        match self {
+            Act::Download | Act::Retry => true,
+            Act::Nightly | Act::ChangeFolder | Act::Again => !tiny,
+            _ => false,
+        }
+    }
+}
+
+impl Shell {
+    pub(super) fn tiny(&self) -> bool {
+        self.layout() == Layout::Tiny
+    }
+
+    /// How far the ground of a row reaches beyond the column.
+    pub(super) fn overhang(&self) -> f32 {
+        if self.tiny() { 10. } else { 12. }
+    }
+
+    pub(super) fn main_act(&self, job: &Job) -> Option<Act> {
+        Some(match &job.state {
+            State::Reading | State::Finishing(_) => return None,
+            State::Ready => Act::Download,
+            // Nothing can begin yet.
+            State::Waiting if self.no_tools() => return None,
+            State::Waiting => Act::StartNow,
+            // A recording cannot go on later.
+            State::Starting if job.is_live() => return None,
+            State::Starting | State::Running => Act::Pause,
+            State::Pausing | State::Paused => Act::Resume,
+            State::Live => Act::StopAndKeep,
+            State::Offline { .. } => Act::RetryNow,
+            State::Saved(_) if self.downloads.missing.contains(&job.id) => Act::Again,
+            State::Saved(_) => Act::Folder,
+            State::Failed(Problem::SiteChanged) if !self.is_playlist(job.id) => Act::Nightly,
+            State::Failed(Problem::DiskFull | Problem::NoAccess) if !self.is_playlist(job.id) => {
+                Act::ChangeFolder
+            }
+            State::Failed(_) => Act::Retry,
+        })
+    }
+
+    /// The ground that all lines share: where it is, and that it can be
+    /// picked.
+    pub(super) fn line_box(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        key: Key,
+        shown: Shown,
+    ) -> Stateful<Div> {
+        let (p, edge) = (&self.palette, self.overhang());
+        div()
+            .id(id)
+            .role(Role::ListItem)
+            .absolute()
+            .top(px(shown.top))
+            .left(px(-edge))
+            .right(px(-edge))
+            .h(px(shown.height))
+            .px(px(edge))
+            .opacity(shown.opacity)
+            .when(shown.lit, |d| d.child(self.downloads.glide.row(key)))
+            .when(shown.current, |d| d.aria_active_descendant())
+            .when(shown.ringed, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(12.))
+                        .border_2()
+                        .border_color(rgb(mix(p.accent, p.page, 0.8))),
+                )
+            })
+    }
+
+    /// `look` is what the window remembers of this job.
+    pub(super) fn job_row(
+        &self,
+        job: &Job,
+        look: &Look,
+        shown: Shown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (id, tiny) = (job.id, self.tiny());
+        let now = cx.background_executor().now();
+        let fold = self.downloads.folds.get(&id).copied();
+        let ready = job.state == State::Ready;
+        let two_lines = ready && tiny;
+        let (moment, line, bar_left, shift) = finishing(job, look, now, window, cx);
+        let name: SharedString = title(job).into();
+
+        let side = if tiny { 12. } else { 14. };
+        let words = if ready && !tiny {
+            div()
+                .mt(px(6.))
+                .h(px(30.))
+                .flex()
+                .gap(px(6.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(self.picks(job, cx))
+        } else {
+            self.second_line(&line, moment)
+        };
+        let progress = self
+            .fill(job, look, now, window, cx)
+            .filter(|_| bar_left > 0.)
+            .map(|fill| {
+                let rest = look.rest.draw(window, cx);
+                let bar = bar(name.clone(), fill, rest, &self.palette);
+                div().mt(px(11.)).opacity(bar_left).child(bar)
+            });
+        let body = div()
+            .relative()
+            .top(px(shift))
+            .flex_1()
+            .min_w_0()
+            .mx(px(side))
+            .child(self.title_line(job, name.clone(), fold, shown, window, cx))
+            .child(words)
+            .children(progress);
+        let picture = self.row_picture(job, fold.is_some(), window, cx);
+        let remove = small_button(in_row("remove", id), "x", &self.palette)
+            .aria_label("Remove")
+            .tab_stop(shown.current)
+            .opacity(f32::from(u8::from(shown.lit)))
+            .tooltip(tip(&self.palette, "Remove", "Delete"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(job) = this.jobs.get(&id).cloned() {
+                    this.remove(&job, cx);
+                }
+            }));
+        let (main, ends_with_sign) = self.main_button(job, shown, cx);
+        // The sign, not its hover ground, ends where the column ends.
+        let ends_with_sign = ends_with_sign || two_lines;
+        let mut buttons = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .when(ends_with_sign, |d| d.mr(px(-5.)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(remove);
+        let mut low = None;
+        if two_lines {
+            low = Some(
+                div()
+                    .mt(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(self.picks(job, cx))
+                    .child(div().flex_1())
+                    .children(main),
+            );
+        } else {
+            buttons = buttons.children(main);
+        }
+        let waits = job.state == State::Waiting;
+        self.line_box(in_row("job", id), Key::Job(id), shown)
+            .aria_label(name)
+            .aria_description(line.text)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .when_some(fold, |d, fold| {
+                d.aria_expanded(fold.on).on_click(cx.listener(
+                    move |this, e: &gpui::ClickEvent, _, cx| {
+                        // Not after it was dragged.
+                        if let gpui::ClickEvent::Mouse(click) = e
+                            && (click.up.position - click.down.position).magnitude() < 4.
+                        {
+                            this.fold(id, None, cx);
+                        }
+                    },
+                ))
+            })
+            .when(waits, |d| {
+                d.cursor(OPEN_HAND).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        this.press_row(id, e.position, cx);
+                    }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(picture)
+                    .child(body)
+                    .child(buttons),
+            )
+            .children(low)
+    }
+
+    fn title_line(
+        &self,
+        job: &Job,
+        name: SharedString,
+        fold: Option<Fold>,
+        shown: Shown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let p = &self.palette;
+        let id = job.id;
+        let firefox = matches!(job.sign_in, SignIn::Firefox { .. }).then(|| {
+            div()
+                .flex_none()
+                .h(px(18.))
+                .px(px(6.))
+                .ml(px(4.))
+                .rounded(px(5.))
+                .bg(p.over(0.08))
+                .text_size(px(11.5))
+                .line_height(px(18.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.on_page(0.8)))
+                .child("Firefox")
+        });
+        let caret = fold.map(|fold| {
+            let now = cx.background_executor().now();
+            if fold.moves(now) {
+                window.request_animation_frame();
+            }
+            let turn = -std::f32::consts::FRAC_PI_2 * (1. - fold.open(now));
+            let hover = p.over(0.12);
+            let ring = rgb(mix(p.accent, p.page, 0.8));
+            let caret = div()
+                .id(in_row("fold", id))
+                .role(Role::Button)
+                .aria_label("Show the videos")
+                .aria_expanded(fold.on)
+                .tab_index(0)
+                .tab_stop(shown.current)
+                .size(px(20.))
+                .flex_none()
+                .rounded(px(6.))
+                .border_2()
+                .border_color(transparent_black())
+                .focus_visible(move |d| d.border_color(ring))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.fold(id, None, cx);
+                }));
+            Lively::new(icon("caret-down", p.on_page(0.72)).size(px(13.)))
+                .turned(turn)
+                .on(caret)
+        });
+        div()
+            .h(px(20.))
+            .gap(px(4.))
+            .flex()
+            .items_center()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(div().min_w_0().truncate().child(name))
+            .children(firefox)
+            .children(caret)
+    }
+
+    /// `popped`: when its check came.
+    pub(super) fn second_line(&self, line: &Line, popped: Option<Instant>) -> Div {
+        let p = &self.palette;
+        let ink = if line.bad { p.warning() } else { p.row_small() };
+        let words = small_line(ink)
+            .min_w_0()
+            .truncate()
+            .child(line.text.clone());
+        let words = if line.figures { tabular(words) } else { words };
+        div()
+            .mt(px(3.))
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .when(line.check, |d| {
+                let check = icon("check", p.accent).size(px(15.));
+                let check = Lively::new(check).popped(popped);
+                d.child(div().flex_none().ml(px(-1.)).mr(px(5.)).child(check))
+            })
+            .child(words)
+    }
+
+    fn row_picture(
+        &self,
+        job: &Job,
+        playlist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (p, tiny) = (&self.palette, self.tiny());
+        let frame = if tiny { Frame::SMALL } else { Frame::LARGE };
+        let audio = job.choice.kind == Kind::Audio;
+        let sign = if audio { "music-note" } else { "film-strip" };
+        let picture = self.picture(job.thumb.as_deref(), sign, frame, window, cx);
+        let seconds = job.media.as_ref().and_then(|media| media.seconds);
+        let label = seconds.filter(|_| !playlist);
+        // Two more pictures look out from behind that of a playlist.
+        let slip = |side: f32, up: f32, shade: f32| {
+            div()
+                .absolute()
+                .left(px(side))
+                .right(px(side))
+                .top(px(-up))
+                .h(px(3.))
+                .rounded_t(px(6.))
+                .bg(rgb(p.on_page(shade)))
+        };
+        picture
+            .children(label.map(|seconds| length_label(length(seconds), tiny)))
+            .when(playlist, |d| {
+                d.child(slip(6., 4., 0.24)).child(slip(12., 8., 0.14))
+            })
+    }
+
+    /// The main button, and whether it is only a sign.
+    fn main_button(
+        &self,
+        job: &Job,
+        shown: Shown,
+        cx: &mut Context<Self>,
+    ) -> (Option<AnyElement>, bool) {
+        let (id, p) = (job.id, &self.palette);
+        if job.media.as_ref().is_some_and(|media| media.in_playlist) && job.state == State::Ready {
+            let whole = row_button(in_row("whole", id), "Whole playlist", false, p).on_click(
+                cx.listener(move |this, _, _, _| {
+                    this.send(blinksave_engine::api::Command::TakeWholePlaylist(id));
+                }),
+            );
+            let main = self.act_button(job, Act::Download, shown, cx);
+            // There is no room for both in a small window.
+            let both = div()
+                .flex()
+                .gap(px(6.))
+                .when(!self.tiny(), |d| d.child(whole))
+                .child(main);
+            return (Some(both.into_any_element()), false);
+        }
+        match self.main_act(job) {
+            Some(act) => (
+                Some(self.act_button(job, act, shown, cx)),
+                !act.in_words(self.tiny()),
+            ),
+            // Its room is kept while the button of before is only away for
+            // a moment.
+            None if matches!(job.state, State::Finishing(_) | State::Starting) => {
+                (Some(div().size(px(28.)).into_any_element()), true)
+            }
+            None => (None, true),
+        }
+    }
+
+    fn act_button(&self, job: &Job, act: Act, shown: Shown, cx: &mut Context<Self>) -> AnyElement {
+        let (id, p) = (job.id, &self.palette);
+        let run = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.act(id, act, cx));
+        if !act.in_words(self.tiny()) {
+            return small_button(in_row("main", id), act.icon(), p)
+                .aria_label(act.label())
+                .tab_stop(shown.current)
+                .tooltip(tip(p, act.label(), act.key()))
+                .on_click(run)
+                .into_any_element();
+        }
+        let count = match act {
+            Act::Download if self.is_playlist(id) => Some(self.picked(id).len()),
+            Act::Retry => self.together(id).map(|videos| videos.failed),
+            _ => None,
+        };
+        let label = match count {
+            Some(count) => format!("{} {count}", act.label()),
+            None => act.label().into(),
+        };
+        let main = act == Act::Download;
+        row_button(in_row("main", id), act.label(), main, p)
+            .aria_label(label)
+            .when(!main, |d| d.tab_stop(shown.current))
+            .when_some(count, |d, count| {
+                d.child(div().ml(px(6.5)).child(count.to_string()))
+            })
+            .on_click(run)
+            .into_any_element()
+    }
+
+    fn fill(
+        &self,
+        job: &Job,
+        look: &Look,
+        now: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Fill> {
+        let shown = look.bar.shown();
+        match &job.state {
+            State::Finishing(_) if job.is_live() => None,
+            State::Running if job.total.is_none() => {
+                if cx.reduce_motion() || !window.is_window_active() {
+                    return Some(Fill::Crossing(CROSSING_STILL));
+                }
+                window.request_animation_frame();
+                let passed = now.saturating_duration_since(look.since);
+                Some(Fill::Crossing(crossing(passed)))
+            }
+            State::Starting if shown == 0. => Some(Fill::Nothing),
+            State::Starting
+            | State::Running
+            | State::Pausing
+            | State::Paused
+            | State::Offline { .. }
+            | State::Finishing(_) => Some(Fill::Part(shown)),
+            // Only while the bar goes.
+            State::Saved(_) if look.saved.is_some() => Some(Fill::Part(1.)),
+            _ => None,
+        }
+    }
+
+    // ---- Playlists ----
+
+    /// A video of a playlist.
+    pub(super) fn video_row(
+        &self,
+        job: &Job,
+        look: &Look,
+        choosing: bool,
+        shown: Shown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (p, tiny, id) = (&self.palette, self.tiny(), job.id);
+        let (indent, side) = if tiny { (32., 12.) } else { (50., 14.) };
+        let on = !choosing || !self.downloads.unticked.contains(&id);
+        let frame = if tiny {
+            Frame::SMALL_VIDEO
+        } else {
+            Frame::VIDEO
+        };
+        let picture = self.picture(job.thumb.as_deref(), "film-strip", frame, window, cx);
+        let name: SharedString = title(job).into();
+        let line = look.line();
+        let ink = if line.bad { p.warning() } else { p.row_small() };
+        let words = small_line(ink)
+            .flex_none()
+            .max_w(gpui::relative(0.4))
+            .truncate()
+            .child(line.text.clone());
+        let words = if line.figures { tabular(words) } else { words };
+        let end = (!choosing).then(|| {
+            let act = match &job.state {
+                State::Saved(_) if !self.downloads.missing.contains(&id) => Some(Act::Folder),
+                _ => None,
+            };
+            let button = match act {
+                Some(act) => small_button(in_row("main", id), act.icon(), p)
+                    .aria_label(act.label())
+                    .tooltip(tip(p, act.label(), act.key()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.act(id, act, cx))),
+                None => small_button(in_row("remove", id), "x", p)
+                    .aria_label("Remove")
+                    .tooltip(tip(p, "Remove", "Delete"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(job) = this.jobs.get(&id).cloned() {
+                            this.remove(&job, cx);
+                        }
+                    })),
+            };
+            div()
+                .flex_none()
+                .ml(px(if tiny { 8. } else { 14. }))
+                .mr(px(-5.))
+                .opacity(f32::from(u8::from(shown.lit)))
+                .child(button.tab_stop(shown.current))
+        });
+        self.line_box(in_row("job", id), Key::Job(id), shown)
+            .aria_label(name.clone())
+            .aria_description(line.text)
+            .flex()
+            .items_center()
+            .child(div().w(px(indent)).flex_none())
+            .when(choosing, |d| {
+                d.role(Role::CheckBox)
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .cursor_pointer()
+                    .child(
+                        self.box_at_left(if on { Ticked::All } else { Ticked::None }, shown.height),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.tick(id, cx)))
+            })
+            .child(picture.when(!on, |d| d.opacity(0.5)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .mx(px(side))
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(!on, |d| d.text_color(rgb(p.row_small())))
+                    .child(name),
+            )
+            .child(words)
+            .children(end)
+    }
+
+    /// Takes all videos of a playlist, or none.
+    pub(super) fn all_row(
+        &self,
+        header: JobId,
+        shown: Shown,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let picked = self.picked(header).len();
+        let all = self.videos_of(header).len();
+        let (ticked, toggled) = match picked {
+            0 => (Ticked::None, Toggled::False),
+            some if some == all => (Ticked::All, Toggled::True),
+            _ => (Ticked::Some, Toggled::Mixed),
+        };
+        let words: SharedString = format!("{picked} of {all} videos").into();
+        self.line_box(in_row("all", header), Key::All(header), shown)
+            .role(Role::CheckBox)
+            .aria_label(words.clone())
+            .aria_toggled(toggled)
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(self.box_at_left(ticked, shown.height))
+            .child(
+                small_line(self.palette.row_small())
+                    .ml(px(if self.tiny() { 32. } else { 50. }))
+                    .child(words),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.tick_all(header, cx)))
+    }
+
+    fn box_at_left(&self, ticked: Ticked, height: f32) -> Div {
+        let left = self.overhang() + if self.tiny() { 0. } else { 18. };
+        checkbox(ticked, &self.palette)
+            .absolute()
+            .left(px(left))
+            .top(px((height - 18.) / 2.))
+    }
+
+    // ---- The tools ----
+
+    pub(super) fn tools_row(
+        &self,
+        shown: Shown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (p, tiny) = (&self.palette, self.tiny());
+        let tools = &self.downloads.first_start;
+        let frame = if tiny { Frame::SMALL } else { Frame::LARGE };
+        let line = tools.line(tiny);
+        let name = "Getting the download tools";
+        let over = tools.failed() || tools.ready().is_some();
+        let bar = (!over).then(|| {
+            let fill = Fill::Part(tools.bar.shown());
+            div().mt(px(11.)).child(bar(name.into(), fill, 0., p))
+        });
+        let side = if tiny { 12. } else { 14. };
+        let retry = tools.failed().then(|| {
+            row_button("retry-tools", "Retry", false, p)
+                .on_click(cx.listener(|this, _, _, cx| this.fetch_tools_again(cx)))
+        });
+        self.line_box("tools", Key::Tools, shown)
+            .aria_label(name)
+            .aria_description(line.text.clone())
+            .flex()
+            .items_center()
+            .child(self.picture(None, "download-simple", frame, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .ml(px(side))
+                    .when(retry.is_some(), |d| d.mr(px(side)))
+                    .child(
+                        div()
+                            .h(px(20.))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(self.second_line(&line, tools.ready()))
+                    .children(bar),
+            )
+            .children(retry)
+    }
+}
+
+/// How a row goes from its last step to saved: when the check comes, the
+/// words of now, how much of the bar is left and how far the text is from the
+/// middle.
+fn finishing(
+    job: &Job,
+    look: &Look,
+    now: Instant,
+    window: &mut Window,
+    cx: &Context<Shell>,
+) -> (Option<Instant>, Line, f32, f32) {
+    let saved = look.saved.as_ref().filter(|_| !cx.reduce_motion());
+    let Some((since, before)) = saved else {
+        let bar = f32::from(u8::from(!matches!(job.state, State::Saved(_))));
+        return (None, look.line(), bar, 0.);
+    };
+    let check = *since + BAR_GOES;
+    if now < check {
+        window.request_animation_frame();
+        return (
+            None,
+            before.clone(),
+            1. - part(Some(*since), BAR_GOES, now),
+            0.,
+        );
+    }
+    let t = part(Some(check), TO_MIDDLE, now);
+    if t < 1. {
+        window.request_animation_frame();
+    }
+    // A recording had no bar at the end.
+    let way = if job.is_live() { 0. } else { HALF_BAR };
+    (
+        Some(check),
+        look.line(),
+        0.,
+        -way * (1. - ease_out_quint()(t)),
+    )
+}

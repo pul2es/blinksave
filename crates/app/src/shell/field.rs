@@ -1,8 +1,8 @@
 //! The column of the sheet, and the text field at its top.
 
 use gpui::{
-    App, Div, Entity, Focusable as _, InteractiveElement as _, MouseButton, ParentElement as _,
-    Stateful, Styled as _, Window, div, prelude::FluentBuilder as _, rgb,
+    AnyElement, App, Div, Entity, Focusable as _, InteractiveElement as _, MouseButton,
+    ParentElement as _, Stateful, Styled as _, Window, div, prelude::FluentBuilder as _, rgb,
 };
 use gpui_component::input::{Input, InputState};
 
@@ -38,10 +38,20 @@ impl Shell {
             .px(px(self.side()))
     }
 
-    /// The field for a link or for the search, in its place: 48 high, and 18
+    /// The field for a link or for the search, in its place: 48 high, and 28
     /// below it for a `note`. Both tabs have it at the same place.
     /// Make `field` with [`field`](Self::field).
     pub fn field_box(&self, field: Stateful<Div>, note: Option<&'static str>) -> Div {
+        self.field_box_with(field, note, None)
+    }
+
+    /// With something at the right end of the line below it.
+    pub fn field_box_with(
+        &self,
+        field: Stateful<Div>,
+        note: Option<&'static str>,
+        end: Option<AnyElement>,
+    ) -> Div {
         let p = &self.palette;
         let top = if self.layout() == Layout::Tiny {
             22.
@@ -50,14 +60,23 @@ impl Shell {
         };
         self.column().flex_none().pt(px(top)).child(field).child(
             div()
-                .h(px(18.))
-                .pt(px(2.))
+                .h(px(28.))
+                .pt(px(6.))
+                .pb(px(2.))
                 .pl(px(16.))
+                .flex()
+                .items_center()
                 .text_size(px(12.5))
-                .line_height(px(16.))
-                .text_color(rgb(p.warning()))
-                .truncate()
-                .children(note),
+                .line_height(px(20.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(p.warning()))
+                        .children(note),
+                )
+                .children(end),
         )
     }
 

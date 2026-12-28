@@ -1,14 +1,27 @@
 //! The window: tabs, the sheet below them, and what floats over both.
 
+mod acts;
+mod bar;
+mod carry;
 pub mod controls;
 pub mod dialog;
+mod downloads;
+mod empty;
 mod field;
 mod files;
+mod first_start;
 mod keys;
+mod line;
+mod link_field;
+mod list_keys;
+mod look;
 pub mod menu;
 mod outline;
 pub mod parts;
+mod pickers;
 pub mod picture;
+mod places;
+mod row;
 mod sheets;
 mod tabs;
 pub mod toast;
@@ -46,6 +59,7 @@ use crate::{
     zoom::{Layout, px},
 };
 use dialog::OpenQuestion;
+use downloads::Downloads;
 use keys::ZoomNote;
 use menu::OpenMenu;
 use parts::{Spot, motion, spot};
@@ -75,6 +89,7 @@ pub struct Shell {
     /// The field was reached by key, so it shows that it has the keyboard.
     ringed: bool,
 
+    downloads: Downloads,
     pictures: Pictures,
 
     menu: Fading<OpenMenu>,
@@ -116,6 +131,7 @@ impl Shell {
         cx.observe_window_bounds(window, Self::resized).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             cx.set_reduce_motion(!animations_enabled());
+            this.downloads.look_for_files();
             // The user can come back from a file of a theme.
             if window.is_window_active() && themes::reload() {
                 this.show_theme(cx);
@@ -138,6 +154,10 @@ impl Shell {
             input
         };
         let (link, search) = (field("Paste a link"), field("Search history"));
+        cx.subscribe_in(&link, window, |this, _, event, window, cx| {
+            this.link_changed(event, window, cx);
+        })
+        .detach();
         let mut shell = Self {
             jobs: HashMap::new(),
             order: Vec::new(),
@@ -149,6 +169,7 @@ impl Shell {
             focus: cx.focus_handle(),
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             ringed: false,
+            downloads: Downloads::new(cx.focus_handle()),
             pictures: Pictures::new(cx),
             menu: Fading::default(),
             menu_shut: None,
@@ -201,22 +222,24 @@ impl Shell {
         match update {
             Update::Job(job) => {
                 let saved = |job: &Job| matches!(job.state, State::Saved(_));
-                let now = saved(&job);
+                let (id, now) = (job.id, saved(&job));
                 // It is in the history from this moment, and its tab shows that.
-                if let Some(old) = self.jobs.insert(job.id, job)
-                    && now
-                    && !saved(&old)
-                {
+                let old = self.jobs.insert(id, job);
+                if now && old.as_ref().is_some_and(|old| !saved(old)) {
                     self.history_popped = Some(cx.background_executor().now());
                 }
+                self.job_told(id, old.as_ref(), cx);
             }
-            Update::Order(order) => self.order = order,
-            Update::Gone(id) => {
-                self.jobs.remove(&id);
-                self.order.retain(|other| *other != id);
-            }
+            Update::Order(order) => self.order_told(order, cx),
+            Update::Gone(id) => self.job_gone(id),
             Update::History(entries) => self.history = entries,
-            Update::Tools(tools) => self.tools = tools,
+            Update::Tools(tools) => {
+                let now = cx.background_executor().now();
+                self.downloads.first_start.hear(&tools, now);
+                self.tools = tools;
+            }
+            // Nothing in the window shows it yet.
+            Update::App(_) => {}
             Update::Firefox(status) => self.firefox = Some(status),
             // The window has set all the rest itself, and may know better by now.
             Update::Settings(settings) => {
@@ -232,7 +255,7 @@ impl Shell {
         }
     }
 
-    fn hear(&mut self, note: Note, _: &mut Window, cx: &mut Context<Self>) {
+    fn hear(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
         match note {
             Note::UsedFirefox(_) => {
                 let settings = Action::new("Settings", |this, window, cx| {
@@ -245,8 +268,10 @@ impl Shell {
                 None,
                 cx,
             ),
-            // Nothing in the window answers these yet.
-            Note::AlreadyThere(_) | Note::NotALink | Note::AllDone(_) => {}
+            Note::AlreadyThere(id) => self.show_job(id, window, cx),
+            Note::NotALink => self.not_a_link(cx),
+            // Nothing in the window answers it yet.
+            Note::AllDone(_) => {}
         }
     }
 
@@ -270,20 +295,20 @@ impl Shell {
         jobs.filter(|job| job.group.is_none())
     }
 
-    /// How many rows are at work or in line for it: the number in the tab.
-    /// Those that wait for the user, or are saved, do not count.
+    /// How many rows were asked for and are not saved: the number in the tab.
+    /// Paused ones are, too. Those that wait for a choice or have failed do
+    /// not count.
     fn at_work(&self) -> usize {
         let works = |job: &&Job| match job.state {
             State::Waiting
             | State::Starting
             | State::Running
             | State::Pausing
+            | State::Paused
             | State::Live
             | State::Finishing(_)
             | State::Offline { .. } => true,
-            State::Reading | State::Ready | State::Paused | State::Saved(_) | State::Failed(_) => {
-                false
-            }
+            State::Reading | State::Ready | State::Saved(_) | State::Failed(_) => false,
         };
         self.rows().filter(works).count()
     }
@@ -365,12 +390,15 @@ impl Shell {
 
     // ---- The sheet ----
 
-    fn sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self
             .shown_since
             .map_or(1., |since| motion(since, window, cx));
+        if self.settings.tab != Tab::Downloads {
+            self.downloads.hidden();
+        }
         let content = match self.settings.tab {
-            Tab::Downloads => self.downloads(window, cx),
+            Tab::Downloads => self.downloads_sheet(window, cx),
             Tab::History => self.history(window, cx),
             Tab::Settings => self.settings_sheet(window, cx),
         };

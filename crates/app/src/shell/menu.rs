@@ -192,6 +192,10 @@ pub struct OpenMenu {
 }
 
 impl OpenMenu {
+    pub fn key(&self) -> &ElementId {
+        &self.key
+    }
+
     /// The next row up or down, round the ends.
     fn step(&self, way: isize) -> Option<usize> {
         let count = self.items.len() as isize;

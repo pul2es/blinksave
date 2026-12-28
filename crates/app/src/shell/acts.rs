@@ -1,0 +1,149 @@
+//! What the buttons of the rows do.
+
+use blinksave_engine::{
+    api::{Command, HistoryCommand},
+    queue::{Job, JobId, State},
+};
+use gpui::{Context, PathPromptOptions};
+
+use super::{
+    Shell,
+    line::{Together, title, weight},
+    row::Act,
+    toast::Action,
+};
+
+impl Shell {
+    pub(super) fn act(&mut self, id: JobId, act: Act, cx: &mut Context<Self>) {
+        let Some(job) = self.jobs.get(&id).cloned() else {
+            return;
+        };
+        match act {
+            Act::Download if self.is_playlist(id) => {
+                let picked = self.picked(id);
+                if !picked.is_empty() {
+                    self.send(Command::Pick(id, picked));
+                    self.send(Command::Start(id));
+                }
+            }
+            Act::Download | Act::StartNow => self.send(Command::Start(id)),
+            Act::Pause => self.send(Command::Pause(id)),
+            Act::Resume => self.send(Command::Resume(id)),
+            Act::RetryNow | Act::Retry => self.send(Command::Retry(id)),
+            Act::StopAndKeep => self.send(Command::StopAndKeep(id)),
+            Act::Nightly => self.send(Command::TryNightly(id)),
+            Act::ChangeFolder => self.other_folder(id, cx),
+            Act::Again => self.download_again(&job),
+            Act::Folder => {
+                let State::Saved(file) = &job.state else {
+                    return;
+                };
+                if self.is_playlist(id) {
+                    cx.open_with_system(&file.path);
+                } else {
+                    self.show_in_folder(file.path.clone(), cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn fetch_tools_again(&mut self, cx: &mut Context<Self>) {
+        if self.downloads.first_start.failed() {
+            self.send(Command::CheckTools);
+            cx.notify();
+        }
+    }
+
+    /// The file is gone. The history knows how it was downloaded.
+    fn download_again(&self, job: &Job) {
+        let State::Saved(file) = &job.state else {
+            return;
+        };
+        let entry = self
+            .history
+            .iter()
+            .rfind(|entry| entry.file.path == file.path);
+        // First, or the link would be on the list already.
+        self.send(Command::Forget(job.id));
+        self.send(match entry {
+            Some(entry) => Command::History(HistoryCommand::Again(entry.id)),
+            None => Command::Add(vec![job.url.clone()]),
+        });
+    }
+
+    /// The disk is full or closed. The new folder counts for this job too.
+    fn other_folder(&mut self, id: JobId, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = answer.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.change_settings(|settings| settings.folder = folder, cx);
+                this.send(Command::Retry(id));
+            });
+        })
+        .detach();
+    }
+
+    /// Hides a row. For a while it can come back.
+    pub(super) fn remove(&mut self, job: &Job, cx: &mut Context<Self>) {
+        let id = job.id;
+        self.send(Command::Remove(id));
+        let undo = Action::undo(move |this, _, _| this.send(Command::UndoRemove(id)))
+            .or_else(move |this, _| this.send(Command::Forget(id)));
+        let title = title(job);
+        let mut short: String = title.chars().take(32).collect();
+        if short.len() < title.len() {
+            short.truncate(short.trim_end().len());
+            short.push('…');
+        }
+        self.show_toast(format!("“{short}” removed"), Some(undo), cx);
+    }
+
+    /// How far the videos of a playlist are. None if it is not one.
+    pub(super) fn together(&self, header: JobId) -> Option<Together> {
+        if !self.is_playlist(header) {
+            return None;
+        }
+        let videos = self.videos_of(header);
+        let mut sum = Together {
+            all: videos.len(),
+            ..Together::default()
+        };
+        let seconds = |job: &Job| job.media.as_ref().and_then(|media| media.seconds);
+        let (mut bytes, mut length) = (0., 0.);
+        for job in &videos {
+            sum.saved += usize::from(matches!(job.state, State::Saved(_)));
+            sum.failed += usize::from(matches!(job.state, State::Failed(_)));
+            if let (Some(weight), Some(seconds)) = (weight(job), seconds(job)) {
+                bytes += weight as f64;
+                length += seconds as f64;
+            }
+        }
+        // Those that have not begun are taken to weigh as much a second.
+        let rest = videos.iter().filter(|job| {
+            !matches!(
+                job.state,
+                State::Saved(_) | State::Failed(_) | State::Paused
+            )
+        });
+        let left = |job: &&Job| {
+            let weight = weight(job).map(|weight| weight as f64).or_else(|| {
+                let seconds = seconds(job).filter(|_| length > 0.)?;
+                Some(seconds as f64 * bytes / length)
+            });
+            weight.map(|weight| (weight - job.done as f64).max(0.))
+        };
+        sum.left = rest.map(left).sum();
+        Some(sum)
+    }
+}

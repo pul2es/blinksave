@@ -25,6 +25,9 @@ pub use scenes::SCENES;
 /// Nothing changes more often than this.
 const TICK: Duration = Duration::from_millis(100);
 
+/// How far the header of a playlist is, is told in such parts of a video.
+const SHARE: u64 = 1000;
+
 pub struct FakeBackend {
     commands: Sender<Command>,
     updates: Updates<Update>,
@@ -124,6 +127,7 @@ impl World {
         for row in &self.rows {
             self.tell(Update::Job(row.job.clone()));
         }
+        self.sum_up();
         self.tell_order();
         loop {
             // At rest it only waits, so that the window can rest too.
@@ -137,7 +141,10 @@ impl World {
                     let _ = done.try_send(());
                     return;
                 }
-                Ok(command) => self.obey(command),
+                Ok(command) => {
+                    self.obey(command);
+                    self.sum_up();
+                }
                 Err(RecvTimeoutError::Timeout) => self.tick(),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -257,37 +264,25 @@ impl World {
     fn sum_up(&mut self) {
         for ix in 0..self.rows.len() {
             let header = &self.rows[ix];
-            if header.held || header.hidden || !goes_on(&header.job.state) {
-                continue;
-            }
-            let id = header.job.id;
             let videos: Vec<_> = self
                 .rows
                 .iter()
-                .filter(|row| row.job.group == Some(id))
+                .filter(|row| row.job.group == Some(header.job.id))
+                .map(|row| &row.job)
                 .collect();
-            if videos.is_empty() {
+            if videos.is_empty() || header.hidden {
                 continue;
             }
-            let done = videos.iter().map(|row| row.job.done).sum();
-            let speed: f64 = videos.iter().filter_map(|row| row.job.speed).sum();
-            let ended = |row: &&Row| matches!(row.job.state, State::Saved(_) | State::Failed(_));
-            let over = videos.iter().all(ended);
-            let header = &mut self.rows[ix];
-            if over {
-                let file = saved(&header.job);
-                header.job.done = done;
-                // Its videos are in the history already.
-                header.job.state = State::Saved(file);
-                header.job.speed = None;
-            } else if header.job.done == done {
-                continue;
-            } else {
-                header.job.done = done;
-                header.job.speed = (speed > 0.).then_some(speed);
+            let mut job = header.job.clone();
+            job.state = together(&videos, &job);
+            job.total = Some(videos.len() as u64 * SHARE);
+            job.done = videos.iter().map(|video| share(video)).sum();
+            let speed: f64 = videos.iter().filter_map(|video| video.speed).sum();
+            job.speed = (speed > 0.).then_some(speed);
+            if job != header.job {
+                self.rows[ix].job = job.clone();
+                self.tell(Update::Job(job));
             }
-            let job = header.job.clone();
-            self.tell(Update::Job(job));
         }
     }
 
@@ -332,7 +327,6 @@ impl World {
             Command::Pick(id, picked) => {
                 let gone = |row: &Row| row.job.group == Some(id) && !picked.contains(&row.job.id);
                 self.drop_rows(gone);
-                self.each_with(id, |_| Some(State::Waiting));
             }
             Command::Start(id) | Command::Retry(id) | Command::TryNightly(id) => {
                 self.each_with(id, |state| match state {
@@ -367,14 +361,13 @@ impl World {
                         || row.job.group.is_some_and(|group| gone.contains(&group))
                 });
             }
-            Command::Move(id, place) => {
-                if let Some(from) = self.rows.iter().position(|row| row.job.id == id) {
-                    let row = self.rows.remove(from);
-                    self.rows.insert(place.min(self.rows.len()), row);
-                    self.tell_order();
-                }
-            }
+            Command::Move(id, place) => self.shift(id, place),
             Command::Set(settings) => self.settings = settings,
+            Command::CheckTools if self.tools.iter().any(|tool| tool.version.is_none()) => {
+                self.tools = scenes::tools_arriving(0);
+                self.tools_held = false;
+                self.tell(Update::Tools(self.tools.clone()));
+            }
             Command::CheckTools => {
                 for tool in &mut self.tools {
                     tool.checked = Some(SystemTime::now());
@@ -403,15 +396,20 @@ impl World {
         let choice = scenes::usual_choice(&self.settings);
         let job = Job::new(id, link, choice, self.settings.folder.clone());
         self.tell(Update::Job(job.clone()));
-        self.rows.insert(
-            0,
-            Row {
-                job,
-                held: false,
-                hidden: false,
-                ticks: 0,
-            },
-        );
+        self.put(job, false);
+        self.tell_order();
+    }
+
+    /// Puts a row to this place among the rows, with its videos.
+    fn shift(&mut self, id: JobId, place: usize) {
+        let all = std::mem::take(&mut self.rows).into_iter();
+        let (moved, mut rest): (Vec<_>, Vec<_>) =
+            all.partition(|row| row.job.id == id || row.job.group == Some(id));
+        let mut tops = rest.iter().enumerate();
+        let mut tops = tops.by_ref().filter(|(_, row)| row.job.group.is_none());
+        let at = tops.nth(place).map_or(rest.len(), |(ix, _)| ix);
+        rest.splice(at..at, moved);
+        self.rows = rest;
         self.tell_order();
     }
 
@@ -422,7 +420,6 @@ impl World {
         let videos = scenes::videos(self, &self.rows[at].job.clone(), 12);
         let entries = videos.iter().map(scenes::entry_of).collect();
         self.change(id, |job| {
-            job.total = Some(videos.iter().filter_map(|video| video.total).sum());
             if let Some(media) = &mut job.media {
                 media.entries = entries;
                 media.in_playlist = false;
@@ -456,12 +453,8 @@ impl World {
             if row.job.id != id && row.job.group != Some(id) {
                 continue;
             }
-            // A header does not wait in line itself.
-            let state = match next(&row.job.state) {
-                Some(State::Waiting) if is_header(&row.job, &self.rows) => Some(State::Running),
-                Some(State::Pausing) if is_header(&row.job, &self.rows) => Some(State::Paused),
-                state => state,
-            };
+            // That of a header follows from those of its videos.
+            let state = next(&row.job.state).filter(|_| !is_header(&row.job, &self.rows));
             if let Some(state) = state {
                 self.turn(ix, state);
             }
@@ -548,6 +541,40 @@ fn goes_on(state: &State) -> bool {
         )
 }
 
+/// The first state that one of the videos has decides.
+fn together(videos: &[&Job], header: &Job) -> State {
+    let find = |fits: fn(&State) -> bool| {
+        let mut states = videos.iter().map(|video| &video.state);
+        states.find(|state| fits(state)).cloned()
+    };
+    let works = |state: &State| matches!(state, State::Running | State::Live | State::Finishing(_));
+    if find(works).is_some() {
+        return State::Running;
+    }
+    find(|state| *state == State::Starting)
+        .or_else(|| find(|state| *state == State::Pausing))
+        .or_else(|| find(|state| *state == State::Waiting))
+        .or_else(|| find(|state| matches!(state, State::Offline { .. })))
+        .or_else(|| find(|state| *state == State::Paused))
+        .or_else(|| find(|state| matches!(state, State::Failed(_))))
+        .or_else(|| find(|state| *state == State::Ready))
+        .unwrap_or_else(|| {
+            State::Saved(SavedFile {
+                path: header.folder.clone(),
+                bytes: videos.iter().map(|video| video.done).sum(),
+                without_subs: false,
+            })
+        })
+}
+
+fn share(video: &Job) -> u64 {
+    match (&video.state, video.total) {
+        (State::Saved(_), _) => SHARE,
+        (_, Some(total)) if total > 0 => video.done * SHARE / total,
+        _ => 0,
+    }
+}
+
 fn is_header(job: &Job, rows: &[Row]) -> bool {
     rows.iter().any(|row| row.job.group == Some(job.id))
 }
@@ -555,7 +582,7 @@ fn is_header(job: &Job, rows: &[Row]) -> bool {
 fn saved(job: &Job) -> SavedFile {
     let title = job.media.as_ref().map_or("Video", |media| &media.title);
     SavedFile {
-        path: job.folder.join(format!("{title}.mp4")),
+        path: scenes::made_file(title, job.choice.container),
         bytes: job.done,
         without_subs: false,
     }

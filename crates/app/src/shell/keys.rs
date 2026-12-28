@@ -28,6 +28,7 @@ actions!(
         NextTab,
         PreviousTab,
         OpenFolder,
+        Paste,
         Undo,
         ZoomIn,
         ZoomOut,
@@ -63,6 +64,8 @@ pub fn bind_keys(cx: &mut App) {
         key("ctrl-tab", NextTab),
         key("ctrl-shift-tab", PreviousTab),
         key("ctrl-o", OpenFolder),
+        // A field pastes for itself.
+        key("ctrl-v", Paste),
         // In a field with text, Ctrl Z stays there.
         key("ctrl-z", Undo),
         // With Shift, Windows reports the upper character; the number pad has
@@ -97,6 +100,7 @@ impl Shell {
         .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
             cx.open_with_system(&this.settings.folder);
         }))
+        .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste_asked(window, cx)))
         .on_action(cx.listener(|this, _: &Undo, window, cx| {
             this.undo(window, cx);
         }))
