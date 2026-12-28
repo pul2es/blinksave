@@ -16,6 +16,24 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 /// How long a small file may be held by another program, such as an antivirus.
 const HELD: Duration = Duration::from_secs(2);
 
+/// How long to wait for a file. Tests take short times.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waits {
+    /// For another program to let go of it.
+    pub held: Duration,
+    /// Before a failed write is tried again.
+    pub again: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Waits {
+        Waits {
+            held: HELD,
+            again: Duration::from_secs(5),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recovered {
     /// The file was fine, or there was none yet.
@@ -24,48 +42,122 @@ pub enum Recovered {
     FromBackup,
     /// Nothing readable was left.
     Lost,
+    /// Another program holds the file or its backup. It may be fine, so it must be read again, or
+    /// moved away with `move_unreadable`, before anything is written in its place.
+    Unreadable,
 }
 
 /// Replaces the file and keeps the previous one as `<name>.bak`. The folder is made if needed.
 /// Two writes to one path must not run at the same time.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_within(path, bytes, HELD)
+}
+
+pub(crate) fn write_within(path: &Path, bytes: &[u8], held: Duration) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
     let new = beside(path, ".tmp");
-    write_flushed(&new, bytes)?;
+    write_flushed(&new, bytes, held)?;
     // Copied and not renamed, so that the file itself is there at every moment.
-    match while_held(HELD, || fs::read(path)) {
+    match while_held(held, || fs::read(path)) {
         Ok(previous) => {
             let copy = beside(path, ".bak.tmp");
-            write_flushed(&copy, &previous)?;
-            while_held(HELD, || fs::rename(&copy, beside(path, ".bak")))?;
+            write_flushed(&copy, &previous, held)?;
+            while_held(held, || fs::rename(&copy, beside(path, ".bak")))?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    while_held(HELD, || fs::rename(&new, path))
+    while_held(held, || fs::rename(&new, path))
 }
 
 /// Reads a JSON file, or its backup if the file is damaged or gone. A damaged file is moved to a
 /// dated name, so that the next write cannot put it in the place of the good backup.
 pub fn read_or_backup<T: DeserializeOwned>(path: &Path) -> (Option<T>, Recovered) {
-    let file = read(path);
+    read_within(path, HELD)
+}
+
+pub(crate) fn read_within<T: DeserializeOwned>(
+    path: &Path,
+    held: Duration,
+) -> (Option<T>, Recovered) {
+    let file = read(path, held);
     if let Found::Good(value) = file {
         return (Some(value), Recovered::No);
     }
-    let backup = read(&beside(path, ".bak"));
+    let backup = read(&beside(path, ".bak"), held);
     if let (Found::Nothing, Found::Nothing) = (&file, &backup) {
         return (None, Recovered::No);
     }
     if let Found::Damaged = file {
         // If it cannot be moved it stays where it is, and the value is still right.
-        let _ = while_held(HELD, || fs::rename(path, dated(path)));
+        let _ = while_held(held, || fs::rename(path, dated(path)));
     }
-    match backup {
-        Found::Good(value) => (Some(value), Recovered::FromBackup),
+    match (file, backup) {
+        (Found::Unreadable, Found::Good(value)) => (Some(value), Recovered::Unreadable),
+        (_, Found::Good(value)) => (Some(value), Recovered::FromBackup),
+        (Found::Unreadable, _) | (_, Found::Unreadable) => (None, Recovered::Unreadable),
         _ => (None, Recovered::Lost),
     }
+}
+
+/// Moves the file and its backup to a dated name if they still cannot be read, so that a write
+/// does not put an end to them.
+pub(crate) fn move_unreadable(path: &Path) -> io::Result<()> {
+    for path in [path, &beside(path, ".bak")] {
+        match fs::read(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => fs::rename(path, dated(path))?,
+        }
+    }
+    Ok(())
+}
+
+/// When a state file was written last, and what came of it.
+pub(crate) struct Saving {
+    pub waits: Waits,
+    /// Something is not on the disk yet.
+    pub unsaved: bool,
+    pub problem: Option<io::Error>,
+    tried: Instant,
+}
+
+impl Saving {
+    pub fn new(waits: Waits, problem: Option<io::Error>) -> Saving {
+        Saving {
+            waits,
+            unsaved: false,
+            problem,
+            tried: Instant::now(),
+        }
+    }
+
+    pub fn is_due(&self) -> bool {
+        self.tried.elapsed() >= self.waits.again
+    }
+
+    /// A write failed just now. Another would only make the caller wait for nothing.
+    pub fn must_rest(&self) -> bool {
+        self.problem.is_some() && !self.is_due()
+    }
+
+    pub fn note(&mut self, written: io::Result<()>) {
+        self.problem = written.err();
+        self.unsaved = self.problem.is_some();
+        self.tried = Instant::now();
+    }
+
+    /// The file could be read again, or not. What is unsaved stays so.
+    pub fn note_reading(&mut self, problem: Option<io::Error>) {
+        self.problem = problem;
+        self.tried = Instant::now();
+    }
+}
+
+pub(crate) fn held_by_another() -> io::Error {
+    io::Error::other("another program holds the file")
 }
 
 /// Tries again while another program holds the file, which an antivirus does with new ones.
@@ -103,16 +195,16 @@ enum Found<T> {
     Nothing,
 }
 
-fn read<T: DeserializeOwned>(path: &Path) -> Found<T> {
-    match while_held(HELD, || fs::read(path)) {
+fn read<T: DeserializeOwned>(path: &Path, held: Duration) -> Found<T> {
+    match while_held(held, || fs::read(path)) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_or(Found::Damaged, Found::Good),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Found::Nothing,
         Err(_) => Found::Unreadable,
     }
 }
 
-fn write_flushed(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = while_held(HELD, || File::create(path))?;
+fn write_flushed(path: &Path, bytes: &[u8], held: Duration) -> io::Result<()> {
+    let mut file = while_held(held, || File::create(path))?;
     file.write_all(bytes)?;
     file.sync_all()
 }

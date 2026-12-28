@@ -328,8 +328,11 @@ impl Tools {
             }
         }
         self.finish(why);
-        // An update counts more than a tool that failed; `status` tells about that one.
-        if self.state().folders() != before {
+        let state = self.state();
+        let usable = !is_any_missing(&state.looks(&self.dir));
+        // If the jobs can go on, an update counts more than a tool that failed. `status` tells
+        // about that one.
+        if usable && state.folders() != before {
             CheckResult::Updated
         } else {
             failed.map_or(CheckResult::Same, CheckResult::Failed)
@@ -530,7 +533,7 @@ impl Tools {
             state.active = before;
             return Err(error.into());
         }
-        if state.looks(&self.dir).iter().all(|(_, look)| !look.missing) {
+        if !is_any_missing(&state.looks(&self.dir)) {
             let _ = self.events.try_send(ToolEvent::NewSet);
         }
         Ok(())
@@ -622,6 +625,10 @@ fn run(tools: &Weak<Tools>, bell: &Arc<Bell>) {
             }
         }
     }
+}
+
+fn is_any_missing(looks: &[(Tool, Look)]) -> bool {
+    looks.iter().any(|(_, look)| look.missing)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

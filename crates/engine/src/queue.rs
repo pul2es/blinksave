@@ -1,21 +1,23 @@
 //! The jobs on the list, and the file that keeps them.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::store::{Recovered, read_or_backup, write_atomic};
+use crate::store::{
+    Recovered, Saving, Waits, held_by_another, move_unreadable, read_within, write_within,
+};
 use crate::ytdlp::{Choice, Media, Problem, SignIn};
-
-/// How long progress, or a queue that could not be written, may wait.
-const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 /// More than the jobs that can be added between two writes.
 const LOST_IDS: u64 = 1_000_000;
+/// The same when no file is there to count from.
+const LOST_ALL_IDS: u64 = 1_000_000_000;
 
 /// Never given to another job, also after a restart: the job's work folder has this name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -117,6 +119,14 @@ impl Job {
         }
     }
 
+    /// Nobody chooses for a saved job again, and saved jobs stay on the list for long.
+    fn drop_unneeded(&mut self) {
+        if let (State::Saved(_), Some(media)) = (&self.state, &mut self.media) {
+            media.subs = Vec::new();
+            media.heights = Vec::new();
+        }
+    }
+
     pub fn is_live(&self) -> bool {
         self.media.as_ref().is_some_and(|media| media.live)
     }
@@ -132,10 +142,16 @@ pub struct Queue {
     /// Entries this version cannot read, perhaps from a newer one. They are written back as they
     /// are, so that a version that knows them finds them again.
     unread: Vec<Value>,
+    /// Videos whose header is in `unread`. They stand alone in the list, or nobody would see them,
+    /// but in the file they keep their group.
+    groups: HashMap<JobId, JobId>,
+    /// Headers whose last video was removed.
+    emptied: HashSet<JobId>,
     next: u64,
-    unsaved: bool,
-    tried: Instant,
-    problem: Option<io::Error>,
+    /// The jobs as they were read, while another program holds the true file.
+    held: Option<HashMap<JobId, Job>>,
+    reread: bool,
+    saving: Saving,
 }
 
 /// How the file was found.
@@ -152,79 +168,122 @@ impl Opened {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Stored {
     // Required, so that a file with other content counts as damaged and not as empty.
     jobs: Vec<Value>,
     #[serde(default)]
     unread: Vec<Value>,
     #[serde(default)]
+    emptied: HashSet<JobId>,
+    #[serde(default)]
     next: u64,
 }
 
 #[derive(Serialize)]
 struct ToStore<'a> {
-    jobs: &'a [Job],
+    jobs: Vec<Cow<'a, Job>>,
     unread: &'a [Value],
+    emptied: &'a HashSet<JobId>,
     next: u64,
 }
 
 impl Queue {
     pub fn open(dir: &Path) -> (Queue, Opened) {
+        Queue::open_with(dir, Waits::default())
+    }
+
+    pub fn open_with(dir: &Path, waits: Waits) -> (Queue, Opened) {
         let path = dir.join("queue.json");
-        let (stored, recovered) = read_or_backup::<Stored>(&path);
-        let stored = stored.unwrap_or(Stored {
-            jobs: Vec::new(),
-            unread: Vec::new(),
-            next: 0,
-        });
-
-        let mut ids = HashSet::new();
-        let mut jobs = Vec::new();
-        let mut unread = Vec::new();
-        let mut take = |values: Vec<Value>| {
-            let before = unread.len();
-            for value in values {
-                match Job::deserialize(&value) {
-                    Ok(job) if ids.insert(job.id) => jobs.push(after_restart(job)),
-                    _ => unread.push(value),
-                }
-            }
-            unread.len() - before
-        };
-        let put_aside = take(stored.jobs);
-        // Those have been reported before.
-        take(stored.unread);
-
-        // Without its header a video would be on no list.
-        for job in &mut jobs {
-            job.group = job.group.filter(|header| ids.contains(header));
-        }
+        let (stored, recovered) = read_within::<Stored>(&path, waits.held);
+        let is_held = recovered == Recovered::Unreadable;
         // An older file, or none, does not know the last numbers, and their work folders may still
         // be there. So the count starts from the time, and leaves a gap after a damaged file.
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(1, |time| time.as_secs());
-        let above = ids.iter().map(|id| id.0.saturating_add(1)).max();
-        let mut next = seconds.max(stored.next).max(above.unwrap_or(0));
-        if recovered != Recovered::No {
-            next = next.saturating_add(LOST_IDS);
-        }
-
-        let queue = Queue {
-            path,
-            jobs,
-            unread,
-            next,
-            unsaved: false,
-            tried: Instant::now(),
-            problem: None,
+        let gap = match (recovered, &stored) {
+            (Recovered::No, _) => 0,
+            (_, Some(_)) => LOST_IDS,
+            (_, None) => LOST_ALL_IDS,
         };
+        let mut queue = Queue {
+            path,
+            jobs: Vec::new(),
+            unread: Vec::new(),
+            groups: HashMap::new(),
+            emptied: HashSet::new(),
+            next: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |time| time.as_secs()),
+            held: None,
+            reread: false,
+            saving: Saving::new(waits, is_held.then(held_by_another)),
+        };
+        let put_aside = queue.take(stored.unwrap_or_default(), &HashMap::new());
+        queue.next = queue.next.saturating_add(gap);
+        if is_held {
+            let jobs = queue.jobs.iter().map(|job| (job.id, job.clone()));
+            queue.held = Some(jobs.collect());
+        }
         let opened = Opened {
             recovered,
             put_aside,
         };
         (queue, opened)
+    }
+
+    /// Puts what the file holds under what is here. `before` is how the jobs here were read: one
+    /// that is still the same gives way to the file, one that has changed or is gone does not.
+    /// Gives the number of jobs that had to be put aside.
+    fn take(&mut self, stored: Stored, before: &HashMap<JobId, Job>) -> usize {
+        self.unread.clear();
+        let mut ids = HashSet::new();
+        let mut read = |values: Vec<Value>| {
+            let mut jobs = Vec::new();
+            for value in values {
+                match Job::deserialize(&value) {
+                    Ok(job) if ids.insert(job.id) => jobs.push(after_restart(job)),
+                    _ => self.unread.push(value),
+                }
+            }
+            (jobs, self.unread.len())
+        };
+        let (mut jobs, put_aside) = read(stored.jobs);
+        // Those have been reported before.
+        jobs.extend(read(stored.unread).0);
+
+        let ours: HashSet<JobId> = self.jobs.iter().map(|job| job.id).collect();
+        let mut changed = std::mem::take(&mut self.jobs);
+        changed.retain(|job| before.get(&job.id) != Some(job));
+        for job in jobs {
+            if before.contains_key(&job.id) && !ours.contains(&job.id) {
+                continue; // Removed since.
+            }
+            let own = changed.iter().position(|own| own.id == job.id);
+            self.jobs.push(own.map_or(job, |at| changed.remove(at)));
+        }
+        self.jobs.append(&mut changed);
+
+        let above = ids.iter().map(|id| id.0.saturating_add(1)).max();
+        self.next = self.next.max(stored.next).max(above.unwrap_or(0));
+        self.emptied.extend(stored.emptied);
+        self.settle_groups();
+        let ids: HashSet<JobId> = self.jobs.iter().map(|job| job.id).collect();
+        self.emptied.retain(|id| ids.contains(id));
+        put_aside
+    }
+
+    /// Without its header a video would be on no list, so it stands alone then.
+    fn settle_groups(&mut self) {
+        let ids: HashSet<JobId> = self.jobs.iter().map(|job| job.id).collect();
+        let unread: HashSet<JobId> = (self.unread.iter())
+            .filter_map(|value| value.get("id")?.as_u64().map(JobId))
+            .collect();
+        for job in &mut self.jobs {
+            if let Some(header) = job.group.take_if(|header| !ids.contains(header))
+                && unread.contains(&header)
+            {
+                self.groups.insert(job.id, header);
+            }
+        }
     }
 
     pub fn jobs(&self) -> &[Job] {
@@ -245,24 +304,29 @@ impl Queue {
         id
     }
 
+    /// Once true after a file that another program held at the start could be read: any job may have
+    /// changed, come or gone, so the window needs all of them and the order again.
+    pub fn reread(&mut self) -> bool {
+        std::mem::take(&mut self.reread)
+    }
+
     /// Adds jobs at the end, with ids from `new_id`.
     pub fn add(&mut self, jobs: impl IntoIterator<Item = Job>) {
         self.jobs.extend(jobs);
-        self.save();
+        self.changed();
     }
 
     /// Gives the changed job, or None if it is not there.
     pub fn change(&mut self, id: JobId, change: impl FnOnce(&mut Job)) -> Option<&Job> {
-        let at = self.jobs.iter().position(|job| job.id == id)?;
-        change(&mut self.jobs[at]);
-        self.save();
-        self.jobs.get(at)
+        change(self.jobs.iter_mut().find(|job| job.id == id)?);
+        self.changed();
+        self.get(id)
     }
 
     /// Goes through all jobs and writes once.
     pub fn change_all(&mut self, change: impl FnMut(&mut Job)) {
         self.jobs.iter_mut().for_each(change);
-        self.save();
+        self.changed();
     }
 
     pub fn progress(&mut self, id: JobId, done: u64, total: Option<u64>, speed: Option<f64>) {
@@ -270,7 +334,7 @@ impl Queue {
             job.done = done;
             job.total = total;
             job.speed = speed;
-            self.unsaved = true;
+            self.saving.unsaved = true;
             self.save_if_due();
         }
     }
@@ -280,11 +344,13 @@ impl Queue {
         if let Some(at) = self.jobs.iter().position(|job| job.id == id) {
             let job = self.jobs.remove(at);
             self.jobs.insert(place.min(self.jobs.len()), job);
-            self.save();
+            self.changed();
         }
     }
 
-    /// Takes jobs out and gives them with their places, for `put_back`.
+    /// Takes jobs out and gives them with their places, for `put_back`. The header of a playlist
+    /// stays when its last video goes, so that each video can be put back. Then the next
+    /// `clear_saved` takes the header, or `remove` does with its id.
     pub fn remove(&mut self, ids: &[JobId]) -> Vec<(usize, Job)> {
         let (gone, kept) = std::mem::take(&mut self.jobs)
             .into_iter()
@@ -292,19 +358,25 @@ impl Queue {
             .partition::<Vec<_>, _>(|(_, job)| ids.contains(&job.id));
         self.jobs = kept.into_iter().map(|(_, job)| job).collect();
         if !gone.is_empty() {
-            self.save();
+            let filled: HashSet<JobId> = self.jobs.iter().filter_map(|job| job.group).collect();
+            let left = gone.iter().filter_map(|(_, job)| job.group);
+            self.emptied
+                .extend(left.filter(|header| !filled.contains(header)));
+            self.changed();
         }
         gone
     }
 
-    /// Takes out all saved jobs without a group and all wholly saved playlists, and gives them as
-    /// `remove` does. A playlist with one unsaved video stays whole.
+    /// Takes out all saved jobs without a group, all wholly saved playlists, and the headers whose
+    /// videos were all removed. It gives them as `remove` does. A playlist with one unsaved video
+    /// stays whole.
     pub fn clear_saved(&mut self) -> Vec<(usize, Job)> {
         let headers: HashSet<JobId> = self.jobs.iter().filter_map(|job| job.group).collect();
         let head = |job: &Job| job.group.unwrap_or(job.id);
         // Only the videos count, whatever state their header is in.
+        let is_header = |id| headers.contains(id) || self.emptied.contains(id);
         let unsaved: HashSet<JobId> = (self.jobs.iter())
-            .filter(|job| !headers.contains(&job.id) && !matches!(job.state, State::Saved(_)))
+            .filter(|job| !is_header(&job.id) && !matches!(job.state, State::Saved(_)))
             .map(head)
             .collect();
         let gone: Vec<JobId> = (self.jobs.iter())
@@ -314,38 +386,99 @@ impl Queue {
         self.remove(&gone)
     }
 
+    /// A video whose header is gone by now comes back alone.
     pub fn put_back(&mut self, removed: Vec<(usize, Job)>) {
         for (place, job) in removed {
             self.jobs.insert(place.min(self.jobs.len()), job);
         }
-        self.save();
+        self.settle_groups();
+        self.changed();
     }
 
-    /// To be called every few seconds: writes progress, or what could not be written before.
+    /// To be called every few seconds: writes progress, or what could not be written before, and
+    /// reads the file again if it was held at the start.
     pub fn save_if_due(&mut self) {
-        if self.unsaved && self.tried.elapsed() >= SAVE_EVERY {
+        if !self.saving.is_due() {
+            return;
+        }
+        if self.saving.unsaved {
+            self.save();
+        } else if self.held.is_some() {
+            let still_held = !self.read_again(Duration::ZERO);
+            self.saving.note_reading(still_held.then(held_by_another));
+        }
+    }
+
+    /// Writes now, whatever has changed and even if a write failed just before. For the end of the
+    /// app.
+    pub fn save(&mut self) {
+        self.drop_unneeded();
+        let written = self.write();
+        self.saving.note(written);
+    }
+
+    /// Why the last write failed, or that the file is held.
+    pub fn problem(&self) -> Option<&io::Error> {
+        self.saving.problem.as_ref()
+    }
+
+    fn changed(&mut self) {
+        if self.saving.must_rest() {
+            self.drop_unneeded();
+            self.saving.unsaved = true;
+        } else {
             self.save();
         }
     }
 
-    /// Writes now, whatever has changed. For the end of the app.
-    pub fn save(&mut self) {
-        let stored = ToStore {
-            jobs: &self.jobs,
-            unread: &self.unread,
-            next: self.next,
-        };
-        self.problem = serde_json::to_vec(&stored)
-            .map_err(io::Error::from)
-            .and_then(|bytes| write_atomic(&self.path, &bytes))
-            .err();
-        self.unsaved = self.problem.is_some();
-        self.tried = Instant::now();
+    fn drop_unneeded(&mut self) {
+        self.jobs.iter_mut().for_each(Job::drop_unneeded);
     }
 
-    /// Why the last write failed.
-    pub fn problem(&self) -> Option<&io::Error> {
-        self.problem.as_ref()
+    /// Gives false if another program still holds the file.
+    fn read_again(&mut self, limit: Duration) -> bool {
+        if self.held.is_none() {
+            return true;
+        }
+        let (stored, recovered) = read_within::<Stored>(&self.path, limit);
+        if recovered == Recovered::Unreadable {
+            return false;
+        }
+        let before = self.held.take().unwrap_or_default();
+        if let Some(stored) = stored {
+            self.take(stored, &before);
+            self.reread = true;
+        }
+        true
+    }
+
+    fn write(&mut self) -> io::Result<()> {
+        if !self.read_again(self.saving.waits.held) {
+            move_unreadable(&self.path)?;
+            // It may have been let go of just now, and then it was not moved.
+            if !self.read_again(Duration::ZERO) {
+                return Err(held_by_another());
+            }
+        }
+        let jobs = self.jobs.iter().map(|job| match self.groups.get(&job.id) {
+            Some(header) if job.group.is_none() => {
+                let mut job = job.clone();
+                job.group = Some(*header);
+                Cow::Owned(job)
+            }
+            _ => Cow::Borrowed(job),
+        });
+        let stored = ToStore {
+            jobs: jobs.collect(),
+            unread: &self.unread,
+            emptied: &self.emptied,
+            next: self.next,
+        };
+        write_within(
+            &self.path,
+            &serde_json::to_vec(&stored)?,
+            self.saving.waits.held,
+        )
     }
 }
 
@@ -363,5 +496,6 @@ fn after_restart(mut job: Job) -> Job {
         // `Reading` stays: the link is read again. `Saved` stays until the user clears it.
         same => same,
     };
+    job.drop_unneeded();
     job
 }

@@ -108,6 +108,13 @@ fn markers_are_read_on_both_pipes() {
         ),
         progress(10, Some(40), None, false)
     );
+    // The first line of a stream in 123 pieces, as yt-dlp 2026.12.12 prints it.
+    assert_eq!(
+        both(
+            r#"@@DL {"status": "downloading", "downloaded_bytes": 1024, "total_bytes_estimate": 1024, "speed": 0, "fragment_index": 0, "fragment_count": 123, "filename": "media.137+140.f137.mp4"}"#
+        ),
+        progress(1024, None, Some(0.0), false)
+    );
     assert_eq!(
         both(
             r#"@@DL {"status": "finished", "total_bytes": 50, "filename": "media.137+140.f137.mp4"}"#

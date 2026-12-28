@@ -3,16 +3,17 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::queue::SavedFile;
-use crate::store::{while_held, write_atomic};
+use crate::store::{Saving, Waits, held_by_another, while_held, write_within};
 use crate::ytdlp::Choice;
 
-const TRY_AGAIN: Duration = Duration::from_secs(5);
+/// While the file is held, ids start here, so that the older entries fit in below them.
+const ABOVE_ALL: u64 = 1 << 32;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -45,46 +46,68 @@ pub struct History {
     next: u64,
     /// The file ends in the middle of a line.
     cut: bool,
-    /// The file is there, but Windows did not hand it out, so it must not be replaced.
-    unknown: bool,
-    tried: Instant,
-    problem: Option<io::Error>,
+    /// Another program held the file at the start. It must be read before it is replaced.
+    held: bool,
+    reread: bool,
+    saving: Saving,
 }
 
 impl History {
     pub fn open(dir: &Path) -> History {
-        let path = dir.join("history.jsonl");
-        let (bytes, problem) = match while_held(Duration::from_secs(2), || fs::read(&path)) {
-            Ok(bytes) => (bytes, None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), None),
-            Err(error) => (Vec::new(), Some(error)),
+        History::open_with(dir, Waits::default())
+    }
+
+    pub fn open_with(dir: &Path, waits: Waits) -> History {
+        let mut history = History {
+            path: dir.join("history.jsonl"),
+            entries: Vec::new(),
+            unread: Vec::new(),
+            next: 1,
+            cut: false,
+            held: true,
+            reread: false,
+            saving: Saving::new(waits, None),
+        };
+        let read = history.read(waits.held);
+        if read.is_err() {
+            history.next = ABOVE_ALL;
+        }
+        history.saving.note_reading(read.err());
+        history
+    }
+
+    /// Reads the file and puts its entries before those that are here.
+    fn read(&mut self, limit: Duration) -> io::Result<()> {
+        let bytes = match while_held(limit, || fs::read(&self.path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(_) => return Err(held_by_another()),
+            Ok(bytes) => bytes,
         };
         let mut entries = Vec::new();
-        let mut unread = Vec::new();
         for line in bytes.split(|byte| *byte == b'\n') {
             if let Ok(entry) = serde_json::from_slice::<HistoryEntry>(line) {
                 entries.push(entry);
             } else if serde_json::from_slice::<IgnoredAny>(line).is_ok() {
-                unread.push(line.to_vec());
+                self.unread.push(line.to_vec());
             }
             // Anything else is empty, or was cut by a power loss.
         }
         entries.sort_by_key(|entry| entry.when);
-        let mut next = 1;
-        for entry in &mut entries {
-            entry.id = next;
-            next += 1;
+        for (id, entry) in (1..).zip(&mut entries) {
+            entry.id = id;
         }
-        History {
-            path,
-            entries,
-            unread,
-            next,
-            cut: bytes.last().is_some_and(|byte| *byte != b'\n'),
-            unknown: problem.is_some(),
-            tried: Instant::now(),
-            problem,
-        }
+        self.next = self.next.max(entries.len() as u64 + 1);
+        entries.append(&mut self.entries);
+        self.entries = entries;
+        self.cut = bytes.last().is_some_and(|byte| *byte != b'\n');
+        self.held = false;
+        Ok(())
+    }
+
+    /// Once true after a file that another program held at the start could be read: the window
+    /// needs all entries again. The ids it knows stay right.
+    pub fn reread(&mut self) -> bool {
+        std::mem::take(&mut self.reread)
     }
 
     /// The oldest first.
@@ -97,20 +120,23 @@ impl History {
         let id = self.next;
         self.next += 1;
         entry.id = id;
+        if self.held || self.saving.unsaved {
+            self.entries.push(entry);
+            self.changed();
+            return id;
+        }
         let written = self.append(&entry);
         self.entries.push(entry);
-        if let Err(error) = written {
-            // Half of the line may be there.
-            self.cut = true;
-            self.note(Err(error));
-        }
+        // Half of the line may be there.
+        self.cut = written.is_err();
+        self.saving.note(written);
         id
     }
 
     pub fn remove(&mut self, id: u64) -> Option<HistoryEntry> {
         let at = self.entries.iter().position(|entry| entry.id == id)?;
         let entry = self.entries.remove(at);
-        self.save();
+        self.changed();
         Some(entry)
     }
 
@@ -118,22 +144,53 @@ impl History {
     pub fn put_back(&mut self, entry: HistoryEntry) {
         let at = self.entries.partition_point(|other| other.id < entry.id);
         self.entries.insert(at, entry);
-        self.save();
+        self.changed();
     }
 
-    /// To be called every few seconds: writes what could not be written before.
+    /// To be called every few seconds: writes what could not be written before, and reads the file
+    /// again if it was held at the start.
     pub fn save_if_due(&mut self) {
-        if self.problem.is_some() && !self.unknown && self.tried.elapsed() >= TRY_AGAIN {
+        if !self.saving.is_due() {
+            return;
+        }
+        if self.saving.unsaved {
+            self.save();
+        } else if self.held {
+            let read = self.read_again(Duration::ZERO);
+            self.saving.note_reading(read.err());
+        }
+    }
+
+    /// Writes all of it now, even if a write failed just before. Needed at the end of the app only
+    /// if there is a `problem`.
+    pub fn save(&mut self) {
+        let written = self.rewrite();
+        self.cut &= written.is_err();
+        self.saving.note(written);
+    }
+
+    /// Why the last write failed, or that the file is held.
+    pub fn problem(&self) -> Option<&io::Error> {
+        self.saving.problem.as_ref()
+    }
+
+    fn changed(&mut self) {
+        if self.saving.must_rest() {
+            self.saving.unsaved = true;
+        } else {
             self.save();
         }
     }
 
-    /// Why the file could not be read, or the last write failed.
-    pub fn problem(&self) -> Option<&io::Error> {
-        self.problem.as_ref()
+    fn read_again(&mut self, limit: Duration) -> io::Result<()> {
+        if self.held {
+            self.read(limit)?;
+            self.reread = true;
+        }
+        Ok(())
     }
 
-    fn append(&mut self, entry: &HistoryEntry) -> io::Result<()> {
+    fn append(&self, entry: &HistoryEntry) -> io::Result<()> {
         let mut line = Vec::new();
         if self.cut {
             line.push(b'\n');
@@ -143,30 +200,19 @@ impl History {
         if let Some(folder) = self.path.parent() {
             fs::create_dir_all(folder)?;
         }
-        let mut file = while_held(Duration::from_secs(2), || {
+        let mut file = while_held(self.saving.waits.held, || {
             OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&self.path)
         })?;
         file.write_all(&line)?;
-        file.sync_all()?;
-        self.cut = false;
-        Ok(())
+        file.sync_all()
     }
 
-    fn save(&mut self) {
-        let written = self.rewrite();
-        self.cut &= written.is_err();
-        self.note(written);
-    }
-
-    fn rewrite(&self) -> io::Result<()> {
-        if self.unknown {
-            return Err(io::Error::other(
-                "the history could not be read at the start",
-            ));
-        }
+    fn rewrite(&mut self) -> io::Result<()> {
+        let held = self.saving.waits.held;
+        self.read_again(held)?;
         let mut bytes = Vec::new();
         for line in &self.unread {
             bytes.extend_from_slice(line);
@@ -176,11 +222,6 @@ impl History {
             serde_json::to_writer(&mut bytes, entry)?;
             bytes.push(b'\n');
         }
-        write_atomic(&self.path, &bytes)
-    }
-
-    fn note(&mut self, written: io::Result<()>) {
-        self.problem = written.err();
-        self.tried = Instant::now();
+        write_within(&self.path, &bytes, held)
     }
 }
