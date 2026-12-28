@@ -10,7 +10,7 @@ use std::{
 
 use gpui::{
     App, Context, Div, Entity, ObjectFit, ParentElement as _, RetainAllImageCache, Styled as _,
-    StyledImage as _, Window, black, div, img, prelude::FluentBuilder as _, rgb, white,
+    StyledImage as _, Window, black, div, img, prelude::FluentBuilder as _, white,
 };
 
 use super::{
