@@ -8,6 +8,7 @@
 //! something that can lead to a frame: handled a message, or drawn (which is
 //! how animations go on). Its own `GetMessageW` tells when that is.
 
+pub(super) use windows_only::next_refresh;
 pub use windows_only::{frame_drawn, gesture_goes_on, rest_when_idle};
 
 mod windows_only {
@@ -181,11 +182,16 @@ mod windows_only {
     }
 
     unsafe extern "system" fn wait_for_refresh() -> HRESULT {
-        static REAL: OnceLock<DwmFlush> = OnceLock::new();
         if REST.sleep(LONGEST).is_some() {
             // Whatever ended the sleep, the frame should come at once.
             return HRESULT(0);
         }
+        next_refresh()
+    }
+
+    /// Waits for the next refresh of the screen, also while the window rests.
+    pub fn next_refresh() -> HRESULT {
+        static REAL: OnceLock<DwmFlush> = OnceLock::new();
         // SAFETY: the type is that of DwmFlush.
         unsafe {
             REAL.get_or_init(|| {

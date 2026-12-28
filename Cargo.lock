@@ -511,8 +511,10 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "gpui-pre-windows",
  "raw-window-handle",
  "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

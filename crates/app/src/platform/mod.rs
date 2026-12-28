@@ -2,6 +2,7 @@
 
 mod clock;
 mod dlls;
+mod drag_out;
 mod handle;
 mod hands;
 mod installed;
@@ -16,6 +17,7 @@ mod window_fit;
 
 pub use clock::{Day, Local};
 pub use dlls::from_windows_only;
+pub use drag_out::{DragOut, Ended, Home, drag_out, is_drag};
 pub use handle::{give_way, handle_of, is_in_front, say};
 pub use installed::tell_version;
 pub use language::language;

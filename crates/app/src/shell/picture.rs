@@ -5,12 +5,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
     time::Instant,
 };
 
 use gpui::{
-    App, Context, Div, Entity, ObjectFit, ParentElement as _, RetainAllImageCache, Styled as _,
-    StyledImage as _, Window, black, div, img, prelude::FluentBuilder as _, white,
+    App, Context, Div, Entity, ObjectFit, ParentElement as _, RenderImage, RetainAllImageCache,
+    Styled as _, StyledImage as _, Window, black, div, img, prelude::FluentBuilder as _, white,
 };
 
 use super::{
@@ -61,6 +62,8 @@ struct Seen {
     /// It was not there at once, so it fades in.
     late: bool,
     came: Option<Instant>,
+    /// The cache holds it, and lets go of it.
+    image: Weak<RenderImage>,
 }
 
 impl Pictures {
@@ -96,6 +99,11 @@ impl Pictures {
         });
     }
 
+    /// The picture in `file` as it is in the memory, if it has been shown.
+    pub fn image(&self, file: &Path) -> Option<Arc<RenderImage>> {
+        self.seen.borrow().get(file)?.image.upgrade()
+    }
+
     /// The picture in `file`, or the icon `sign` as long as there is none.
     /// More can be laid over it as children.
     pub fn draw(
@@ -119,10 +127,12 @@ impl Pictures {
                 frame: 0,
                 late: loaded.is_none(),
                 came: None,
+                image: Weak::new(),
             });
             seen.frame = self.frame.get();
             // A file that is no picture gives an error, and the icon stays.
             let image = loaded?.ok().filter(|image| image.frame_count() > 0)?;
+            seen.image = Arc::downgrade(&image);
             let came = *seen.came.get_or_insert(now);
             let t = if seen.late {
                 motion(came, window, cx)

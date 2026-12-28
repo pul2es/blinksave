@@ -1331,7 +1331,8 @@ impl WindowsPlatformInner {
                     if peek_msg(&mut msg, PM_QS_PAINT) {
                         process_message(&msg);
                     }
-                    while peek_msg(&mut msg, PM_QS_INPUT) {
+                    // Blinksave: not while a drag of the app waits for the button or a key.
+                    while !crate::input_is_kept_for_drag() && peek_msg(&mut msg, PM_QS_INPUT) {
                         process_message(&msg);
                     }
                     // Allow the main loop to process other gpui events before going back into `run_foreground_task`
