@@ -28,6 +28,8 @@ pub enum Command {
     UndoRemove(JobId),
     /// Drops a job that was removed or saved. The saved file stays.
     Forget(JobId),
+    /// Drops all saved jobs without a group and all wholly saved playlists. The files stay.
+    ClearSaved,
     /// To this place in the list.
     Move(JobId, usize),
     PauseAll,
