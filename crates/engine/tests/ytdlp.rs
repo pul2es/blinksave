@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -9,6 +9,7 @@ use blinksave_engine::ytdlp::{
     Choice, DownloadSpec, Event, Media, Problem, Progress, SignIn, SubChoice, ToolSet, classify,
     download_args, read_line,
 };
+use serde_json::json;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
@@ -17,7 +18,7 @@ const LONG: Duration = Duration::from_secs(20);
 fn helper(what: &str) -> (Child, mpsc::Receiver<String>) {
     let (send, lines) = mpsc::channel();
     let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
-    let child = Child::start(exe, &[OsString::from(what)], None, move |line| {
+    let child = Child::start(exe, &[OsString::from(what)], &[], move |line| {
         if let Line::Out(text) = line {
             let _ = send.send(text);
         }
@@ -89,8 +90,8 @@ fn arguments_and_variables_reach_the_program_as_they_are() {
     ];
     let (send, lines) = mpsc::channel();
     let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
-    let temp = Path::new(r"C:\own temp");
-    let child = Child::start(exe, &args.map(OsString::from), Some(temp), move |line| {
+    let env = [("tmp", OsStr::new(r"C:\own temp"))];
+    let child = Child::start(exe, &args.map(OsString::from), &env, move |line| {
         if let Line::Out(text) = line {
             let _ = send.send(text);
         }
@@ -107,7 +108,7 @@ fn arguments_and_variables_reach_the_program_as_they_are() {
 #[test]
 fn a_missing_program_is_told_as_missing() {
     let exe = Path::new(r"C:\no such folder\x.exe");
-    let error = Child::start(exe, &[], None, |_| {}).err();
+    let error = Child::start(exe, &[], &[], |_| {}).err();
     assert_eq!(error.map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
 }
 
@@ -176,6 +177,7 @@ fn markers_are_read_on_both_pipes() {
             format_id: "137+140".into(),
             parts: vec![Some(20000), None],
             in_pieces: true,
+            exact: None,
         })
     );
     assert_eq!(both("@@LIVE true"), Some(Event::Live(true)));
@@ -190,6 +192,7 @@ fn markers_are_read_on_both_pipes() {
             format_id: "18".into(),
             parts: vec![Some(7)],
             in_pieces: false,
+            exact: None,
         })
     );
     assert_eq!(
@@ -343,6 +346,41 @@ fn media_keeps_no_cookies() {
     assert_eq!(items(None), None);
 }
 
+#[test]
+fn mkv_comes_only_where_mp4_cannot_have_the_height() {
+    let film = |ext, codec, width, height, protocol| {
+        json!({"ext": ext, "vcodec": codec, "acodec": "none", "width": width, "height": height,
+            "protocol": protocol, "filesize": u64::from(width) * 10})
+    };
+    let sound = |ext, codec| json!({"ext": ext, "vcodec": "none", "acodec": codec, "protocol": "https", "filesize": 7});
+    // As YouTube has it, the best one last.
+    let formats = json!([
+        sound("m4a", "mp4a.40.2"),
+        sound("webm", "opus"),
+        film("mp4", "avc1.4D401E", 640_u32, 268, "https"),
+        film("webm", "vp9", 640, 268, "https"),
+        film("mp4", "vp09.00.40.0", 1920, 804, "m3u8_native"),
+        film("mp4", "avc1.640028", 1920, 804, "https"),
+        film("webm", "vp9", 1920, 804, "https"),
+        film("mp4", "av01.0.08M.0", 1920, 804, "https"),
+        film("webm", "vp9", 2560, 1072, "https"),
+        film("mp4", "av01.0.12M.0", 2560, 1072, "https"),
+        film("webm", "vp9", 3840, 1608, "https"),
+    ]);
+    let media = Media::read(json!({"id": "a", "formats": formats}).to_string()).unwrap();
+    let size = |width: u64| Some(width * 10 + 7);
+    assert_eq!(
+        media.heights,
+        [
+            (2160, size(3840)),
+            (1440, size(2560)),
+            (1080, size(1920)),
+            (360, size(640))
+        ]
+    );
+    assert_eq!(media.other_endings, [(2160, "mkv".to_owned())]);
+}
+
 fn tools() -> ToolSet {
     ToolSet {
         ytdlp: r"C:\tools\yt-dlp.exe".into(),
@@ -360,6 +398,7 @@ fn spec(item: Option<u32>) -> DownloadSpec {
         work_dir: r"C:\jobs\7".into(),
         format_id: None,
         live: false,
+        fits_mp4: false,
         gentle: false,
     }
 }

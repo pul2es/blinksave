@@ -28,9 +28,9 @@ use crate::paths::Paths;
 use crate::queue::{Job, JobId, Opened, Queue, State};
 use crate::runner::{News, Stop, work_dir};
 use crate::settings::SettingsFile;
-use crate::store::Recovered;
-use crate::thumbs::Thumbs;
-use crate::tools::{Sources, ToolEvent, Tools};
+use crate::store::{HELD, Patience, Recovered, clear_way};
+use crate::thumbs::{Thumbs, is_picture};
+use crate::tools::{CheckResult, Sources, Tool, ToolEvent, Tools};
 use crate::ytdlp::{SignIn, ToolSet};
 use outbox::Outbox;
 
@@ -44,6 +44,8 @@ const TICK: Duration = Duration::from_secs(1);
 /// `Shutdown` has to answer within 2 s. After the first time the programs are ended by force.
 const ANSWER: Duration = Duration::from_millis(700);
 const LAST_ANSWER: Duration = Duration::from_millis(1400);
+/// Until everything is written down.
+const LONGEST_CLOSE: Duration = Duration::from_millis(1700);
 
 pub struct Engine {
     inbox: mpsc::Sender<Msg>,
@@ -132,8 +134,8 @@ enum Msg {
     Looked {
         jobs: Vec<JobId>,
         newer: bool,
-        /// A check has answered that there is nothing newer.
-        same: bool,
+        /// What a check has answered, if there was one.
+        check: Option<CheckResult>,
     },
     Thumb(JobId, PathBuf),
     /// What became of the file of this entry of the history.
@@ -187,7 +189,7 @@ struct Attempt {
     urgent: bool,
     offline: usize,
     stuck: u32,
-    /// Since when the name of its site is not known.
+    /// When the name of its site was not known last.
     no_host: Option<Instant>,
     /// The whole playlist is wanted. This and the next stay through a retry.
     whole: bool,
@@ -199,6 +201,8 @@ struct Core {
     inbox: mpsc::Sender<Msg>,
     outbox: Outbox,
     jobs_dir: PathBuf,
+    /// See `runner::start`.
+    deno_dir: PathBuf,
     firefox_places: Vec<PathBuf>,
     firefox: FirefoxStatus,
     limits: Limits,
@@ -223,8 +227,10 @@ struct Core {
     ticked: Instant,
     /// There was no lease to get.
     no_tools: Option<Instant>,
-    /// The last look for a newer yt-dlp because of a job found none.
-    nothing_newer: Option<Instant>,
+    /// No look for a newer yt-dlp because of a job before this.
+    look_again: Option<Instant>,
+    /// Such a look is under way, and these jobs have failed since it began.
+    joined: Option<Vec<JobId>>,
     /// When something came through the connection last.
     got_through: Option<Instant>,
     /// Saved, but their work folders stay until the queue on the disk says so too. Until then only
@@ -251,13 +257,26 @@ impl Core {
             updater,
             recycle,
         } = options;
-        let (settings, _) = SettingsFile::open(&paths.roaming);
-        let (queue, opened) = Queue::open(&paths.roaming);
-        let history = History::open(&paths.roaming);
+        let tools_dir = paths.tools();
+        for name in ["jobs", "deno", "thumbs", "updates"] {
+            clear_way(&paths.local.join(name));
+        }
+        clear_way(&tools_dir);
+        for tool in Tool::ALL {
+            clear_way(&tools_dir.join(tool.folder()));
+        }
+
+        // The window waits for all of it.
+        let patience = Patience::new(HELD);
+        let (settings, _) = SettingsFile::open_quickly(&paths.roaming, patience.left());
+        let is_there = |name: &str| paths.roaming.join(name).exists();
+        let had_queue = is_there("queue.json") || is_there("queue.json.bak");
+        let (queue, opened) = Queue::open_quickly(&paths.roaming, patience.left());
+        let history = History::open_quickly(&paths.roaming, patience.left());
 
         let net = Arc::new(Net::new());
         let (events, tool_events) = async_channel::unbounded();
-        let tools = Tools::open(paths.tools(), net.clone(), sources, events);
+        let tools = Tools::open_quickly(tools_dir, net.clone(), sources, events, patience.left());
         let to = inbox.clone();
         let pass_on = move || {
             while let Ok(event) = tool_events.recv_blocking() {
@@ -285,6 +304,7 @@ impl Core {
             inbox,
             outbox: Outbox::new(window),
             jobs_dir: paths.local.join("jobs"),
+            deno_dir: paths.local.join("deno"),
             firefox: firefox::find_in(&firefox_places),
             firefox_places,
             limits,
@@ -305,7 +325,8 @@ impl Core {
             saved_at: None,
             ticked: Instant::now(),
             no_tools: None,
-            nothing_newer: None,
+            look_again: None,
+            joined: None,
             got_through: None,
             placed: Vec::new(),
             temps: HashSet::new(),
@@ -314,11 +335,11 @@ impl Core {
             saved: 0,
             closing: false,
         };
-        core.begin(opened);
+        core.begin(opened, had_queue);
         core
     }
 
-    fn begin(&mut self, opened: Opened) {
+    fn begin(&mut self, opened: Opened, had_queue: bool) {
         let settings = self.settings.get().clone();
         self.tools.set_channel(settings.channel);
         self.tools.set_automatic(settings.tool_updates);
@@ -331,28 +352,33 @@ impl Core {
             let _ = updater.keep_current(settings.app_updates, tell);
         }
 
-        self.sweep(opened);
+        let is_queue_lost = self.sweep(opened, had_queue);
         self.show_queue();
+        self.fetch_missing_pictures();
         self.outbox.send(Update::Settings(settings));
         self.outbox.send(Update::Tools(self.tools.status()));
         self.outbox.send(Update::Firefox(self.firefox.clone()));
         self.outbox.history();
         let damaged = matches!(opened.recovered, Recovered::FromBackup | Recovered::Lost);
-        if damaged || opened.put_aside > 0 {
+        if damaged || is_queue_lost || opened.put_aside > 0 || self.history.was_emptied() {
             self.outbox.note(Note::QueueRecovered);
         }
     }
 
     /// Deletes the temporary files of programs that ended together with the app. Also deletes the
-    /// work folders of jobs that are gone or saved, but only if the whole list is known.
-    fn sweep(&mut self, opened: Opened) {
+    /// work folders of jobs that are gone or saved, but only if the whole list is known. Returns
+    /// whether there are work folders but no list at all, so that somebody has deleted it.
+    fn sweep(&mut self, opened: Opened, had_queue: bool) -> bool {
         let folders = fs::read_dir(&self.jobs_dir).into_iter().flatten().flatten();
         let id = |folder: fs::DirEntry| folder.file_name().to_str()?.parse().ok().map(JobId);
         let ids: Vec<JobId> = folders.filter_map(id).collect();
         self.temps.extend(&ids);
         self.drop_temps();
-        if !opened.is_fine() || self.queue.has_unread() {
-            return;
+        let is_lost = !had_queue && !ids.is_empty();
+        if is_lost || !opened.is_fine() || self.queue.has_unread() {
+            // What lies in them belongs to other videos.
+            self.queue.keep_clear_of(&ids);
+            return is_lost;
         }
         for id in ids {
             let is_over = |id: &JobId| {
@@ -362,6 +388,19 @@ impl Core {
             if is_over(&id) {
                 self.discard(id);
             }
+        }
+        false
+    }
+
+    /// Asks again for pictures that did not come the last time, if their address is known.
+    fn fetch_missing_pictures(&mut self) {
+        let is_missing = |job: &&Job| job.thumb.as_deref().is_none_or(|path| !is_picture(path));
+        let jobs = self.queue.jobs().iter().filter(is_missing);
+        for job in jobs.cloned().collect::<Vec<_>>() {
+            if job.thumb.is_some() {
+                self.change(job.id, |job| job.thumb = None);
+            }
+            self.fetch_picture(&job);
         }
     }
 
@@ -404,7 +443,7 @@ impl Core {
             Msg::Tools(ToolEvent::Status(status)) => self.outbox.send(Update::Tools(status)),
             Msg::App(state) => self.outbox.send(Update::App(state)),
             Msg::Tools(ToolEvent::NewSet) => self.no_tools = None,
-            Msg::Looked { jobs, newer, same } => self.looked(&jobs, newer, same),
+            Msg::Looked { jobs, newer, check } => self.looked(jobs, newer, check),
             Msg::Thumb(id, path) => self.change(id, |job| job.thumb = Some(path)),
             Msg::Deleted(id, outcome) => self.deleted(id, outcome),
         }
@@ -560,16 +599,14 @@ impl Core {
             }
         }
         self.show_headers();
-        self.queue.save();
+        // Files that another program holds may not keep the window waiting.
+        let patience = Patience::new(LONGEST_CLOSE.saturating_sub(started.elapsed()));
+        self.queue.save_within(patience.left());
         self.unsaved = false;
         // What is not deleted before the app ends is found at the next start.
         self.discard_placed();
-        if self.history.problem().is_some() {
-            self.history.save();
-        }
-        if self.settings.problem().is_some() {
-            self.settings.save();
-        }
+        self.history.save_within(patience.left());
+        self.settings.save_within(patience.left());
         self.outbox.flush(&self.queue, &self.history);
     }
 

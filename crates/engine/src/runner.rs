@@ -1,6 +1,8 @@
 //! One run of a program for one job, on a thread of its own. It tells the engine what happens and
 //! decides nothing about the job.
 
+mod check;
+mod pace;
 mod weigh;
 pub(crate) mod work_dir;
 
@@ -23,6 +25,8 @@ use crate::ytdlp::{
     Barrier, Choice, DownloadSpec, Event, Kind, Media, Problem, SignIn, SubChoice, barrier,
     classify, download_args, probe_args, read_line,
 };
+use check::{Promise, UNPLAYABLE, judge};
+use pace::Pace;
 use weigh::Weigher;
 use work_dir::{Finished, KEPT, Placing};
 
@@ -34,6 +38,8 @@ const LOOK: Duration = Duration::from_secs(1);
 const PROGRESS: Duration = Duration::from_millis(100);
 /// Lines of the error pipe that are kept to find the cause of a failure.
 const KEPT_LINES: usize = 400;
+/// How long ffprobe may look at a finished file.
+const CHECKING: Duration = Duration::from_secs(60);
 /// How long an antivirus may hold a temporary file. After that the engine tries again.
 const HELD: Duration = Duration::from_millis(500);
 
@@ -94,6 +100,8 @@ pub(crate) struct Target {
     pub folder: PathBuf,
     pub title: String,
     pub id: String,
+    /// The length that the site tells.
+    pub seconds: Option<u64>,
 }
 
 pub(crate) enum News {
@@ -125,6 +133,8 @@ pub(crate) enum End {
     /// `Problem::Network`, and what is known about it.
     Unreachable(Barrier),
     Failed(Problem),
+    /// The download went through, but this is not the video. The next run has to begin anew.
+    Refused(Problem),
 }
 
 /// Ends a run from outside.
@@ -162,6 +172,7 @@ pub(crate) fn start(
     work: Work,
     lease: Lease,
     limits: Limits,
+    deno_dir: PathBuf,
     stop: Arc<Stop>,
     tell: impl Fn(News) + Send + 'static,
 ) -> io::Result<()> {
@@ -169,6 +180,7 @@ pub(crate) fn start(
         let run = Run {
             lease,
             limits,
+            deno_dir,
             stop,
             tell: &tell,
         };
@@ -198,7 +210,11 @@ pub(crate) fn start(
             Err(_) => End::Failed(Problem::Other("an error in Blinksave itself".into())),
         };
         let end = match end {
-            End::Failed(_) | End::Unreachable(_) | End::Cut if run.stop.is_wanted() => End::Stopped,
+            End::Failed(_) | End::Refused(_) | End::Unreachable(_) | End::Cut
+                if run.stop.is_wanted() =>
+            {
+                End::Stopped
+            }
             end => end,
         };
         drop(run);
@@ -211,6 +227,8 @@ pub(crate) fn start(
 struct Run<'a> {
     lease: Lease,
     limits: Limits,
+    /// What Deno keeps between two runs. Otherwise it would lie in a folder of the user.
+    deno_dir: PathBuf,
     stop: Arc<Stop>,
     tell: &'a dyn Fn(News),
 }
@@ -225,9 +243,18 @@ enum Exit {
     Live,
 }
 
+/// What came of a look at a finished file.
+enum Checked {
+    /// With the height of its picture.
+    Good(Option<u32>),
+    Bad(&'static str),
+    Stopped,
+}
+
 /// What yt-dlp told during a download.
 struct Heard {
     weigher: Weigher,
+    pace: Pace,
     title: String,
     id: String,
     formats: bool,
@@ -236,6 +263,8 @@ struct Heard {
     told: Option<Instant>,
     file: Option<PathBuf>,
     errors: Vec<String>,
+    /// See `Event::Formats`.
+    exact: Option<u64>,
     /// More bytes are needed than the disk has.
     too_large: bool,
     /// On air, which nobody knew.
@@ -304,6 +333,7 @@ impl Run<'_> {
 
         let mut heard = Heard {
             weigher,
+            pace: Pace::default(),
             title: target.title,
             id: target.id,
             formats: false,
@@ -312,11 +342,13 @@ impl Run<'_> {
             told: None,
             file: None,
             errors: Vec::new(),
+            exact: None,
             too_large: false,
             live: false,
             elsewhere,
         };
         let choice = spec.choice.clone();
+        let mut began_anew = false;
         loop {
             if choice.kind == Kind::Audio && !spec.live {
                 work_dir::drop_half_converted(&dir, choice.container).map_err(problem)?;
@@ -355,12 +387,26 @@ impl Run<'_> {
                         // A recording is one stream, so the picture is still in it.
                         return Ok(End::Cut);
                     }
+                    let promise = Promise {
+                        bytes: heard.exact,
+                        seconds: target.seconds.filter(|_| !spec.live),
+                        whole: choice.kind == Kind::Video,
+                        converted: heard.step == Some(Step::Converting),
+                    };
+                    let height = match self.check(&dir, &name, &promise)? {
+                        Checked::Good(height) => height,
+                        Checked::Stopped => return Ok(End::Stopped),
+                        Checked::Bad(reason) => {
+                            return Ok(End::Refused(Problem::Other(reason.into())));
+                        }
+                    };
                     let finished = Finished {
                         file: name,
                         title: heard.title,
                         id: heard.id,
                         choice,
                         placing: None,
+                        height,
                     };
                     finished.write(&dir).map_err(problem)?;
                     let subs = finished.choice.subs.clone();
@@ -373,6 +419,14 @@ impl Run<'_> {
                     };
                     if !spec.choice.subs.is_empty() && heard.errors.iter().any(refused) {
                         spec.choice.subs.clear();
+                        continue;
+                    }
+                    // What is here is longer than the file, so it is not a part of it.
+                    let too_long = |line: &String| line.contains("HTTP Error 416");
+                    if !began_anew && !spec.live && heard.errors.iter().any(too_long) {
+                        began_anew = true;
+                        work_dir::prepare(&dir, true).map_err(problem)?;
+                        heard.weigher = Weigher::new(0, None);
                         continue;
                     }
                     verdict(&heard.errors)
@@ -444,14 +498,16 @@ impl Run<'_> {
                 format_id,
                 parts,
                 in_pieces,
+                exact,
             }) => {
+                heard.exact = exact;
                 let joins = parts.len() > 1;
                 heard.weigher.expect(parts);
                 let present = work_dir::bytes(&spec.work_dir);
                 if let Some(size) = heard.weigher.expected().filter(|_| !spec.live) {
                     // Joining makes a second copy, of formats as of pieces.
                     let copy = if joins || in_pieces { size } else { 0 };
-                    let missing = size.saturating_sub(present) + copy;
+                    let missing = size.saturating_sub(present).saturating_add(copy);
                     let other = heard.elsewhere.as_deref();
                     heard.too_large = self.is_full(&spec.work_dir, missing)
                         || other.is_some_and(|other| self.is_full(other, size));
@@ -469,17 +525,14 @@ impl Run<'_> {
             Some(Event::Progress(progress)) if heard.formats && heard.step.is_none() => {
                 heard.progress = true;
                 let (done, total) = heard.weigher.take(&progress);
+                let speed = (heard.pace).take(&progress.part, progress.speed, Instant::now());
                 if progress.finished {
                     work_dir::drop_pieces(&spec.work_dir);
                 }
                 let is_due = heard.told.is_none_or(|told| told.elapsed() >= PROGRESS);
                 if !spec.live && (is_due || progress.finished) {
                     heard.told = Some(Instant::now());
-                    (self.tell)(News::Progress {
-                        done,
-                        total,
-                        speed: progress.speed,
-                    });
+                    (self.tell)(News::Progress { done, total, speed });
                 }
             }
             Some(Event::Post {
@@ -504,6 +557,32 @@ impl Run<'_> {
             Some(Event::Done(file)) => heard.file = Some(file),
             _ => {}
         }
+    }
+
+    /// Looks at a file with ffprobe. If that cannot be done, the file counts as good.
+    fn check(&self, dir: &Path, name: &str, promise: &Promise) -> Result<Checked, Problem> {
+        let file = dir.join(name);
+        let mut args: Vec<OsString> = check::QUESTION.map(Into::into).into();
+        args.push(file.clone().into());
+        let ffprobe = self.lease.ffmpeg_dir.join("ffprobe.exe");
+        let mut answer = String::new();
+        let started = Instant::now();
+        let exit = self.watch(&ffprobe, &args, dir, |line| {
+            if let Some(Line::Out(text)) = line {
+                answer.push_str(&text);
+            }
+            (started.elapsed() > CHECKING).then_some(Exit::Silent)
+        });
+        Ok(match exit {
+            Ok(Exit::Stopped) => Checked::Stopped,
+            Ok(Exit::Code(0)) => {
+                let bytes = work_dir::size(&file).unwrap_or(0);
+                judge(&answer, bytes, promise).map_or_else(Checked::Bad, Checked::Good)
+            }
+            // With 1 it says that it cannot read the file. Any other code is its own fault.
+            Ok(Exit::Code(1)) => Checked::Bad(UNPLAYABLE),
+            _ => Checked::Good(None),
+        })
     }
 
     fn finish(&self, dir: &Path, choice: Choice, target: Target) -> Result<End, Problem> {
@@ -547,7 +626,20 @@ impl Run<'_> {
         })?;
         match exit {
             Exit::Code(0) if work_dir::size(&kept).is_some_and(|size| size > 0) => {
+                let promise = Promise {
+                    bytes: None,
+                    seconds: None,
+                    whole: true,
+                    converted: true,
+                };
+                // What was recorded cannot be fetched again, so it is kept as it is.
+                let height = match self.check(dir, KEPT, &promise)? {
+                    Checked::Good(height) => height,
+                    Checked::Bad(_) => None,
+                    Checked::Stopped => return Ok(End::Stopped),
+                };
                 let finished = Finished {
+                    height,
                     file: KEPT.into(),
                     title: target.title,
                     id: target.id,
@@ -585,6 +677,7 @@ impl Run<'_> {
             None => chosen.any(|lang| lang != "live_chat" && is_missing(lang)),
         };
         let (title, id) = (finished.title.clone(), finished.id.clone());
+        let height = finished.height;
         let mut before = |from: &Path, to: &Path| {
             finished.placing = Some(Placing {
                 from: from.into(),
@@ -613,7 +706,7 @@ impl Run<'_> {
             path,
             bytes,
             without_subs,
-            height: None,
+            height,
         }))
     }
 
@@ -629,7 +722,12 @@ impl Run<'_> {
         let (send, lines) = mpsc::channel();
         let temp = work_dir::make_temp(dir).map_err(problem)?;
         let _temp = Temp(dir);
-        let child = Child::start(exe, args, Some(&temp), move |line| {
+        // Python looks at `TMPDIR` first.
+        let mut env = ["TMPDIR", "TEMP", "TMP"]
+            .map(|name| (name, temp.as_os_str()))
+            .to_vec();
+        env.push(("DENO_DIR", self.deno_dir.as_os_str()));
+        let child = Child::start(exe, args, &env, move |line| {
             // Fails only when the run is over.
             let _ = send.send(line);
         });

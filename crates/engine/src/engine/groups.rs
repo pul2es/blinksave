@@ -170,7 +170,7 @@ fn state(header: &Job, videos: &[&Job], done: u64) -> State {
     };
     for job in videos {
         if let State::Saved(file) = &job.state {
-            all.bytes += file.bytes;
+            all.bytes = all.bytes.saturating_add(file.bytes);
             all.without_subs |= file.without_subs;
         }
     }

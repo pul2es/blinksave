@@ -18,6 +18,8 @@ use crate::ytdlp::{Barrier, Media, Problem, SignIn, ToolSet};
 const STUCK: u32 = 3;
 /// One failed job after the other must not ask for a newer yt-dlp each time.
 const LOOK_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// The same when no answer came.
+const NO_ANSWER: Duration = Duration::from_secs(2 * 60);
 
 impl Core {
     pub(super) fn news(&mut self, id: JobId, news: News) {
@@ -121,6 +123,14 @@ impl Core {
             }),
             End::Unreachable(barrier) => self.unreachable(id, &run, barrier),
             End::Failed(problem) => self.failed(id, &run, problem),
+            End::Refused(problem) => {
+                // Without its format the next run empties the work folder.
+                self.change(id, |job| {
+                    job.format_id = None;
+                    (job.done, job.total) = (0, None);
+                });
+                self.failed(id, &run, problem);
+            }
         }
         self.drop_forgotten();
     }
@@ -262,8 +272,10 @@ impl Core {
             Barrier::Line => false,
             Barrier::Server | Barrier::Certificate => true,
             Barrier::Host => {
-                let since = *attempt.no_host.get_or_insert_with(Instant::now);
-                got_through.is_some_and(|at| at > since)
+                // Only what came since the last failure counts. The connection may have been back
+                // for a moment in between.
+                let since = attempt.no_host.replace(Instant::now());
+                since.zip(got_through).is_some_and(|(since, at)| at > since)
             }
         };
         let wait = if !is_the_site {
@@ -325,9 +337,14 @@ impl Core {
                 attempt.looked = true;
                 attempt.held = true;
                 let used = run.tools.clone();
-                let recent = |at: Instant| at.elapsed() < LOOK_AGAIN;
-                let why = (!self.nothing_newer.is_some_and(recent)).then_some(Why::JobFailed);
                 self.change(id, |job| job.state = goes_on(job));
+                if let Some(joined) = &mut self.joined {
+                    // One look answers for all.
+                    joined.push(id);
+                    return;
+                }
+                let rests = self.look_again.is_some_and(|at| Instant::now() < at);
+                let why = (!rests).then_some(Why::JobFailed);
                 return self.look_for_newer(vec![id], used, why);
             }
             _ => {}
@@ -386,28 +403,35 @@ impl Core {
         let tools = Arc::clone(&self.tools);
         let inbox = self.inbox.clone();
         let waiting = jobs.clone();
+        if why.is_some() {
+            self.joined.get_or_insert_default();
+        }
         let look = move || {
-            let found = why.map(|why| tools.check(why));
+            let check = why.map(|why| tools.check(why));
             // An update may have come while the job ran.
-            let newer = found == Some(CheckResult::Updated)
+            let newer = check == Some(CheckResult::Updated)
                 || tools.lease().is_some_and(|lease| *lease != used);
-            let same = found == Some(CheckResult::Same);
-            let _ = inbox.send(Msg::Looked { jobs, newer, same });
+            let _ = inbox.send(Msg::Looked { jobs, newer, check });
         };
         let started = thread::Builder::new().name("tools-job".into()).spawn(look);
         if started.is_err() {
-            self.looked(&waiting, false, false);
+            self.joined = None;
+            self.looked(waiting, false, None);
         }
     }
 
-    pub(super) fn looked(&mut self, jobs: &[JobId], newer: bool, same: bool) {
-        if newer {
-            self.nothing_newer = None;
-        } else if same {
-            self.nothing_newer = Some(Instant::now());
+    pub(super) fn looked(&mut self, mut jobs: Vec<JobId>, newer: bool, check: Option<CheckResult>) {
+        if let Some(check) = check {
+            jobs.extend(self.joined.take().unwrap_or_default());
+            let pause = match check {
+                CheckResult::Updated => None,
+                CheckResult::Same => Some(LOOK_AGAIN),
+                CheckResult::Failed(_) => Some(NO_ANSWER),
+            };
+            self.look_again = pause.map(|pause| Instant::now() + pause);
         }
         let waits = |job: &Job| matches!(job.state, State::Waiting | State::Reading);
-        for id in jobs {
+        for id in &jobs {
             let attempt = self.attempts.get_mut(id);
             let was_held = attempt.is_some_and(|attempt| std::mem::take(&mut attempt.held));
             if was_held && !newer && self.queue.get(*id).is_some_and(waits) {

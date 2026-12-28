@@ -75,9 +75,17 @@ impl Site {
                 break;
             }
         }
-        self.asked.lock().unwrap().push((path.clone(), from));
-
         let page = self.pages.lock().unwrap().get(&path).cloned();
+        if first.starts_with("HEAD ") {
+            let length = match page {
+                Some(Page::File(body) | Page::Cut(body, _) | Page::Slow(body)) => body.len() as u64,
+                Some(Page::Endless(length)) => length,
+                Some(Page::To(_)) | None => 0,
+            };
+            let head = "HTTP/1.1 200 OK\r\nconnection: close";
+            return write!(stream, "{head}\r\ncontent-length: {length}\r\n\r\n");
+        }
+        self.asked.lock().unwrap().push((path.clone(), from));
         let (body, end) = match page {
             None => return stream.write_all(b"HTTP/1.1 404 No\r\ncontent-length: 0\r\n\r\n"),
             Some(Page::To(tag)) => {

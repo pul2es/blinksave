@@ -59,7 +59,7 @@ impl Thumbs {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    if wish.path.is_file() || make(&net, &wish, &stop).is_some() {
+                    if is_picture(&wish.path) || make(&net, &wish, &stop).is_some() {
                         found(wish.job, wish.path);
                     }
                     seen += 1;
@@ -89,6 +89,11 @@ impl Thumbs {
     pub fn close(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// A power loss can leave an empty file.
+pub(crate) fn is_picture(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|about| about.is_file() && about.len() > 0)
 }
 
 fn make(net: &Net, wish: &Wish, closing: &AtomicBool) -> Option<()> {

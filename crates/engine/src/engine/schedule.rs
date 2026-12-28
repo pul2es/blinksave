@@ -39,7 +39,8 @@ impl Core {
             // Fails only when the engine has ended.
             let tell = move |news| drop(inbox.send(Msg::News(id, news)));
             let limits = self.limits.clone();
-            if let Err(error) = runner::start(work, lease, limits, stop.clone(), tell) {
+            let deno_dir = self.deno_dir.clone();
+            if let Err(error) = runner::start(work, lease, limits, deno_dir, stop.clone(), tell) {
                 let problem = Problem::Other(error.to_string());
                 self.change(id, |job| job.state = State::Failed(problem));
                 continue;
@@ -113,6 +114,7 @@ impl Core {
             folder: job.folder.clone(),
             title: media.map(|media| media.title.clone()).unwrap_or_default(),
             id: media.map(|media| media.id.clone()).unwrap_or_default(),
+            seconds: media.and_then(|media| media.seconds),
         };
         let work_dir = self.work_dir(job.id);
         let mut choice = job.choice.clone();
@@ -136,6 +138,7 @@ impl Core {
                     work_dir,
                     format_id: job.format_id.clone(),
                     live: job.is_live(),
+                    fits_mp4: media.is_some_and(|media| media.fits_mp4(job.choice.height)),
                     gentle,
                 },
                 target,

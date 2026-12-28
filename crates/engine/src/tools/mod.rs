@@ -8,11 +8,12 @@ mod install;
 mod rhythm;
 mod source;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -34,7 +35,7 @@ const PROGRESS: Duration = Duration::from_millis(100);
 /// A new network needs a moment before names are found in it.
 const SETTLE: Duration = Duration::from_secs(3);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tool {
     YtDlp,
     Ffmpeg,
@@ -52,7 +53,7 @@ impl Tool {
         }
     }
 
-    fn folder(self) -> &'static str {
+    pub(crate) fn folder(self) -> &'static str {
         match self {
             Tool::YtDlp => "yt-dlp",
             Tool::Ffmpeg => "ffmpeg",
@@ -107,10 +108,11 @@ pub enum ToolEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolStatus {
     pub tool: Tool,
-    /// None: it is missing.
+    /// None: it is missing. For ffmpeg, which is built each day, it is a day such as "2026-12-27".
     pub version: Option<String>,
-    /// What is to be downloaded for it, told before the download begins. None: nothing, or the
-    /// server does not tell.
+    /// What is to be downloaded for it. When some are missing, the sizes of all of those are told
+    /// before the first download, and stay until the check ends. None: nothing, not known yet, or
+    /// the server does not tell.
     pub size: Option<u64>,
     /// The last check that worked.
     pub checked: Option<SystemTime>,
@@ -177,6 +179,9 @@ impl Default for Limits {
     }
 }
 
+/// The newest version, and for which channel it was asked.
+type Asked = (Channel, Result<Release, Trouble>);
+
 pub struct Tools {
     dir: PathBuf,
     limits: Limits,
@@ -196,6 +201,8 @@ struct State {
     active: Active,
     /// Another program held `active.json` when it was read, so it may be newer than `active`.
     unread: bool,
+    /// What went wrong in the last check.
+    unanswered: Option<String>,
     /// What keeps all three from being looked at.
     problem: Option<String>,
     channel: Channel,
@@ -211,6 +218,9 @@ struct State {
 struct Now {
     tool: Tool,
     busy: Option<Busy>,
+    size: Option<u64>,
+    /// The version for people. It stands on the disk, and `status` is asked often.
+    version: Option<String>,
     problem: Option<String>,
     /// To be looked at again soon: the last check failed, another channel was chosen, or the active
     /// version lost a file.
@@ -219,6 +229,14 @@ struct Now {
     failed: bool,
     /// Whether the active version was whole when it was last looked at.
     whole: bool,
+}
+
+impl Now {
+    fn name(&mut self, folder: Option<&str>, dir: &Path) {
+        let dir = dir.join(self.tool.folder());
+        let name = |name| install::shown_version(self.tool, &dir.join(name), name);
+        self.version = folder.map(name);
+    }
 }
 
 impl State {
@@ -237,6 +255,7 @@ impl State {
                 now.again = true;
                 any_lost = true;
             }
+            now.name(version.active.as_deref(), dir);
         }
         any_lost
     }
@@ -300,6 +319,17 @@ impl Tools {
         Tools::open_with(dir, net, sources, events, Limits::default())
     }
 
+    /// Waits no longer than this for `active.json`. The next check reads it again.
+    pub(crate) fn open_quickly(
+        dir: PathBuf,
+        net: Arc<Net>,
+        sources: Sources,
+        events: Sender<ToolEvent>,
+        held: Duration,
+    ) -> Arc<Tools> {
+        Tools::make(dir, net, sources, events, Limits::default(), held)
+    }
+
     pub fn open_with(
         dir: PathBuf,
         net: Arc<Net>,
@@ -307,18 +337,33 @@ impl Tools {
         events: Sender<ToolEvent>,
         limits: Limits,
     ) -> Arc<Tools> {
+        let held = limits.held;
+        Tools::make(dir, net, sources, events, limits, held)
+    }
+
+    fn make(
+        dir: PathBuf,
+        net: Arc<Net>,
+        sources: Sources,
+        events: Sender<ToolEvent>,
+        limits: Limits,
+        held: Duration,
+    ) -> Arc<Tools> {
         let idle = |tool| Now {
             tool,
             busy: None,
+            size: None,
+            version: None,
             problem: None,
             again: false,
             failed: false,
             whole: false,
         };
-        let (active, recovered) = Active::read(&dir, limits.held);
+        let (active, recovered) = Active::read(&dir, held);
         let mut state = State {
             active: active.unwrap_or_default(),
             unread: recovered == Recovered::Unreadable,
+            unanswered: None,
             problem: None,
             channel: Channel::default(),
             automatic: true,
@@ -410,11 +455,25 @@ impl Tools {
     pub fn check(&self, why: Why) -> CheckResult {
         // Taken before the wait: what another check installs meanwhile is new to this caller.
         let before = self.state().folders();
-        let _one = lock(&self.checking);
+        let free = match self.checking.try_lock() {
+            Ok(one) => Some(one),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let had_to_wait = free.is_none();
+        let _one = free.unwrap_or_else(|| lock(&self.checking));
+        // Where one check got no answer a moment ago, the next one would not either.
+        if had_to_wait
+            && why == Why::JobFailed
+            && let Some(problem) = self.state().unanswered.clone()
+        {
+            return CheckResult::Failed(problem);
+        }
         if let Err(problem) = self.begin(why) {
             return CheckResult::Failed(problem);
         }
         let mut failed = None;
+        let mut asked = self.ask_sizes();
         for tool in Tool::ALL {
             // Asked again for each tool, because the ones before it can take minutes.
             let wanted = {
@@ -425,12 +484,14 @@ impl Tools {
                     look.is_wanted(tool, why, state.automatic, SystemTime::now())
                 })
             };
-            if wanted && let Err(problem) = self.renew(tool, false) {
+            let first = asked.remove(&tool);
+            if wanted && let Err(problem) = self.renew(tool, false, first) {
                 failed.get_or_insert(problem);
             }
         }
         self.finish(why);
-        let state = self.state();
+        let mut state = self.state();
+        state.unanswered.clone_from(&failed);
         let usable = !state.is_any_missing();
         // If the jobs can go on, an update counts more than a tool that failed. `status` tells
         // about that one.
@@ -451,7 +512,7 @@ impl Tools {
         let mut failed = None;
         for tool in Tool::ALL {
             self.state().active.of_mut(tool).bad.clear();
-            if let Err(problem) = self.renew(tool, true) {
+            if let Err(problem) = self.renew(tool, true, None) {
                 failed.get_or_insert(problem);
             }
         }
@@ -487,11 +548,10 @@ impl Tools {
     fn status_of(state: &State) -> Vec<ToolStatus> {
         let status = |now: &Now| {
             let version = state.active.of(now.tool);
-            let name = version.active.as_deref().filter(|_| now.whole);
             ToolStatus {
                 tool: now.tool,
-                version: name.map(|name| install::version_of(name).into()),
-                size: None,
+                version: now.version.clone().filter(|_| now.whole),
+                size: now.size,
                 checked: version.checked(),
                 busy: now.busy,
                 problem: now.problem.clone().or_else(|| state.problem.clone()),
@@ -581,16 +641,61 @@ impl Tools {
         true
     }
 
-    /// Brings one tool to the newest version. The error is a whole sentence.
-    fn renew(&self, tool: Tool, anew: bool) -> Result<(), String> {
+    /// Before the first of the missing tools is fetched, all are asked for their sizes, so that the
+    /// whole can be told. Gives what was learnt, so that nothing is asked twice.
+    fn ask_sizes(&self) -> BTreeMap<Tool, Asked> {
+        let mut asked = BTreeMap::new();
+        let (missing, channel) = {
+            let state = self.state();
+            let missing = state.now.iter().filter(|now| !now.whole);
+            let missing: Vec<Tool> = missing.map(|now| now.tool).collect();
+            (missing, state.channel)
+        };
+        if missing.is_empty() {
+            return asked;
+        }
+        self.show(|state| {
+            for now in state.now.iter_mut().filter(|now| !now.whole) {
+                now.busy = Some(Busy::Waiting);
+            }
+        });
+        for tool in missing {
+            if self.is_closed() {
+                break;
+            }
+            let release = Release::latest(&self.net, &self.sources, tool, channel);
+            let size = release.as_ref().map(|release| release.size(&self.net));
+            // Without an answer the others would keep the user waiting as well.
+            let is_answered = size.is_ok();
+            if let Ok(size) = size
+                && let Some(now) = self.state().now(tool)
+            {
+                now.size = size;
+            }
+            asked.insert(tool, (channel, release));
+            if !is_answered {
+                break;
+            }
+        }
+        // All at once, so that no sum of a part looks like the whole.
+        self.show(|_| {});
+        asked
+    }
+
+    /// Brings one tool to the newest version. The error is a whole sentence. `asked` is what is
+    /// known already about the newest version.
+    fn renew(&self, tool: Tool, anew: bool, asked: Option<Asked>) -> Result<(), String> {
         let (missing, channel) = {
             let state = self.state();
             (state.folder(tool, &self.dir).is_none(), state.channel)
         };
+        // The user may have chosen another channel since.
+        let asked = asked.filter(|(of, _)| *of == channel);
+        let asked = asked.map(|(_, release)| release);
         // The same name can hold another archive a moment later, when ffmpeg is built, and a
         // download that went on from an old part can be damaged. Both are cured by a new try.
-        let done = match self.try_renew(tool, channel, anew) {
-            Err(Trouble::Mismatch) => self.try_renew(tool, channel, anew),
+        let done = match self.try_renew(tool, channel, anew, asked) {
+            Err(Trouble::Mismatch) => self.try_renew(tool, channel, anew, None),
             done => done,
         };
         let (problem, failed) = match done {
@@ -626,11 +731,18 @@ impl Tools {
         problem.map_or(Ok(()), Err)
     }
 
-    fn try_renew(&self, tool: Tool, channel: Channel, anew: bool) -> Result<(), Trouble> {
+    fn try_renew(
+        &self,
+        tool: Tool,
+        channel: Channel,
+        anew: bool,
+        asked: Option<Result<Release, Trouble>>,
+    ) -> Result<(), Trouble> {
         if self.is_closed() {
             return Err(NetError::Stopped.into());
         }
-        let mut release = Release::latest(&self.net, &self.sources, tool, channel)?;
+        let latest = || Release::latest(&self.net, &self.sources, tool, channel);
+        let mut release = asked.unwrap_or_else(latest)?;
         let folder = self.dir.join(tool.folder());
         if !anew {
             let (present, version) = {
@@ -662,15 +774,10 @@ impl Tools {
             second_start: self.limits.second_start,
         };
         let mut told: Option<Instant> = None;
-        let seen = |done, total: Option<u64>| {
-            let all = total == Some(done);
-            if all || told.is_none_or(|told| told.elapsed() >= PROGRESS) {
+        let tell = |busy| {
+            let is_new = !matches!(busy, Busy::Fetching { .. });
+            if is_new || told.is_none_or(|told| told.elapsed() >= PROGRESS) {
                 told = Some(Instant::now());
-                let busy = if all {
-                    Busy::Installing
-                } else {
-                    Busy::Fetching { done, total }
-                };
                 self.show(|state| {
                     if let Some(now) = state.now(tool) {
                         now.busy = Some(busy);
@@ -678,7 +785,7 @@ impl Tools {
                 });
             }
         };
-        match place.install(&release, &sha256, seen) {
+        match place.install(&release, &sha256, tell) {
             Ok(name) => self.switch(tool, name, anew.then_some(&place)),
             Err(trouble) => {
                 if let Trouble::Bad(_) = trouble {
@@ -714,6 +821,7 @@ impl Tools {
         change(&mut state.active);
         if let Some(now) = state.now(tool) {
             now.whole = true;
+            now.name(Some(&name), &self.dir);
         }
         if !state.is_any_missing() {
             self.tell(&state, ToolEvent::NewSet);
@@ -725,6 +833,14 @@ impl Tools {
     fn finish(&self, why: Why) {
         if self.is_closed() {
             return;
+        }
+        let is_left = |now: &Now| now.busy.is_some() || now.size.is_some();
+        if self.state().now.iter().any(is_left) {
+            self.show(|state| {
+                for now in &mut state.now {
+                    (now.busy, now.size) = (None, None);
+                }
+            });
         }
         let used = {
             let mut state = self.state();

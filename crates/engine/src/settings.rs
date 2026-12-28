@@ -189,6 +189,22 @@ impl SettingsFile {
         SettingsFile::open_with(dir, Waits::default())
     }
 
+    /// The start opens several files, and waits for all of them together no longer than for one.
+    pub(crate) fn open_quickly(dir: &Path, held: Duration) -> (SettingsFile, Recovered) {
+        let waits = Waits::default();
+        let (mut file, found) = SettingsFile::open_with(dir, Waits { held, ..waits });
+        file.saving.waits = waits;
+        (file, found)
+    }
+
+    /// `save` for the end of the app, which has little time left. Does nothing if all is in the file.
+    pub(crate) fn save_within(&mut self, held: Duration) {
+        if self.saving.unsaved {
+            self.saving.waits.held = held;
+            self.save();
+        }
+    }
+
     pub fn open_with(dir: &Path, waits: Waits) -> (SettingsFile, Recovered) {
         let path = file(dir);
         let (settings, recovered) = Settings::read(&path, waits.held);
@@ -269,15 +285,15 @@ impl SettingsFile {
     }
 
     fn write(&mut self) -> io::Result<()> {
-        let held = self.saving.waits.held;
-        if !self.read_again(held) {
+        if !self.read_again(self.saving.reading()) {
             move_unreadable(&self.path)?;
             // It may have been let go of just now, and then it was not moved.
             if !self.read_again(Duration::ZERO) {
                 return Err(held_by_another());
             }
         }
-        write_within(&self.path, &serde_json::to_vec_pretty(&self.now)?, held)
+        let bytes = serde_json::to_vec_pretty(&self.now)?;
+        write_within(&self.path, &bytes, self.saving.patience())
     }
 }
 

@@ -1,8 +1,10 @@
 //! Running yt-dlp: what it is told, and what its answers mean.
 
 mod args;
+mod height;
 mod language;
 mod media;
+mod offer;
 mod output;
 mod problem;
 
@@ -11,6 +13,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use args::{DownloadSpec, download_args, is_web_address, probe_args};
+pub(crate) use height::usual_height;
 pub use language::language_name;
 pub use media::{Entry, Media};
 pub use output::{Event, Progress, read_line};

@@ -26,6 +26,8 @@ pub enum Event {
         parts: Vec<Option<u64>>,
         /// It comes in many small pieces, each a file of its own until the end.
         in_pieces: bool,
+        /// The bytes of all of them, if the site has told every one without rounding.
+        exact: Option<u64>,
     },
     /// Whether it is on air, which is not known before of a video in a playlist.
     Live(bool),
@@ -188,6 +190,12 @@ pub(super) struct Size {
 }
 
 impl Size {
+    fn exact(self) -> Option<u64> {
+        self.filesize
+            .filter(|size| *size > 0.0)
+            .map(|size| size as u64)
+    }
+
     pub(super) fn bytes(self) -> Option<u64> {
         self.filesize
             .or(self.filesize_approx)
@@ -196,7 +204,11 @@ impl Size {
     }
 }
 
-fn formats((video, parts): (RawVideo, Vec<Size>)) -> Event {
+fn formats((video, mut parts): (RawVideo, Vec<Size>)) -> Event {
+    if parts.is_empty() {
+        parts.push(video.size);
+    }
+    let sum = |all: u64, one: Option<u64>| Some(all.saturating_add(one?));
     let protocol = video.protocol.unwrap_or_default();
     Event::Formats {
         id: shorten(video.id.unwrap_or_default()),
@@ -205,10 +217,7 @@ fn formats((video, parts): (RawVideo, Vec<Size>)) -> Event {
         in_pieces: ["m3u8", "dash_segments", "ism", "f4m"]
             .iter()
             .any(|kind| protocol.contains(kind)),
-        parts: if parts.is_empty() {
-            vec![video.size.bytes()]
-        } else {
-            parts.into_iter().map(Size::bytes).collect()
-        },
+        exact: parts.iter().map(|part| part.exact()).try_fold(0, sum),
+        parts: parts.into_iter().map(Size::bytes).collect(),
     }
 }

@@ -5,22 +5,24 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_COMMITMENT_LIMIT,
-    ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, NTSTATUS,
-    STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND,
+    ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, FILETIME,
+    NTSTATUS, STATUS_ACCESS_DENIED, STATUS_DLL_INIT_FAILED, STATUS_DLL_NOT_FOUND, SYSTEMTIME,
 };
+use windows::Win32::System::Time::FileTimeToSystemTime;
 use zip::ZipArchive;
 use zip::result::ZipError;
 
 use super::source::Release;
-use super::{Tool, Trouble};
+use super::{Busy, Tool, Trouble};
 use crate::net::{Net, NetError, file_reason};
-use crate::process::Child;
+use crate::process::{Child, Line};
 use crate::store::{is_held, while_held};
 
 /// An antivirus looks through all files of a program at its first start.
@@ -30,6 +32,8 @@ const RENAME: Duration = Duration::from_secs(15);
 
 /// Lies in each version and says which files belong to it, with their sizes.
 const FILES: &str = "files.json";
+/// Lies in a version whose name says nothing, and holds one for people.
+const SAID: &str = "version.txt";
 
 /// Names that begin with a dot are never versions.
 const DOWNLOADS: &str = ".download";
@@ -53,7 +57,7 @@ impl Place<'_> {
         &self,
         release: &Release,
         sha256: &str,
-        seen: impl FnMut(u64, Option<u64>),
+        mut tell: impl FnMut(Busy),
     ) -> Result<String, Trouble> {
         let name = format!("{}.zip", release.version);
         let downloads = self.folder.join(DOWNLOADS);
@@ -61,8 +65,10 @@ impl Place<'_> {
         let archive = downloads.join(&name);
         // It is there if an earlier installation got this far.
         if !archive.is_file() {
+            let seen = |done, total| tell(Busy::Fetching { done, total });
             release.fetch(self.net, &archive, seen, self.stop)?;
         }
+        tell(Busy::Unpacking);
         if sha256_of(&archive)? != sha256 {
             let _ = fs::remove_file(&archive);
             return Err(Trouble::Mismatch);
@@ -70,7 +76,12 @@ impl Place<'_> {
 
         let new = self.folder.join(NEW);
         let made = self.unpack(&archive, &new).and_then(|()| {
-            self.starts_at_last(&new)?;
+            tell(Busy::Installing);
+            let said = self.starts_at_last(&new)?;
+            if let Some(date) = said.as_deref().and_then(build_date) {
+                // Without it the day of the installation is told.
+                let _ = fs::write(new.join(SAID), date);
+            }
             let name = free_name(self.folder, &release.version);
             while_held(RENAME, || fs::rename(&new, self.folder.join(&name)))?;
             Ok(name)
@@ -134,7 +145,7 @@ impl Place<'_> {
 
     /// A version is given up for good only if it fails twice, some seconds apart, with all of its
     /// files there. A single failure can come from an antivirus or a computer short of memory.
-    fn starts_at_last(&self, folder: &Path) -> Result<(), Trouble> {
+    fn starts_at_last(&self, folder: &Path) -> Result<Option<String>, Trouble> {
         let try_once = || match self.starts(folder) {
             Err(Trouble::Bad(_)) if !is_whole(self.tool, folder) => {
                 let reason = "Windows or an antivirus removed a part of it";
@@ -153,20 +164,26 @@ impl Place<'_> {
         try_once()
     }
 
-    /// Starts each program once with its version switch.
-    pub fn starts(&self, folder: &Path) -> Result<(), Trouble> {
+    /// Starts each program once with its version switch. Returns the first line of the first one.
+    pub fn starts(&self, folder: &Path) -> Result<Option<String>, Trouble> {
+        let (send, lines) = mpsc::channel();
         for program in self.tool.programs() {
             let args: Vec<_> = self.tool.version_switch().iter().map(Into::into).collect();
-            let child =
-                Child::start(&folder.join(program), &args, None, |_| {}).map_err(|error| {
-                    if may_start_later(&error) {
-                        Trouble::Later(format!(
-                            "Windows or an antivirus blocked {program} ({error})"
-                        ))
-                    } else {
-                        Trouble::Bad(format!("{program} does not start ({error})"))
-                    }
-                })?;
+            let send = send.clone();
+            let hear = move |line| {
+                if let Line::Out(text) = line {
+                    let _ = send.send(text);
+                }
+            };
+            let child = Child::start(&folder.join(program), &args, &[], hear).map_err(|error| {
+                if may_start_later(&error) {
+                    Trouble::Later(format!(
+                        "Windows or an antivirus blocked {program} ({error})"
+                    ))
+                } else {
+                    Trouble::Bad(format!("{program} does not start ({error})"))
+                }
+            })?;
             let started = Instant::now();
             let code = loop {
                 if let Some(code) = child.wait(Duration::from_millis(200)) {
@@ -192,7 +209,7 @@ impl Place<'_> {
                 )));
             }
         }
-        Ok(())
+        Ok(lines.try_iter().next())
     }
 }
 
@@ -324,6 +341,46 @@ pub(super) fn version_of(folder: &str) -> &str {
         .map_or(folder, |(version, _)| version)
 }
 
+/// The version for people. ffmpeg is built anew each day, and its name here is only a checksum, so
+/// the day it was built is told, or else the day it was installed.
+pub(super) fn shown_version(tool: Tool, folder: &Path, name: &str) -> String {
+    if tool != Tool::Ffmpeg {
+        return version_of(name).into();
+    }
+    let said = fs::read_to_string(folder.join(SAID)).ok();
+    said.filter(|said| said.len() == 10)
+        .or_else(|| made(folder).and_then(day))
+        .unwrap_or_else(|| version_of(name).into())
+}
+
+/// "2026-12-27" from "ffmpeg version N-130994-gbce9601cf5-20261227 Copyright (c) ...".
+fn build_date(line: &str) -> Option<String> {
+    let version = line.strip_prefix("ffmpeg version ")?.split(' ').next()?;
+    let date = version.rsplit('-').next()?;
+    let is_date = date.len() == 8 && date.starts_with("20") && date.parse::<u32>().is_ok();
+    is_date.then(|| format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..]))
+}
+
+fn day(time: SystemTime) -> Option<String> {
+    let since = time.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    // Windows counts in steps of 100 nanoseconds from the year 1601.
+    let steps = (since.as_secs() + 11_644_473_600).checked_mul(10_000_000)?;
+    let time = FILETIME {
+        dwLowDateTime: steps as u32,
+        dwHighDateTime: (steps >> 32) as u32,
+    };
+    let mut date = SYSTEMTIME::default();
+    // SAFETY: both live through the call.
+    unsafe { FileTimeToSystemTime(&time, &mut date) }.ok()?;
+    let SYSTEMTIME {
+        wYear,
+        wMonth,
+        wDay,
+        ..
+    } = date;
+    Some(format!("{wYear:04}-{wMonth:02}-{wDay:02}"))
+}
+
 /// Nothing is ever written over a version, so a second copy gets a number.
 fn free_name(folder: &Path, version: &str) -> String {
     let numbered = (2..).map(|n: u32| format!("{version}~{n}"));
@@ -383,6 +440,15 @@ impl From<NetError> for Trouble {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_of_ffmpeg_is_named_by_its_day() {
+        let said = "ffmpeg version N-130994-gbce9601cf5-20261227 Copyright (c) 2000-2026";
+        assert_eq!(build_date(said).as_deref(), Some("2026-12-27"));
+        assert_eq!(build_date("ffmpeg version 8.1 Copyright (c)"), None);
+        let new_year = SystemTime::UNIX_EPOCH + Duration::from_secs(1_798_761_600);
+        assert_eq!(day(new_year).as_deref(), Some("2027-01-01"));
+    }
 
     #[test]
     fn what_windows_forbids_can_pass() {

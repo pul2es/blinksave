@@ -3,7 +3,7 @@
 
 mod spawn;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -47,12 +47,12 @@ pub struct Child {
 }
 
 impl Child {
-    /// `lines` is called from two threads, one for each pipe. `temp` is the folder for temporary
-    /// files; without one it is the user's.
+    /// `lines` is called from two threads, one for each pipe. `env` holds variables that the
+    /// program gets besides those of the app.
     pub fn start(
         exe: &Path,
         args: &[OsString],
-        temp: Option<&Path>,
+        env: &[(&str, &OsStr)],
         lines: impl Fn(Line) + Send + Sync + 'static,
     ) -> io::Result<Child> {
         if !exe.is_absolute() {
@@ -66,11 +66,8 @@ impl Child {
         let system = system_folder()?;
         // Windows looks for a bare name in both. yt-dlp asks for helpers such as rtmpdump, and would
         // find a program that lies there by chance or by intent.
-        let mut env = vec![("PATH", system.as_os_str())];
-        if let Some(temp) = temp {
-            // Python looks at `TMPDIR` first.
-            env.extend(["TMPDIR", "TEMP", "TMP"].map(|name| (name, temp.as_os_str())));
-        }
+        let mut env = env.to_vec();
+        env.push(("PATH", system.as_os_str()));
         let Spawned { process, out, err } = spawn(exe, args, &env, &system, raw(&job.0))?;
 
         // From here on an early return drops the job, which ends the process.

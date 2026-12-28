@@ -11,6 +11,8 @@ use crate::store::{self, Recovered};
 
 /// Bad versions that are remembered for each tool. A maker replaces one soon.
 const REMEMBERED: usize = 8;
+/// The year 2300. Only a damaged file says something later.
+const LATEST: Duration = Duration::from_secs(10_413_792_000);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -85,7 +87,8 @@ impl Version {
     }
 
     pub fn checked(&self) -> Option<SystemTime> {
-        let since = Duration::from_secs(self.checked);
+        // Windows cannot count to every number that a damaged file can hold.
+        let since = Duration::from_secs(self.checked).min(LATEST);
         (self.checked > 0).then(|| SystemTime::UNIX_EPOCH + since)
     }
 
