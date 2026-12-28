@@ -657,6 +657,8 @@ impl Shell {
                 look.bar.jump();
                 continue;
             };
+            let skips = self.main_act(job) == Some(Act::Skip);
+            look.skips = skips.then(|| look.skips.unwrap_or(now));
             look.begin_anew(job, prepares_anew(job, look.prepares, editing));
             if jumps {
                 look.bar.jump();
@@ -681,8 +683,9 @@ impl Shell {
                 missing,
                 no_tools,
                 editing,
-                // Without the setting it is only saved when it goes on.
-                prepares: look.anew && editing,
+                // Also without the setting: it holds as it was when the
+                // download was complete.
+                prepares: look.anew,
             };
             match &job.state {
                 State::Reading | State::Starting | State::Pausing | State::Running

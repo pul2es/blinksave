@@ -45,6 +45,8 @@ pub struct Look {
     pub prepares: bool,
     /// When it goes on, it is prepared from the beginning. The bar is empty.
     pub anew: bool,
+    /// Since when `Skip` stands there.
+    pub skips: Option<Instant>,
     /// A recording has no bar until it is prepared, and since when it has one.
     bare: bool,
     pub gets_bar: Option<Instant>,
@@ -67,6 +69,7 @@ impl Look {
             since: now,
             prepares: false,
             anew: false,
+            skips: None,
             bare: false,
             gets_bar: None,
             bar: Bar::default(),

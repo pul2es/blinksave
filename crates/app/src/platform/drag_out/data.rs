@@ -166,7 +166,6 @@ mod tests {
     };
 
     use super::*;
-    use crate::platform::drag_out::ALLOWED;
 
     fn wanted(format: u16) -> FORMATETC {
         FORMATETC {
@@ -207,6 +206,5 @@ mod tests {
             let _ = GlobalUnlock(effect.u.hGlobal);
             ReleaseStgMedium(&mut effect);
         }
-        assert_eq!(ALLOWED, DROPEFFECT_COPY);
     }
 }

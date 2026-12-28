@@ -105,7 +105,9 @@ impl Shell {
                     self.tick(job.id, cx);
                 }
                 (_, Some(job)) => {
-                    if let Some(act) = self.main_act(&job) {
+                    if let Some(act) = self.main_act(&job)
+                        && !self.comes_too_soon(job.id, act)
+                    {
                         self.act(job.id, act, cx);
                     }
                 }

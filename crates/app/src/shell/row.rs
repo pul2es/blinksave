@@ -360,11 +360,9 @@ impl Shell {
             .justify_center()
             .when_some(fold, |d, fold| {
                 d.aria_expanded(fold.on).on_click(cx.listener(
-                    move |this, e: &gpui::ClickEvent, _, cx| {
-                        // Not after it was dragged.
-                        if let gpui::ClickEvent::Mouse(click) = e
-                            && (click.up.position - click.down.position).magnitude() < 4.
-                        {
+                    move |this, e: &gpui::ClickEvent, window, cx| {
+                        let by_mouse = matches!(e, gpui::ClickEvent::Mouse(_));
+                        if by_mouse && !this.was_drag(e, window) {
                             this.fold(id, None, cx);
                         }
                     },

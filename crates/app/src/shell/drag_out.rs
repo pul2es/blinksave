@@ -8,7 +8,7 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use blinksave_engine::queue::JobId;
 use gpui::{
-    AssetSource as _, Context, DispatchPhase, IntoElement, MouseButton, MouseMoveEvent,
+    AssetSource as _, ClickEvent, Context, DispatchPhase, IntoElement, MouseButton, MouseMoveEvent,
     MouseUpEvent, Pixels, Point, RenderImage, Styled as _, Window, canvas, size,
 };
 
@@ -91,6 +91,17 @@ impl Shell {
         self.held.as_ref().is_some_and(out)
     }
 
+    /// Whether this click is none, as the pointer went far enough for a drag,
+    /// even if it came back.
+    pub(super) fn was_drag(&self, e: &ClickEvent, window: &Window) -> bool {
+        match e {
+            ClickEvent::Mouse(click) => {
+                self.dragged || is_drag(window, click.down.position, click.up.position)
+            }
+            _ => false,
+        }
+    }
+
     /// Belongs in the picture of a row, which the drag lifts from there. Only
     /// the row that is held has one.
     pub(super) fn held_spot(&self, row: From) -> Option<impl IntoElement + use<>> {
@@ -163,6 +174,7 @@ impl Shell {
             return;
         };
         stage.set(Stage::Leaves);
+        self.dragged = true;
         let (begun, spot, sheet) = (stage.clone(), held.spot.clone(), self.sheet_at.clone());
         let corner = px(files.corner);
         let what = DragOut {

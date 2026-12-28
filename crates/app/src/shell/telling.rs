@@ -19,7 +19,8 @@ const DONE: &str = "all-done";
 pub(super) struct Telling {
     taskbar: Taskbar,
     /// The rows that were under way since nothing was. One that is saved still counts, or the
-    /// progress would go back.
+    /// progress would go back. It does go back when the preparing of one begins, as the bar in its
+    /// row does.
     together: HashSet<JobId>,
 }
 
@@ -71,7 +72,8 @@ impl Shell {
                 _ if prepares_anew(job, was, self.editing()) => 0.,
                 _ => f64::from(progress(job)),
             };
-            known |= job.total.is_some();
+            // Of a recording only the preparing can be measured.
+            known |= job.total.is_some() || job.prepared.is_some();
             done += weight * part;
             all += weight;
         }

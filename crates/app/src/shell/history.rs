@@ -34,7 +34,7 @@ use super::{
 };
 use crate::{
     gliding::Glide,
-    platform::{Day, Local, is_drag, restore_file},
+    platform::{Day, Local, restore_file},
     zoom::{Layout, px},
 };
 
@@ -784,14 +784,8 @@ impl Shell {
                         }),
                     )
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                        // Not after it was dragged.
-                        if let ClickEvent::Mouse(click) = e
-                            && is_drag(window, click.down.position, click.up.position)
-                        {
-                            return;
-                        }
                         // The second click of two would open it once more.
-                        if e.click_count() == 1 {
+                        if e.click_count() == 1 && !this.was_drag(e, window) {
                             this.do_with_entry(id, Do::Open, window, cx);
                         }
                     }))

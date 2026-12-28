@@ -1,6 +1,6 @@
 //! What the buttons of the rows do.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use blinksave_engine::{
     api::{Command, HistoryCommand},
@@ -17,11 +17,17 @@ use super::{
     words::format_of,
 };
 
+/// So long `Skip` does nothing after it has appeared.
+const SKIP_WAITS: Duration = Duration::from_millis(700);
+
 impl Shell {
     /// A click on the main button. The second click of two must not do what
     /// the first one has put there: `Download` turns into `Pause`. To pause
     /// and to go on at once is meant.
     pub(super) fn clicked(&mut self, id: JobId, act: Act, e: &ClickEvent, cx: &mut Context<Self>) {
+        if self.comes_too_soon(id, act) {
+            return;
+        }
         let turns = |act| matches!(act, Act::Pause | Act::Resume);
         let before = self.downloads.clicked.replace((id, act));
         let meant = before.is_some_and(|(old, before)| old == id && turns(before) && turns(act));
@@ -33,6 +39,13 @@ impl Shell {
         if e.click_count() == 1 || meant {
             self.act(id, act, cx);
         }
+    }
+
+    /// `Skip` takes the place of `Pause` by itself, and nothing brings back
+    /// what it ends. Who acts right then has meant the other.
+    pub(super) fn comes_too_soon(&self, id: JobId, act: Act) -> bool {
+        let since = self.downloads.looks.get(&id).and_then(|look| look.skips);
+        act == Act::Skip && since.is_none_or(|since| since.elapsed() < SKIP_WAITS)
     }
 
     /// A click on the x. After a double click the next row is under the mouse.

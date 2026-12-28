@@ -122,6 +122,8 @@ pub struct Shell {
     pictures: Pictures,
     /// Files that the mouse has taken, to drag them into another program.
     held: Option<Held>,
+    /// The last press has become a drag, so it is no click any more.
+    dragged: bool,
 
     menu: Fading<OpenMenu>,
     menu_shut: menu::Shut,
@@ -231,6 +233,7 @@ impl Shell {
             downloads: Downloads::new(cx.focus_handle()),
             pictures: Pictures::new(cx),
             held: None,
+            dragged: false,
             menu: Fading::default(),
             menu_shut: None,
             menu_at: Spot::default(),
@@ -582,6 +585,7 @@ impl Render for Shell {
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 // Only the press that closes a menu sets it, right after this.
                 this.menu_shut = None;
+                this.dragged = false;
                 if std::mem::take(&mut this.ringed) {
                     cx.notify();
                 }

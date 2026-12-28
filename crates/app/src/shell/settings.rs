@@ -326,8 +326,8 @@ impl Shell {
             self.setting(
                 Row::new(
                     "Prepare for editing",
-                    "Videos open in DaVinci Resolve and After Effects, with simple names like \
-                     My\u{2011}video.mp4. Some take longer to\u{a0}save.",
+                    "Saves videos as H.264 MP4 for DaVinci Resolve and After Effects, with simple \
+                     names like My\u{2011}video.mp4. Takes longer, and files can be larger.",
                 ),
                 prepare,
                 window,
