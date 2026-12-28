@@ -45,7 +45,7 @@ impl Shell {
                 "Ctrl O",
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                cx.open_with_system(&this.settings.folder);
+                this.open_folder(this.settings.folder.clone(), cx);
             }));
         let history = (!self.history.is_empty()).then(|| {
             self.thing_to_do("to-history", "clock-counter-clockwise", "History", "Ctrl 2")

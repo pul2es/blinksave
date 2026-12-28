@@ -61,7 +61,7 @@ impl Shell {
                     return;
                 };
                 if self.is_playlist(id) {
-                    cx.open_with_system(&file.path);
+                    self.open_folder(file.path.clone(), cx);
                 } else {
                     self.show_in_folder(file.path.clone(), cx);
                 }

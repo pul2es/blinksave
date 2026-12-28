@@ -5,11 +5,15 @@ use std::path::PathBuf;
 use gpui::Context;
 
 use super::Shell;
-use crate::platform::{Outcome, open_file, show_in_folder};
+use crate::platform::{Outcome, open_file, open_folder, show_in_folder};
 
 impl Shell {
     pub fn open_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.tell_failure(open_file(path), "Couldn't open the file", cx);
+    }
+
+    pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.tell_failure(open_folder(path), "Couldn't open the folder", cx);
     }
 
     /// Opens its folder with the file selected.

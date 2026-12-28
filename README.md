@@ -8,7 +8,7 @@ It uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org)
 
 ## Build
 
-Windows 10 or 11, 64-bit, and Rust 1.95 or newer:
+Windows 10 or 11, 64-bit, Rust 1.95 or newer, and the [Visual C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK:
 
 ```
 cargo run --release -p blinksave

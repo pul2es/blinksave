@@ -99,7 +99,7 @@ impl Shell {
         .on_action(cx.listener(|this, _: &NextTab, window, cx| this.step_tab(1, window, cx)))
         .on_action(cx.listener(|this, _: &PreviousTab, window, cx| this.step_tab(2, window, cx)))
         .on_action(cx.listener(|this, _: &OpenFolder, _, cx| {
-            cx.open_with_system(&this.settings.folder);
+            this.open_folder(this.settings.folder.clone(), cx);
         }))
         .on_action(cx.listener(|this, _: &Paste, window, cx| this.paste_asked(window, cx)))
         .on_action(cx.listener(|this, _: &Undo, window, cx| {
