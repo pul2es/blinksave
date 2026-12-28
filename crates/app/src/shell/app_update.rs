@@ -152,10 +152,7 @@ impl Shell {
                 let row = row(SharedString::default()).problem(problem.clone());
                 (row, check(false))
             }
-            None => (
-                row("Not checked yet".into()),
-                check(false),
-            ),
+            None => (row("Not checked yet".into()), check(false)),
         };
         tabular(self.setting(row, control, window, cx))
     }

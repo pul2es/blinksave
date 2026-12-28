@@ -61,11 +61,20 @@ pub(super) struct HistoryPage {
     mouse: bool,
     /// The row that was lit in the last frame.
     lit: Cell<Option<u64>>,
+    /// The list has the keyboard, but the mouse has left it and no row shows.
+    hidden: Cell<bool>,
     looking: Looking,
     /// Their files are on the way to the Recycle Bin.
-    deleting: Vec<u64>,
+    deleting: Vec<Deleting>,
     _clock: Task<()>,
     _answers: Task<()>,
+}
+
+/// What the message at the end needs. The entry may be gone by then.
+struct Deleting {
+    id: u64,
+    title: String,
+    file: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +129,7 @@ impl HistoryPage {
             picked: None,
             mouse: false,
             lit: Cell::default(),
+            hidden: Cell::default(),
             looking,
             deleting: Vec::new(),
             _clock: clock,
@@ -178,7 +188,6 @@ impl Shell {
         let page = &mut self.history_page;
         let ids: std::collections::HashSet<_> = self.history.iter().map(|e| e.id).collect();
         page.looking.keep(|id| ids.contains(&id));
-        page.deleting.retain(|id| ids.contains(id));
         page.today = Local::now().day;
         let search = self.search.read(cx).value();
         let lines = Lines::new(&self.history, &page.index, &search, page.today);
@@ -260,9 +269,13 @@ impl Shell {
                 self.show_toast(text, Some(undo), cx);
             }
             Do::Delete => {
-                if !self.history_page.deleting.contains(&id) {
+                let deleting = &self.history_page.deleting;
+                if !deleting.iter().any(|other| other.id == id) {
+                    let title = quoted(&entry.title);
                     self.leave_row(id, window, cx);
-                    self.history_page.deleting.push(id);
+                    self.history_page
+                        .deleting
+                        .push(Deleting { id, title, file });
                     tell(self, HistoryCommand::DeleteFile(id));
                 }
             }
@@ -285,9 +298,11 @@ impl Shell {
     }
 
     pub(super) fn file_deleted(&mut self, id: u64, outcome: Deleted, cx: &mut Context<Self>) {
-        self.history_page.deleting.retain(|other| *other != id);
-        let Some(entry) = self.entry(id) else { return };
-        let (file, title) = (entry.file.path.clone(), quoted(&entry.title));
+        let deleting = &mut self.history_page.deleting;
+        let Some(ix) = deleting.iter().position(|other| other.id == id) else {
+            return;
+        };
+        let Deleting { title, file, .. } = deleting.remove(ix);
         let (text, undo) = match outcome {
             Deleted::InBin => {
                 let undo = Action::undo(move |this, _, cx| this.undo_delete(id, file.clone(), cx));
@@ -299,21 +314,33 @@ impl Shell {
                 return;
             }
         };
-        self.send(Command::History(HistoryCommand::Remove(id)));
+        if self.entry(id).is_some() {
+            self.send(Command::History(HistoryCommand::Remove(id)));
+        }
         self.show_toast(text, undo, cx);
     }
 
     fn undo_delete(&mut self, id: u64, file: PathBuf, cx: &mut Context<Self>) {
-        let back = restore_file(file);
+        let back = restore_file(file.clone());
         cx.spawn(async move |this, cx| {
             let back = back.recv().await;
             let _ = this.update(cx, |this, cx| {
                 // The entry comes back in any case. Without its file it offers
                 // to download it again.
                 this.send(Command::History(HistoryCommand::UndoRemove(id)));
-                if let Ok(Err(reason)) = back {
-                    let text = format!("Couldn't bring the file back: {reason}");
-                    this.show_toast(text, None, cx);
+                match back {
+                    Ok(Err(reason)) => {
+                        let text = format!("Couldn't bring the file back: {reason}");
+                        this.show_toast(text, None, cx);
+                    }
+                    Ok(Ok(place)) if place != file => {
+                        let show = Action::new("Show in folder", move |this, _, cx| {
+                            this.show_in_folder(place.clone(), cx);
+                        });
+                        let text = "The file is back under another name";
+                        this.show_toast(text, Some(show), cx);
+                    }
+                    _ => {}
                 }
             });
         })
@@ -355,9 +382,9 @@ impl Shell {
         let many = (((view.end - view.start) / ROW) as isize - 1).max(1);
         // On a button of the row, these keys are for the button.
         let on_row = page.focus.is_focused(window);
-        // The mouse has left the list, so no row shows: these keys only bring
-        // the picked one back.
-        let shows = page.lit.get() == Some(picked);
+        // These keys only bring a hidden row back. It was drawn again for the
+        // key itself, before the user could see it.
+        let shows = !page.hidden.replace(false);
         let next = match e.keystroke.key.as_str() {
             "enter" | "delete" if on_row && !shows => Some(picked),
             "down" => lines.step(picked, 1),
@@ -517,6 +544,9 @@ impl Shell {
         let page = &self.history_page;
         let lit = self.lit_row(window, cx);
         page.lit.set(lit);
+        if !window.last_input_was_keyboard() {
+            page.hidden.set(lit.is_none());
+        }
         let view = page.view(window);
         let more = if page.moving.is_some() { FARTHEST } else { 0. };
         let mut drawn = Vec::new();
@@ -686,7 +716,8 @@ impl Shell {
         let p = &self.palette;
         let id = entry.id;
         let page = &self.history_page;
-        let missing = page.looking.is_missing(id) && !page.deleting.contains(&id);
+        let missing =
+            page.looking.is_missing(id) && !page.deleting.iter().any(|other| other.id == id);
         let ringed = lit
             && page.picked == Some(id)
             && page.focus.is_focused(window)

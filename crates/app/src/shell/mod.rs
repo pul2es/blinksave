@@ -295,6 +295,11 @@ impl Shell {
                 None,
                 cx,
             ),
+            Note::NotWritten => self.show_toast(
+                "Couldn't save the list and the settings: the disk may be full",
+                None,
+                cx,
+            ),
             // Nothing in the window answers these yet.
             Note::AlreadyThere(_) | Note::NotALink | Note::AllDone(_) => {}
         }
@@ -316,12 +321,7 @@ impl Shell {
 
     /// The file could not be read at the start, but now it could. What the window
     /// has shown until now were the usual settings.
-    fn take_settings(
-        &mut self,
-        settings: Settings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn take_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let other_tab = settings.tab != self.settings.tab;
         self.close_menu(window, cx);
         self.settings = settings;

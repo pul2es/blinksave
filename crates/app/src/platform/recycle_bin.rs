@@ -37,8 +37,9 @@ const DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
 };
 
 /// Puts the file that was deleted last from `path` back there. It never
-/// replaces a file that has come there in the meantime.
-pub fn restore_file(path: PathBuf) -> Outcome {
+/// replaces a file that has come there in the meantime: then the old one stays
+/// beside it under another name. Gives the place where it is now.
+pub fn restore_file(path: PathBuf) -> Outcome<PathBuf> {
     with_shell("restore file", move || {
         if path.exists() {
             return Err("another file has its name now".into());
@@ -52,19 +53,10 @@ pub fn restore_file(path: PathBuf) -> Outcome {
         if !parked.exists() {
             return Err("Windows did not put it back".into());
         }
-        match rename_held(&parked, &path) {
-            Ok(()) => Ok(()),
-            // It stays beside the other one, under a name that tells its own.
-            Err(error) => Err(format!(
-                "{}. It is in the folder as {}",
-                if is_taken(&error) {
-                    "another file has its name now".into()
-                } else {
-                    reason(error)
-                },
-                parked.file_name().unwrap_or_default().display()
-            )),
-        }
+        Ok(match rename_held(&parked, &path) {
+            Ok(()) => path,
+            Err(_) => parked,
+        })
     })
 }
 
