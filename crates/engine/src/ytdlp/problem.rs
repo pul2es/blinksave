@@ -45,11 +45,14 @@ pub(crate) enum Barrier {
     Host,
     /// The server has answered, with an error of its own.
     Server,
+    /// It has sent less than it had announced.
+    Short,
     Certificate,
 }
 
 const BARRIERS: &[(Barrier, &[&str])] = &[
     (Barrier::Server, &["http error 5"]),
+    (Barrier::Short, &["more expected", "content too short"]),
     (
         Barrier::Certificate,
         &["certificate_verify_failed", "[ssl:"],

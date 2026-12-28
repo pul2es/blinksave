@@ -14,8 +14,9 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
+use super::whole::{Bad, inspect};
 use crate::queue::SavedFile;
-use crate::store::{clear_way, write_atomic};
+use crate::store::{HELD, clear_way, while_held, write_atomic};
 use crate::ytdlp::{Choice, Container};
 
 /// Every file of yt-dlp begins like this, see `download_args`.
@@ -25,7 +26,7 @@ pub(super) const KEPT: &str = "kept.mkv";
 /// For the temporary files of the programs. yt-dlp puts a copy of all cookies there.
 const TEMP: &str = "tmp";
 /// Between the name of a file and the number of its piece.
-const PIECE: &str = ".part-Frag";
+pub(super) const PIECE: &str = ".part-Frag";
 const FINISHED: &str = "finished.json";
 
 /// Endings of files that stand beside the media and are not media.
@@ -125,6 +126,17 @@ pub(super) fn prepare(dir: &Path, fresh: bool) -> io::Result<()> {
 /// to what is joined already, but a run that was cut off can have left a piece in it twice or by
 /// half. Anything else goes on where it was.
 pub(super) fn drop_joined(dir: &Path) -> io::Result<()> {
+    // The app may have been killed before it looked at them.
+    let joined: BTreeSet<String> = files(dir)
+        .iter()
+        .filter_map(|(name, _)| Some(name[..name.find(PIECE)?].to_owned()))
+        .filter(|media| dir.join(media).exists())
+        .collect();
+    for media in joined {
+        if let Some(bad) = inspect(dir, &media, &mut BTreeMap::new()) {
+            drop_bad(&bad)?;
+        }
+    }
     drop_pieces(dir);
     let files = files(dir);
     let media = |name: &str| {
@@ -142,6 +154,16 @@ pub(super) fn drop_joined(dir: &Path) -> io::Result<()> {
         let is_half = name.contains(PIECE) && name.ends_with(".part");
         if is_joined || is_half {
             fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn drop_bad(bad: &Bad) -> io::Result<()> {
+    for file in &bad.files {
+        match while_held(HELD, || fs::remove_file(file)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
     }
     Ok(())
@@ -209,7 +231,7 @@ pub(super) fn subtitles(dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// The bytes of all files in it.
-pub(super) fn bytes(dir: &Path) -> u64 {
+pub(crate) fn bytes(dir: &Path) -> u64 {
     files(dir).iter().filter_map(|(_, path)| size(path)).sum()
 }
 
@@ -256,7 +278,7 @@ pub(super) fn is_elsewhere(one: &Path, other: &Path) -> bool {
         .is_some_and(|(one, other)| one != other)
 }
 
-fn files(dir: &Path) -> Vec<(String, PathBuf)> {
+pub(super) fn files(dir: &Path) -> Vec<(String, PathBuf)> {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
     entries
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))

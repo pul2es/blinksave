@@ -170,6 +170,8 @@ struct Attempt {
     urgent: bool,
     offline: usize,
     stuck: u32,
+    /// How many bytes were there when the server last sent too few, and how often it were as many.
+    short: (u64, u32),
     /// When the name of its site was not known last.
     no_host: Option<Instant>,
     /// The whole playlist is wanted. This and the next stay through a retry.

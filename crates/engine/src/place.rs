@@ -38,11 +38,11 @@ const PIECE: usize = 1024 * 1024;
 
 pub(crate) const NOT_MEDIA: &str = "the site gave a file that is neither video nor sound";
 /// Endings of video and sound, and of subtitles.
-const MEDIA: [&str; 40] = [
-    "3g2", "3gp", "aac", "ac3", "aif", "aiff", "alac", "avi", "divx", "eac3", "f4a", "f4v", "flac",
-    "flv", "m2ts", "m4a", "m4b", "m4v", "mk3d", "mka", "mkv", "mov", "mp2", "mp3", "mp4", "mpeg",
-    "mpg", "mts", "oga", "ogg", "ogv", "opus", "spx", "srt", "ts", "wav", "weba", "webm", "wma",
-    "wmv",
+const MEDIA: [&str; 47] = [
+    "3g2", "3gp", "aac", "ac3", "aif", "aiff", "alac", "ape", "asf", "avi", "divx", "dts", "eac3",
+    "f4a", "f4v", "flac", "flv", "m2ts", "m4a", "m4b", "m4r", "m4v", "mk3d", "mka", "mkv", "mov",
+    "mp1", "mp2", "mp3", "mp4", "mpeg", "mpg", "mts", "mxf", "oga", "ogg", "ogv", "opus", "spx",
+    "srt", "ts", "vob", "wav", "weba", "webm", "wma", "wmv",
 ];
 
 /// Whether a file with this name plays, and does nothing else when it is opened. The site chooses
