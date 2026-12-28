@@ -23,7 +23,7 @@ const WORDS_STAY: Duration = Duration::from_millis(500);
 /// What is over sooner is not told at all.
 pub const TOLD_AFTER: Duration = Duration::from_millis(300);
 /// So long after its start a download may still learn how much is to come.
-const LEARNS: Duration = Duration::from_secs(1);
+pub const LEARNS: Duration = Duration::from_secs(1);
 /// The speed is that of about so many seconds.
 const SPEED_OVER: f64 = 3.;
 

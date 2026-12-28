@@ -21,6 +21,7 @@ use super::{
     carry::OPEN_HAND,
     controls::{Ticked, checkbox, none_button, ring, row_button, small_button},
     line::{Line, begun, title},
+    look::LEARNS,
     look::Look,
     parts::{cut_line, cut_title, icon, small_line, tabular, tip},
     pickers::in_row,
@@ -783,9 +784,14 @@ impl Shell {
         };
         let over = tools.failed() || tools.ready().is_some();
         let bar = (!over).then(|| {
-            let since = tools.since.filter(|_| !tools.measured());
-            let fill = match since {
-                Some(since) => self.crosses(since, now, window, cx),
+            // The sizes mostly come at once, and then nothing has to cross before.
+            let told = tools.since.filter(|_| !tools.measured());
+            let fill = match told.map(|since| since + LEARNS) {
+                Some(from) if now < from => {
+                    self.downloads.calm.draw_at(from, window, cx);
+                    Fill::Nothing
+                }
+                Some(from) => self.crosses(from, now, window, cx),
                 None => Fill::Part(tools.bar.shown()),
             };
             div().mt(px(11.)).child(bar(name.into(), fill, 0., p))
