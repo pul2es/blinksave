@@ -24,7 +24,7 @@ use super::{
     carry::{Hold, Landing},
     first_start::FirstStart,
     lead::Lead,
-    line::{Around, line, video_line},
+    line::{Around, came_whole, line, video_line},
     look::{Look, TOLD_AFTER},
     parts::{Way, bar_beside},
     places::{Fold, Key, Leaving, Places, Row, Slot, part, stack},
@@ -646,7 +646,7 @@ impl Shell {
         self.downloads.calm.begin();
         let calm = self.downloads.calm.clone();
         let seen = self.downloads.in_sight();
-        let no_tools = self.no_tools();
+        let (no_tools, editing) = (self.no_tools(), self.editing());
         let mut looks = std::mem::take(&mut self.downloads.looks);
         let mut wake: Option<Duration> = None;
         let mut sooner = |after: Duration| {
@@ -672,11 +672,15 @@ impl Shell {
                 speed: look.speed(),
                 tiny,
                 slim,
+                tight: tiny && !slim && self.width < 400. || self.width < 315.,
+                narrow: self.width < 640.,
                 hidden: self.hidden_choices(job, window),
                 slow: look.slow(now),
                 settled: look.settled(now),
                 missing,
                 no_tools,
+                editing,
+                prepares: look.prepares || editing && came_whole(job),
             };
             match &job.state {
                 State::Reading | State::Starting | State::Pausing | State::Running

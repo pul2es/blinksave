@@ -12,7 +12,7 @@ use blinksave_engine::{
     app_update::{AppUpdate, AppUpdateState},
     history::HistoryEntry,
     paths::Paths,
-    queue::{Job, JobId, Refused, SavedFile, State, Step},
+    queue::{Job, JobId, Refused, SavedFile, State, Step, Unprepared},
     settings::Settings,
     tools::{Busy, Tool, ToolStatus},
     ytdlp::{Choice, Container, Entry, Kind, Media, Problem, SignIn, SubChoice},
@@ -33,6 +33,16 @@ pub const SCENES: &[(&str, &str)] = &[
     ("playlist", "one to choose from and one that runs"),
     ("playlist-failed", "one of which some videos failed"),
     ("playlist-500", "one with 500 videos"),
+    ("prepare", "each state of preparing for editing"),
+    (
+        "prepare-moves",
+        "two that are prepared, one after its download",
+    ),
+    (
+        "prepare-playlist",
+        "playlists that are prepared for editing",
+    ),
+    ("wav", "sound for editing, also of recordings"),
     ("titles", "long and foreign titles"),
     ("first", "the tools arrive for the first time"),
     ("tools-failed", "the tools could not be fetched"),
@@ -147,6 +157,18 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
         "playlist-500" => {
             playlist(world, "Every open movie there is", 500, |_| State::Ready);
         }
+        "prepare" => prepare(world),
+        "prepare-moves" => {
+            for (ix, state, done) in [
+                (1, State::Running, 525),
+                (2, State::Finishing(Step::Preparing), FILMS[2].3),
+            ] {
+                let id = film(world, ix, state, done);
+                release(world, id);
+            }
+        }
+        "prepare-playlist" => prepare_playlists(world),
+        "wav" => wav(world),
         "titles" => titles(world),
         "firefox-many" => world.firefox = firefox(3),
         "firefox-missing" => world.firefox = FirefoxStatus::Missing,
@@ -224,6 +246,7 @@ fn media(ix: usize, title: &str, page: String) -> Media {
             (360, size(0.18)),
         ],
         other_endings: vec![(2160, "mkv".into()), (1440, "mkv".into())],
+        sizes_for_editing: vec![(2160, size(3.6))],
         subs: vec![
             subtitle("en", false),
             subtitle("de", false),
@@ -287,6 +310,11 @@ fn file(title: &str, mb: u64) -> SavedFile {
     }
 }
 
+/// Where the made files are.
+pub fn made_folder() -> PathBuf {
+    Paths::from_env().local.join("saved files")
+}
+
 /// An empty file, so that a saved row finds what it saved.
 pub fn made_file(title: &str, container: Container) -> PathBuf {
     let end = match container {
@@ -299,7 +327,7 @@ pub fn made_file(title: &str, container: Container) -> PathBuf {
         _ => "mp4",
     };
     let name = title.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "");
-    let folder = Paths::from_env().local.join("saved files");
+    let folder = made_folder();
     let path = folder.join(format!("{name}.{end}"));
     // Without it the row says that the file is gone, which is no matter.
     let _ = fs::create_dir_all(folder);
@@ -412,6 +440,115 @@ fn titles(world: &mut World) {
             }
         });
     }
+}
+
+// ---- Preparing for editing ----
+
+/// A row that is prepared, `share` of it.
+fn preparing(world: &mut World, ix: usize, share: Option<f64>) -> JobId {
+    let state = State::Finishing(Step::Preparing);
+    let id = film(world, ix, state, FILMS[ix].3);
+    change(world, id, |job| prepared(job, share));
+    id
+}
+
+fn prepared(job: &mut Job, share: Option<f64>) {
+    job.prepared = share;
+    job.left = share.map(|share| Duration::from_secs_f64(210. * (1. - share)));
+}
+
+fn unprepared(title: &str, container: Container, mb: u64, why: Unprepared) -> State {
+    State::Saved(SavedFile {
+        path: made_file(title, container),
+        unprepared: Some(why),
+        ..file(title, mb)
+    })
+}
+
+fn no_room() -> Unprepared {
+    Unprepared::Failed("the disk is full".into())
+}
+
+fn prepare(world: &mut World) {
+    film(world, 1, State::Running, 227);
+    preparing(world, 3, None);
+    preparing(world, 2, Some(0.43));
+    film(world, 0, State::Paused, FILMS[0].3);
+    saved(world, 4, false);
+    let skipped = unprepared("Sprite Fright", Container::Webm, 1900, Unprepared::Skipped);
+    let skipped = film(world, 10, skipped, FILMS[10].3);
+    change(world, skipped, |job| job.choice.height = Some(2160));
+    let failed = unprepared("Coffee Run", Container::Mkv, FILMS[9].3, no_room());
+    film(world, 9, failed, FILMS[9].3);
+}
+
+fn prepare_playlists(world: &mut World) {
+    let done = |ix: usize| State::Saved(file(FILMS[ix].0, FILMS[ix].3));
+    let not = |ix: usize, why| unprepared(FILMS[ix].0, Container::Mkv, FILMS[ix].3, why);
+    let last = playlist(world, "Open movies", 6, |ix| match ix {
+        1 => not(ix, Unprepared::Skipped),
+        2 => not(ix, no_room()),
+        5 => State::Finishing(Step::Preparing),
+        _ => done(ix),
+    });
+    let first = playlist(world, "Open movie shorts", 6, |ix| match ix {
+        0 => done(ix),
+        1 => State::Finishing(Step::Preparing),
+        2 => State::Running,
+        _ => State::Waiting,
+    });
+    playlist(world, "Films with animals", 4, |ix| match ix {
+        2 => not(ix, no_room()),
+        _ => done(ix),
+    });
+    playlist(world, "Films without words", 3, |ix| {
+        not(ix, Unprepared::Skipped)
+    });
+    for row in &mut world.rows {
+        let job = &mut row.job;
+        if job.group != Some(last) && job.group != Some(first) {
+            continue;
+        }
+        match job.state {
+            State::Finishing(_) => {
+                job.done = job.total.unwrap_or(0);
+                prepared(job, Some(0.43));
+            }
+            State::Running => job.done = job.total.unwrap_or(0) / 3,
+            _ => {}
+        }
+    }
+}
+
+fn wav(world: &mut World) {
+    let sound = |world: &mut World, id, container, live| {
+        change(world, id, |job| {
+            job.choice.kind = Kind::Audio;
+            job.choice.container = container;
+            if let Some(media) = job.media.as_mut().filter(|_| live) {
+                media.title = "Open Movie Night".into();
+                (media.live, media.seconds) = (true, None);
+            }
+        });
+    };
+    for (ix, container) in [Container::Wav, Container::Opus].into_iter().enumerate() {
+        let id = film(world, ix, State::Ready, 0);
+        sound(world, id, container, false);
+    }
+    let own = film(world, 2, State::Finishing(Step::Converting), 11);
+    sound(world, own, Container::Wav, false);
+    let live = film(world, 3, State::Finishing(Step::Converting), 84);
+    sound(world, live, Container::Wav, true);
+    let live = preparing(world, 5, Some(0.43));
+    change(world, live, |job| {
+        if let Some(media) = &mut job.media {
+            media.title = "Open Movie Night, the second part".into();
+            (media.live, media.seconds) = (true, None);
+        }
+    });
+    let left = unprepared("Open Movie Night", Container::Mkv, 212, no_room());
+    let left = film(world, 6, left, 212);
+    sound(world, left, Container::Wav, true);
 }
 
 // ---- Playlists ----

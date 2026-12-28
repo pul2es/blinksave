@@ -31,6 +31,9 @@ pub struct Media {
     /// Those of `heights` that do not come as MP4 when MP4 is chosen, with the ending they get, such
     /// as (2160, "mkv").
     pub other_endings: Vec<(u32, String)>,
+    /// Those of `heights` that have another size when files are prepared for editing, because then
+    /// a picture in SDR is taken first.
+    pub sizes_for_editing: Vec<(u32, Option<u64>)>,
     /// What is spoken in it, if the site tells. Such as "en", see `language_name`.
     pub language: Option<String>,
     pub subs: Vec<SubChoice>,
@@ -149,6 +152,9 @@ struct RawFormat {
     width: Option<f64>,
     #[serde(default, deserialize_with = "loose")]
     height: Option<f64>,
+    /// Such as "SDR" or "HDR10".
+    #[serde(default, deserialize_with = "loose")]
+    dynamic_range: Option<String>,
     #[serde(default, deserialize_with = "loose")]
     language: Option<String>,
     /// 10 for the sound the video was made with, less for others.
@@ -172,6 +178,16 @@ impl From<RawFormat> for Stream {
             None | Some("") => Codec::Unknown,
             Some(name) => Codec::Named(name.to_ascii_lowercase()),
         };
+        // What the site does not tell is SDR for yt-dlp too.
+        let hdr = match raw.dynamic_range.as_deref() {
+            None | Some("SDR") => 0,
+            Some("HLG") => 2,
+            Some("HDR10") => 3,
+            Some("HDR10+") => 4,
+            Some("HDR12") => 5,
+            Some("DV") => 6,
+            Some(_) => 1,
+        };
         let side = |side: Option<f64>| side.filter(|side| *side >= 1.0).map(|side| side as u32);
         Stream {
             vcodec: codec(raw.vcodec),
@@ -182,6 +198,7 @@ impl From<RawFormat> for Stream {
             width: side(raw.width),
             height: side(raw.height),
             preference: raw.preference.map_or(-1, |preference| preference as i64),
+            hdr,
             bytes: raw.size.bytes(),
         }
     }
@@ -198,7 +215,13 @@ impl From<Raw> for Media {
             .filter(|format| format.has_drm != Some(Value::Bool(true)))
             .map(Stream::from)
             .collect();
-        let offers = offers(&streams);
+        let usual = offers(&streams, false);
+        let heights: Vec<_> = usual.iter().map(|o| (o.height, o.bytes)).collect();
+        let sizes_for_editing = offers(&streams, true)
+            .into_iter()
+            .map(|offer| (offer.height, offer.bytes))
+            .filter(|size| !heights.contains(size))
+            .collect();
         let mut found = Vec::new();
         collect(
             raw.entries.unwrap_or_default(),
@@ -217,8 +240,9 @@ impl From<Raw> for Media {
             seconds: seconds(raw.duration),
             live: raw.is_live == Some(true),
             thumbnail: picture(raw.thumbnail, raw.thumbnails),
-            heights: offers.iter().map(|o| (o.height, o.bytes)).collect(),
-            other_endings: offers
+            heights,
+            sizes_for_editing,
+            other_endings: usual
                 .into_iter()
                 .filter(|offer| offer.ending != "mp4" && !offer.ending.is_empty())
                 .map(|offer| (offer.height, shorten(offer.ending)))

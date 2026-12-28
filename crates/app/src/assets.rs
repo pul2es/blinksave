@@ -15,7 +15,7 @@ macro_rules! icons {
 
 /// Phosphor icons.
 const ICONS: &[(&str, &[u8])] = icons![
-    "arrow-clockwise" "caret-down" "check" "clipboard-text" "clock-counter-clockwise" "copy" "dots-three" "download-simple" "film-strip" "folder-open" "gear-six" "link" "magnifying-glass" "minus" "music-note" "pause" "play" "plus" "square" "stop" "trash" "x"
+    "arrow-clockwise" "caret-down" "check" "clipboard-text" "clock-counter-clockwise" "copy" "dots-three" "download-simple" "film-strip" "folder-open" "gear-six" "link" "magnifying-glass" "minus" "music-note" "pause" "play" "plus" "skip-forward" "square" "stop" "trash" "x"
 ];
 
 const FONTS: [&[u8]; 2] = [

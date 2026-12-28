@@ -44,15 +44,21 @@ fn items(shell: &Shell, id: JobId) -> Vec<Item<Do>> {
         let main = shell
             .main_act(job)
             .filter(|_| job.group.is_none() || job.state != State::Ready);
-        let main = main.map(|act| {
-            Entry::new(Do::Act(act), act.label())
+        // `Skip` has taken its button.
+        let pause = main.filter(|act| *act == Act::Skip);
+        let pause = pause.and_then(|_| shell.turning_act(job));
+        let acts = pause.into_iter().chain(main).map(|act| {
+            Entry::new(Do::Act(act), act.spoken())
                 .icon(act.icon())
                 .item()
         });
-        return main.into_iter().chain([remove.item()]).collect();
+        return acts.chain([remove.item()]).collect();
     }
     let choose = |item: Item<Pick>| item.map(Do::Choose);
-    let mut items: Vec<_> = whole(job).into_iter().map(choose).collect();
+    let mut items: Vec<_> = whole(job, shell.editing())
+        .into_iter()
+        .map(choose)
+        .collect();
     items.push(Item::Heading("More"));
     if job.media.as_ref().is_some_and(|media| media.in_playlist) {
         let whole = Entry::new(Do::WholePlaylist, "Whole playlist").icon("download-simple");

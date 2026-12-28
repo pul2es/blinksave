@@ -18,6 +18,8 @@ pub(super) struct Stream {
     pub height: Option<u32>,
     /// yt-dlp takes a higher one before all else.
     pub preference: i64,
+    /// How far its colours are from SDR, by yt-dlp's order. 0 is SDR.
+    pub hdr: u8,
     pub bytes: Option<u64>,
 }
 
@@ -37,15 +39,16 @@ pub(super) struct Offer {
     pub bytes: Option<u64>,
 }
 
-/// One for each height, the largest first.
-pub(super) fn offers(streams: &[Stream]) -> Vec<Offer> {
+/// One for each height, the largest first. `for_editing`: a picture in SDR comes first, see
+/// `args::resolution`.
+pub(super) fn offers(streams: &[Stream], for_editing: bool) -> Vec<Offer> {
     let streams: Vec<&Stream> = streams
         .iter()
         .filter(|stream| !stream.protocol.starts_with("rtmp"))
         .collect();
     let heights: BTreeSet<u32> = streams.iter().filter_map(|s| s.usual_height()).collect();
     let offer = |height| {
-        let (film, sound) = choose(&streams, height)?;
+        let (film, sound) = choose(&streams, height, for_editing)?;
         Some(Offer {
             height,
             ending: sound.map_or(film.ext.clone(), |sound| joined(film, sound).into()),
@@ -61,11 +64,15 @@ pub(super) fn offers(streams: &[Stream]) -> Vec<Offer> {
     heights.into_iter().rev().filter_map(offer).collect()
 }
 
-fn choose<'a>(streams: &[&'a Stream], height: u32) -> Option<(&'a Stream, Option<&'a Stream>)> {
+fn choose<'a>(
+    streams: &[&'a Stream],
+    height: u32,
+    for_editing: bool,
+) -> Option<(&'a Stream, Option<&'a Stream>)> {
     // `max_by_key` takes the last of equals.
     let best = |fits: &dyn Fn(&Stream) -> bool| {
         let fitting = streams.iter().copied().filter(|stream| fits(stream));
-        fitting.max_by_key(|stream| stream.rank())
+        fitting.max_by_key(|stream| stream.rank(for_editing))
     };
     let sound = best(&|s| s.vcodec == Codec::Missing && s.acodec != Codec::Missing);
     [true, false].into_iter().find_map(|upright| {
@@ -112,7 +119,7 @@ impl Stream {
     }
 
     /// `args::MP4_ORDER`.
-    fn rank(&self) -> impl Ord + use<> {
+    fn rank(&self, for_editing: bool) -> impl Ord + use<> {
         let short = [self.width, self.height].into_iter().flatten().min();
         let ending = match self.ext.as_str() {
             _ if self.vcodec == Codec::Missing => 0,
@@ -138,6 +145,7 @@ impl Stream {
         (
             self.preference,
             short.unwrap_or(0),
+            Reverse(if for_editing { self.hdr } else { 0 }),
             ending,
             way,
             near(&self.vcodec, FILM, "h264"),

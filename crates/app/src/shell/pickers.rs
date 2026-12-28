@@ -17,7 +17,7 @@ use gpui::{
 use super::{
     Shell,
     controls::{Size, list_button, segmented},
-    line::{format, height, other_ending, what},
+    line::{format, height, heights, other_ending, what},
     menu::{Entry, Item, Menu},
     parts::text_width,
     words::{DOT, container, language, quality, size, subtitles},
@@ -29,9 +29,10 @@ const VIDEO: [(Container, &str); 3] = [
     (Container::Mkv, "Keeps everything"),
     (Container::Webm, "Smaller"),
 ];
-const AUDIO: [(Container, &str); 4] = [
+const AUDIO: [(Container, &str); 5] = [
     (Container::M4a, "Plays everywhere"),
     (Container::Mp3, "For older players"),
+    (Container::Wav, "For editing, large"),
     (Container::Opus, "Smaller"),
     (Container::Original, "No change"),
 ];
@@ -109,7 +110,7 @@ impl Shell {
             count.map(|count| 6.5 + wide(count.to_string(), FontWeight::MEDIUM) * 14. / 13.);
         let main = wide("Download".into(), FontWeight::MEDIUM) * 14. / 13. + 26.;
         let left = self.column_width() - main - count.unwrap_or(0.);
-        let left = left - chip(what(job));
+        let left = left - chip(self.whole_label(job));
         if left < 0. {
             return Room::Nothing;
         }
@@ -120,13 +121,22 @@ impl Shell {
         }
     }
 
+    /// On the button that stands for all but the subtitles. The format is no
+    /// choice while videos are prepared for editing.
+    fn whole_label(&self, job: &Job) -> String {
+        match job.choice.kind {
+            Kind::Video if self.editing() => quality(height(job)),
+            _ => what(job, self.editing()),
+        }
+    }
+
     /// What no button says, for the words of the row.
     pub(super) fn hidden_choices(&self, job: &Job, window: &Window) -> Option<String> {
         let room = self.room(job, window);
         if job.state != State::Ready || room == Room::All {
             return None;
         }
-        let what = (room == Room::Nothing).then(|| what(job));
+        let what = (room == Room::Nothing).then(|| what(job, self.editing()));
         let some = has_subs(job) && !job.choice.subs.is_empty();
         let subs = some.then(|| subtitles(&job.choice.subs));
         let parts: Vec<_> = [what, subs].into_iter().flatten().collect();
@@ -162,14 +172,16 @@ impl Shell {
             if video {
                 picks.push(self.chip("quality", "Quality", id, quality(height), quality_menu, cx));
             }
-            let format = format(job);
-            picks.push(self.chip("format", "Format", id, format, format_menu, cx));
+            if !(video && self.editing()) {
+                let format = format(job, self.editing());
+                picks.push(self.chip("format", "Format", id, format, format_menu, cx));
+            }
         } else {
             picks.push(self.chip(
                 "all",
                 "Quality and format",
                 id,
-                what(job),
+                self.whole_label(job),
                 if room == Room::All {
                     whole_menu
                 } else {
@@ -215,11 +227,21 @@ impl Shell {
     }
 }
 
-fn menu_of(name: &'static str, id: JobId, width: f32, items: fn(&Job) -> Vec<Item<Pick>>) -> Menu {
+/// `items` also gets whether files are prepared for editing.
+fn menu_of(
+    name: &'static str,
+    id: JobId,
+    width: f32,
+    items: fn(&Job, bool) -> Vec<Item<Pick>>,
+) -> Menu {
     Menu::new(
         name,
         width,
-        move |shell| shell.jobs.get(&id).map(items).unwrap_or_default(),
+        move |shell| {
+            let job = shell.jobs.get(&id);
+            job.map(|job| items(job, shell.editing()))
+                .unwrap_or_default()
+        },
         move |shell, pick, _, cx| shell.pick(id, pick, cx),
     )
 }
@@ -233,7 +255,7 @@ fn format_menu(id: JobId) -> Menu {
 }
 
 fn subtitle_menu(id: JobId) -> Menu {
-    menu_of("Subtitles", id, 236., languages)
+    menu_of("Subtitles", id, 236., |job, _| languages(job))
         .stays()
         .most_rows(8.5)
 }
@@ -245,8 +267,8 @@ fn whole_menu(id: JobId) -> Menu {
 
 /// And with them.
 fn fullest_menu(id: JobId) -> Menu {
-    let items = |job: &Job| {
-        let mut items = whole(job);
+    let items = |job: &Job, editing| {
+        let mut items = whole(job, editing);
         if has_subs(job) {
             items.push(Item::Heading("Subtitles"));
             items.extend(languages(job));
@@ -256,7 +278,7 @@ fn fullest_menu(id: JobId) -> Menu {
     menu_of("Quality, format and subtitles", id, 248., items).stays()
 }
 
-pub(super) fn whole(job: &Job) -> Vec<Item<Pick>> {
+pub(super) fn whole(job: &Job, editing: bool) -> Vec<Item<Pick>> {
     let chosen = usize::from(job.choice.kind == Kind::Audio);
     let kinds = vec![
         (Pick::Kind(Kind::Video), "Video"),
@@ -265,16 +287,18 @@ pub(super) fn whole(job: &Job) -> Vec<Item<Pick>> {
     let mut items = vec![Item::Choices(kinds, chosen)];
     if job.choice.kind == Kind::Video {
         items.push(Item::Heading("Quality"));
-        items.extend(qualities(job));
+        items.extend(qualities(job, editing));
+        if editing {
+            return items;
+        }
         items.push(Item::Heading("Format"));
     }
-    items.extend(formats(job));
+    items.extend(formats(job, editing));
     items
 }
 
-fn qualities(job: &Job) -> Vec<Item<Pick>> {
-    let known = job.media.as_ref().map(|media| media.heights.clone());
-    let known = known.filter(|heights| !heights.is_empty());
+fn qualities(job: &Job, editing: bool) -> Vec<Item<Pick>> {
+    let known = Some(heights(job, editing)).filter(|heights| !heights.is_empty());
     let guessed = known.is_none();
     let heights = known.unwrap_or_else(|| HEIGHTS.map(|height| (height, None)).into());
     let now = height(job);
@@ -291,7 +315,7 @@ fn qualities(job: &Job) -> Vec<Item<Pick>> {
             Some(_) => now == Some(height),
         };
         let about = [
-            other_ending(job, Some(height)),
+            other_ending(job, Some(height), editing),
             bytes.map(|bytes| format!("about {}", size(bytes))),
         ];
         let about: Vec<_> = about.into_iter().flatten().collect();
@@ -303,7 +327,7 @@ fn qualities(job: &Job) -> Vec<Item<Pick>> {
     heights.into_iter().enumerate().map(entry).collect()
 }
 
-fn formats(job: &Job) -> Vec<Item<Pick>> {
+fn formats(job: &Job, editing: bool) -> Vec<Item<Pick>> {
     let all: &[_] = match job.choice.kind {
         Kind::Video => &VIDEO,
         Kind::Audio => &AUDIO,
@@ -311,8 +335,14 @@ fn formats(job: &Job) -> Vec<Item<Pick>> {
     let height = height(job);
     let entry = |(format, about): &(Container, &'static str)| {
         let on = job.choice.container == *format;
-        let other = other_ending(job, height).filter(|_| on);
+        let other = other_ending(job, height, editing).filter(|_| on);
         let other = other.map(|other| format!("{} only as {other}", quality(height)));
+        // What the programs for editing do not open is changed.
+        let other = other.or(match format {
+            Container::Opus if editing => Some("Becomes WAV".into()),
+            Container::Original if editing => Some("WAV if needed".into()),
+            _ => None,
+        });
         Entry::new(Pick::Container(*format), container(*format))
             .chosen(on)
             .remark(other.unwrap_or_else(|| (*about).into()))

@@ -190,7 +190,7 @@ impl Shell {
 
     // ---- The parts ----
 
-    fn download_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> [Stateful<Div>; 5] {
+    fn download_rows(&self, window: &mut Window, cx: &mut Context<Self>) -> [Stateful<Div>; 6] {
         let p = &self.palette;
         let settings = &self.settings;
         let folder = button("folder", "Change...", false, p)
@@ -209,9 +209,28 @@ impl Shell {
             let text = text.to_owned().into();
             text_width(&text, 13., FontWeight::NORMAL, window) < px(room)
         });
-        let format = FORMATS
-            .iter()
-            .find(|(format, ..)| *format == settings.video_container);
+        let format = if settings.prepare_for_editing {
+            let row = Row::new("Format", "Always MP4 while files are prepared for editing");
+            self.setting(row, div(), window, cx)
+        } else {
+            let chosen = settings.video_container;
+            let about = FORMATS.iter().find(|(format, ..)| *format == chosen);
+            self.setting(
+                Row::new("Format", about.map_or("", |(.., about)| about)),
+                self.list_setting("format", "Format", container(chosen), format_menu, cx),
+                window,
+                cx,
+            )
+        };
+        let prepare = self.on_off(
+            "prepare",
+            "Prepare for editing",
+            settings.prepare_for_editing,
+            cx,
+            |settings, on| {
+                settings.prepare_for_editing = on;
+            },
+        );
         let many = settings.at_once;
         let step = change(cx, |this, way, _, cx| {
             this.change_settings(
@@ -255,15 +274,14 @@ impl Shell {
                 window,
                 cx,
             ),
+            format,
             self.setting(
-                Row::new("Format", format.map_or("", |(.., about)| about)),
-                self.list_setting(
-                    "format",
-                    "Format",
-                    container(settings.video_container),
-                    format_menu,
-                    cx,
+                Row::new(
+                    "Prepare for editing",
+                    "Videos open in DaVinci Resolve and After Effects, with simple names like \
+                     My-video.mp4. Some take longer to save.",
                 ),
+                prepare,
                 window,
                 cx,
             ),
