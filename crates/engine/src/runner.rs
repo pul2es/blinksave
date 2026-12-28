@@ -18,14 +18,14 @@ use std::time::{Duration, Instant};
 
 use crate::place::{NOT_MEDIA, is_media_ending, place_unless};
 use crate::process::{Child, Line};
-use crate::queue::{SavedFile, Step};
+use crate::queue::{Refused, SavedFile, Step};
 use crate::store::is_held;
 use crate::tools::Lease;
 use crate::ytdlp::{
     Barrier, Choice, DownloadSpec, Event, Kind, Media, Problem, SignIn, SubChoice, barrier,
     classify, download_args, probe_args, read_line,
 };
-use check::{Promise, UNPLAYABLE, judge};
+use check::{Promise, UNPLAYABLE, Verdict, judge};
 use pace::Pace;
 use weigh::Weigher;
 use work_dir::{Finished, KEPT, Placing};
@@ -102,6 +102,8 @@ pub(crate) struct Target {
     pub id: String,
     /// The length that the site tells.
     pub seconds: Option<u64>,
+    /// As in `Job`.
+    pub refused: Option<Refused>,
 }
 
 pub(crate) enum News {
@@ -133,8 +135,9 @@ pub(crate) enum End {
     /// `Problem::Network`, and what is known about it.
     Unreachable(Barrier),
     Failed(Problem),
-    /// The download went through, but this is not the video. The next run has to begin anew.
-    Refused(Problem),
+    /// The download went through, but this is not the video, or not what the site had said. Then it
+    /// is told what came. The next run has to begin anew.
+    Refused(Problem, Option<Refused>),
 }
 
 /// Ends a run from outside.
@@ -210,7 +213,7 @@ pub(crate) fn start(
             Err(_) => End::Failed(Problem::Other("an error in Blinksave itself".into())),
         };
         let end = match end {
-            End::Failed(_) | End::Refused(_) | End::Unreachable(_) | End::Cut
+            End::Failed(_) | End::Refused(..) | End::Unreachable(_) | End::Cut
                 if run.stop.is_wanted() =>
             {
                 End::Stopped
@@ -247,7 +250,7 @@ enum Exit {
 enum Checked {
     /// With the height of its picture.
     Good(Option<u32>),
-    Bad(&'static str),
+    Bad(&'static str, Option<Refused>),
     Stopped,
 }
 
@@ -393,11 +396,11 @@ impl Run<'_> {
                         whole: choice.kind == Kind::Video,
                         converted: heard.step == Some(Step::Converting),
                     };
-                    let height = match self.check(&dir, &name, &promise)? {
+                    let height = match self.check(&dir, &name, &promise, target.refused)? {
                         Checked::Good(height) => height,
                         Checked::Stopped => return Ok(End::Stopped),
-                        Checked::Bad(reason) => {
-                            return Ok(End::Refused(Problem::Other(reason.into())));
+                        Checked::Bad(reason, seen) => {
+                            return Ok(End::Refused(Problem::Other(reason.into()), seen));
                         }
                     };
                     let finished = Finished {
@@ -559,30 +562,64 @@ impl Run<'_> {
         }
     }
 
-    /// Looks at a file with ffprobe. If that cannot be done, the file counts as good.
-    fn check(&self, dir: &Path, name: &str, promise: &Promise) -> Result<Checked, Problem> {
+    /// Looks at a file with ffprobe. If that cannot be done, the file counts as good. `earlier` is
+    /// what came of the last download, if it was refused.
+    fn check(
+        &self,
+        dir: &Path,
+        name: &str,
+        promise: &Promise,
+        earlier: Option<Refused>,
+    ) -> Result<Checked, Problem> {
         let file = dir.join(name);
-        let mut args: Vec<OsString> = check::QUESTION.map(Into::into).into();
-        args.push(file.clone().into());
+        let (exit, answer, _) = self.ask(&check::QUESTION, &file, dir, CHECKING);
+        let verdict = match exit {
+            Ok(Exit::Stopped) => return Ok(Checked::Stopped),
+            Ok(Exit::Code(0)) => judge(&answer, work_dir::size(&file).unwrap_or(0), promise),
+            // With 1 it says that it cannot read the file. Any other code is its own fault.
+            Ok(Exit::Code(1)) => Verdict::Bad(UNPLAYABLE),
+            _ => Verdict::Good(None),
+        };
+        let doubt = match verdict {
+            Verdict::Good(height) => return Ok(Checked::Good(height)),
+            Verdict::Bad(reason) => return Ok(Checked::Bad(reason, None)),
+            Verdict::Doubtful(doubt) => doubt,
+        };
+        if earlier.is_some_and(|earlier| doubt.is_as(earlier)) {
+            // The same twice, so the site is wrong, unless the file breaks off.
+            let limit = self.limits.finishing;
+            let (exit, _, is_silent) = self.ask(&check::TO_THE_END, &file, dir, limit);
+            match exit {
+                Ok(Exit::Stopped) => return Ok(Checked::Stopped),
+                Ok(Exit::Code(0)) if is_silent => return Ok(Checked::Good(doubt.height)),
+                _ => {}
+            }
+        }
+        Ok(Checked::Bad(doubt.reason, Some(doubt.seen)))
+    }
+
+    /// Runs ffprobe. Gives its answer, and whether it had no fault to tell.
+    fn ask(
+        &self,
+        question: &[&str],
+        file: &Path,
+        dir: &Path,
+        limit: Duration,
+    ) -> (Result<Exit, Problem>, String, bool) {
+        let mut args: Vec<OsString> = question.iter().map(Into::into).collect();
+        args.push(file.into());
         let ffprobe = self.lease.ffmpeg_dir.join("ffprobe.exe");
-        let mut answer = String::new();
+        let (mut answer, mut is_silent) = (String::new(), true);
         let started = Instant::now();
         let exit = self.watch(&ffprobe, &args, dir, |line| {
-            if let Some(Line::Out(text)) = line {
-                answer.push_str(&text);
+            match line {
+                Some(Line::Out(text)) => answer.push_str(&text),
+                Some(Line::Err(text)) => is_silent &= text.trim().is_empty(),
+                None => {}
             }
-            (started.elapsed() > CHECKING).then_some(Exit::Silent)
+            (started.elapsed() > limit).then_some(Exit::Silent)
         });
-        Ok(match exit {
-            Ok(Exit::Stopped) => Checked::Stopped,
-            Ok(Exit::Code(0)) => {
-                let bytes = work_dir::size(&file).unwrap_or(0);
-                judge(&answer, bytes, promise).map_or_else(Checked::Bad, Checked::Good)
-            }
-            // With 1 it says that it cannot read the file. Any other code is its own fault.
-            Ok(Exit::Code(1)) => Checked::Bad(UNPLAYABLE),
-            _ => Checked::Good(None),
-        })
+        (exit, answer, is_silent)
     }
 
     fn finish(&self, dir: &Path, choice: Choice, target: Target) -> Result<End, Problem> {
@@ -633,9 +670,9 @@ impl Run<'_> {
                     converted: true,
                 };
                 // What was recorded cannot be fetched again, so it is kept as it is.
-                let height = match self.check(dir, KEPT, &promise)? {
+                let height = match self.check(dir, KEPT, &promise, None)? {
                     Checked::Good(height) => height,
-                    Checked::Bad(_) => None,
+                    Checked::Bad(..) => None,
                     Checked::Stopped => return Ok(End::Stopped),
                 };
                 let finished = Finished {

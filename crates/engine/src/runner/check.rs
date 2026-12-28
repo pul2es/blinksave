@@ -3,6 +3,7 @@
 
 use serde::Deserialize;
 
+use crate::queue::Refused;
 use crate::ytdlp::usual_height;
 
 /// For ffprobe, before the file.
@@ -11,6 +12,17 @@ pub(super) const QUESTION: [&str; 6] = [
     "error",
     "-show_entries",
     "format=format_name,duration:stream=codec_type,width,height:stream_disposition=attached_pic",
+    "-of",
+    "json",
+];
+
+/// Reads all of the file. It tells on its pipe for errors if the file breaks off.
+pub(super) const TO_THE_END: [&str; 7] = [
+    "-v",
+    "error",
+    "-count_packets",
+    "-show_entries",
+    "stream=nb_read_packets",
     "-of",
     "json",
 ];
@@ -57,15 +69,36 @@ struct Format {
     duration: Option<String>,
 }
 
-/// Takes what ffprobe wrote and gives the height of the picture, or the reason why the file is no
-/// good. What cannot be told for sure counts as good.
-pub(super) fn judge(
-    answer: &str,
-    bytes: u64,
-    promise: &Promise,
-) -> Result<Option<u32>, &'static str> {
+pub(super) enum Verdict {
+    /// With the height of the picture.
+    Good(Option<u32>),
+    Bad(&'static str),
+    Doubtful(Doubt),
+}
+
+/// The file can be played, but the site had said something else.
+pub(super) struct Doubt {
+    pub reason: &'static str,
+    pub seen: Refused,
+    pub height: Option<u32>,
+    small: bool,
+    short: bool,
+}
+
+impl Doubt {
+    /// Whether an earlier download came to the same where the site had said something else. The
+    /// format can be another one, and its length differs a little then.
+    pub fn is_as(&self, earlier: Refused) -> bool {
+        let lengths = self.seen.millis.zip(earlier.millis);
+        (!self.small || self.seen.bytes == earlier.bytes)
+            && (!self.short || lengths.is_some_and(|(a, b)| a.abs_diff(b) <= 500))
+    }
+}
+
+/// Takes what ffprobe wrote. What cannot be told for sure counts as good.
+pub(super) fn judge(answer: &str, bytes: u64, promise: &Promise) -> Verdict {
     let Ok(answer) = serde_json::from_str::<Answer>(answer) else {
-        return Ok(None);
+        return Verdict::Good(None);
     };
     let is = |stream: &&Stream, kind| stream.codec_type == kind;
     // The picture on a song is a video to ffmpeg.
@@ -74,24 +107,36 @@ pub(super) fn judge(
     let mut films = streams.clone().filter(media).filter(|s| is(s, "video"));
     let film = films.next();
     if film.is_none() && !streams.any(|stream| is(&stream, "audio")) {
-        return Err(UNPLAYABLE);
+        return Verdict::Bad(UNPLAYABLE);
     }
-    if promise.whole && promise.bytes.is_some_and(|promised| bytes < promised / 2) {
-        return Err("what came is much smaller than the site had said");
-    }
+    let height = film
+        .filter(|film| film.width > 0 && film.height > 0)
+        .map(|film| usual_height(film.width, film.height));
+    let small = promise.whole && promise.bytes.is_some_and(|promised| bytes < promised / 2);
     // Other kinds, such as a bare MP3, do not hold their length, and ffprobe guesses it.
     let format = &answer.format;
     let is_told = ["mp4", "matroska", "ogg"].iter();
     let is_told = promise.converted || is_told.into_iter().any(|n| format.format_name.contains(n));
-    let length = format.duration.as_ref().and_then(|text| text.parse().ok());
-    if let (true, Some(length), Some(promised)) = (is_told, length, promise.seconds)
-        && is_too_short(length, promised as f64)
-    {
-        return Err("what came is much shorter than the site had said");
-    }
-    Ok(film
-        .filter(|film| film.width > 0 && film.height > 0)
-        .map(|film| usual_height(film.width, film.height)))
+    let length: Option<f64> = format.duration.as_ref().and_then(|text| text.parse().ok());
+    let length = length.filter(|_| is_told);
+    let short = length
+        .zip(promise.seconds)
+        .is_some_and(|(length, promised)| is_too_short(length, promised as f64));
+    let reason = match (small, short) {
+        (false, false) => return Verdict::Good(height),
+        (true, _) => "what came is much smaller than the site had said",
+        (false, true) => "what came is much shorter than the site had said",
+    };
+    Verdict::Doubtful(Doubt {
+        reason,
+        seen: Refused {
+            bytes,
+            millis: length.map(|length| (length * 1000.0) as u64),
+        },
+        height,
+        small,
+        short,
+    })
 }
 
 pub(super) const UNPLAYABLE: &str = "what came cannot be played";

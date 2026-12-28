@@ -115,6 +115,7 @@ impl Core {
             title: media.map(|media| media.title.clone()).unwrap_or_default(),
             id: media.map(|media| media.id.clone()).unwrap_or_default(),
             seconds: media.and_then(|media| media.seconds),
+            refused: job.refused,
         };
         let work_dir = self.work_dir(job.id);
         let mut choice = job.choice.clone();

@@ -103,9 +103,9 @@ const BOTH: &str = "b[protocol!^=rtmp]";
 /// The same for each alone, then for both.
 const PAIR: &str = "bv*[protocol!^=rtmp]+ba[protocol!^=rtmp]/b[protocol!^=rtmp]";
 /// At one height MP4 comes before WebM, because then the file can be an MP4: H.264, or else AV1. The
-/// way of sending is there for VP9, which YouTube also sends in pieces of MP4. `offer` counts on
-/// this order.
-const MP4_ORDER: &str = "vext,proto,vcodec:h264,acodec:aac";
+/// way of sending is there for VP9, which YouTube also sends in pieces of MP4. Stereo comes
+/// before 5.1 sound, which can be larger than a small picture. `offer` counts on this order.
+const MP4_ORDER: &str = "vext,proto,vcodec:h264,acodec:aac,channels:2";
 
 /// Filters for a picture of this height, for an upright one and for a wide one. yt-dlp's own `res`
 /// goes by the shorter side, and would take a film of 2560x1072 for 1080p.

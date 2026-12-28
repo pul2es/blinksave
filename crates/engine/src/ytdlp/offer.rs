@@ -11,6 +11,7 @@ use super::height::{room, usual_height};
 pub(super) struct Stream {
     pub vcodec: Codec,
     pub acodec: Codec,
+    pub channels: Option<u32>,
     pub ext: String,
     pub protocol: String,
     pub width: Option<u32>,
@@ -121,6 +122,11 @@ impl Stream {
             "flv" => 2,
             _ => 1,
         };
+        let stereo = match self.channels.map(i64::from) {
+            Some(more @ 3..) => -more,
+            Some(channels) => channels,
+            None => i64::MIN,
+        };
         let protocol = self.protocol.as_str();
         let way = match protocol {
             _ if protocol.starts_with("https") || protocol.starts_with("ftps") => 5,
@@ -136,6 +142,7 @@ impl Stream {
             way,
             near(&self.vcodec, FILM, "h264"),
             near(&self.acodec, SOUND, "aac"),
+            stereo,
         )
     }
 }

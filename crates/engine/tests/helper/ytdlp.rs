@@ -45,7 +45,11 @@ fn ffprobe(args: &[String]) {
     if file == "hotel" {
         exit(1);
     }
-    let seconds = if file == "half" { "30.5" } else { "99.6" };
+    let seconds = file.strip_prefix("seconds ").unwrap_or("99.6");
+    if file.ends_with("cut") && args.iter().any(|arg| arg == "-count_packets") {
+        eprintln!("File ended prematurely");
+    }
+    let seconds = seconds.trim_end_matches(" cut");
     println!(
         "{}",
         json!({
@@ -232,12 +236,27 @@ impl Run {
                 self.fail("Postprocessing: something went wrong");
             }
             // The first time something else comes than the video.
-            "hotel" | "half" => {
+            "hotel" => {
                 let again = self.dir.with_extension("again");
                 let film = if again.exists() { "film" } else { &self.script };
                 self.formats("22", &[4]);
                 let file = self.write("media.22.mp4", film);
                 fs::write(again, "").unwrap();
+                self.done(&file);
+            }
+            // Shorter than said, each time as it stands here, then always the last one.
+            "wrong" | "outage" | "broken" => {
+                let lengths: &[&str] = match &*self.script {
+                    "wrong" => &["30.5"],
+                    "outage" => &["30.5", "44.5", "44.6"],
+                    _ => &["30.5 cut"],
+                };
+                let count = self.dir.with_extension("count");
+                let before = fs::read_to_string(&count).map_or(0, |count| count.len());
+                fs::write(&count, "x".repeat(before + 1)).unwrap();
+                let length = lengths[before.min(lengths.len() - 1)];
+                self.formats("22", &[4]);
+                let file = self.write("media.22.mp4", &format!("seconds {length}"));
                 self.done(&file);
             }
             "convert" => self.convert(),
