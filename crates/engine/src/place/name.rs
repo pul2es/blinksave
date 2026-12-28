@@ -38,7 +38,7 @@ impl Naming<'_> {
     pub(super) fn ending(self, text: &str) -> String {
         match self {
             Naming::Full { .. } => format!(".{}", clean(text)),
-            Naming::Simple { .. } => format!(".{}", simple(text, LONGEST_ID)),
+            Naming::Simple { .. } => format!(".{}", plain(text, LONGEST_ID)),
         }
     }
 }
@@ -62,31 +62,51 @@ fn full(title: &str, id: &str, room: usize) -> String {
     }
 }
 
-/// The words of the title with "-" between them, at most `room` units long.
 fn simple(title: &str, room: usize) -> String {
-    let words = words(title);
-    let name = cut(&words, room).trim_end_matches('-');
-    if name.is_empty() {
-        "video".into()
-    } else if is_reserved(name) {
+    let name = plain(title, room);
+    if is_reserved(&name) {
         format!("video-{name}")
     } else {
-        name.to_owned()
+        name
+    }
+}
+
+/// The words of the text with "-" between them, at most `room` units long.
+fn plain(text: &str, room: usize) -> String {
+    static MARK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^\p{M}").expect("the pattern is valid"));
+    let words = words(text);
+    let mut name = cut(&words, room);
+    // A letter that would lose its marks goes too.
+    while MARK.is_match(&words[name.len()..])
+        && let Some((last, _)) = name.char_indices().next_back()
+    {
+        name = &name[..last];
+    }
+    match name.trim_end_matches(['-', '\u{200c}', '\u{200d}']) {
+        "" => "video".into(),
+        name => name.to_owned(),
     }
 }
 
 /// Leaves letters, digits and the marks that belong to them, of any script. An apostrophe inside a
-/// word is dropped, and anything else is a border between two words.
+/// word is dropped. A joiner there stays, since some scripts are written with it. Anything else is a
+/// border between two words.
 fn words(text: &str) -> String {
     // Many languages write a letter with an apostrophe, and keyboards have several for it. Unicode
     // counts some as letters. The variation sign of emoji would count as a mark, and some emoji
     // are letters by one of its lists, but not by the one used here.
     const APOSTROPHES: &str = r"'`\u{b4}\u{2b9}-\u{2bf}\u{2c8}\u{55a}\u{5f3}\u{2018}\u{2019}\u{201b}\u{2032}\u{2035}\u{a78b}\u{a78c}\u{ff07}";
+    // Letters that nobody sees, and one that is drawn as an emoji.
+    const NONE: &str = r"\u{115f}\u{1160}\u{3164}\u{ffa0}\u{2139}";
     static WORD: LazyLock<Regex> = LazyLock::new(|| {
-        let letter = format!(r"[\p{{L}}\p{{Nd}}\p{{Nl}}--[{APOSTROPHES}]]");
+        let letter = format!(r"[\p{{L}}\p{{Nd}}\p{{Nl}}--[{APOSTROPHES}{NONE}]]");
         let mark = r"[\p{Mn}\p{Mc}--[\u{fe00}-\u{fe0f}]]";
         let part = format!("{letter}(?:{letter}|{mark})*");
-        Regex::new(&format!("{part}(?:[{APOSTROPHES}]+{part})*")).expect("the pattern is valid")
+        Regex::new(&format!(
+            r"{part}(?:(?:[{APOSTROPHES}]+|[\u{{200c}}\u{{200d}}]+){part})*"
+        ))
+        .expect("the pattern is valid")
     });
     static APOSTROPHE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!("[{APOSTROPHES}]")).expect("the pattern is valid"));

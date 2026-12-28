@@ -389,9 +389,16 @@ mod tests {
                 "a👩\u{200d}💻\u{fe0f}b 1\u{fe0f}\u{20e3} 🅰\u{fe0f} 👍🏽 ❤\u{fe0f}",
                 "a-b-1",
             ),
+            ("می\u{200c}شود ශ්\u{200d}රී", "می\u{200c}شود-ශ්\u{200d}රී"),
+            ("a\u{200d}👩\u{200d}b\u{200c} c", "a-b-c"),
+            (
+                "a\u{2139}\u{fe0f}b\u{3164}c\u{115f}\u{1160}\u{ffa0}d",
+                "a-b-c-d",
+            ),
             ("\u{202e}4pm.exe\n", "4pm-exe"),
             ("🐱 ... _", "video"),
             ("", "video-2"),
+            ("\u{3164}", "video-3"),
             ("con", "video-con"),
             ("Same", "Same"),
             ("same!", "same-2"),
@@ -401,17 +408,25 @@ mod tests {
         }
 
         // Two languages that become one word do not stand in each other's way.
-        assert_eq!(put("Subs", &["zh-Hans", "zh_Hans", "@"]), "Subs");
+        assert_eq!(put("Subs", &["zh-Hans", "zh_Hans", "@", "con"]), "Subs");
         for (name, lang) in [
             ("zh-Hans", "zh-Hans"),
             ("zh-Hans-2", "zh_Hans"),
             ("video", "@"),
+            ("con", "con"),
         ] {
             let sub = folder.join(format!("Subs.{name}.srt"));
             assert_eq!(fs::read_to_string(sub).unwrap(), lang);
         }
 
-        // Wherever the cut falls, no line is left at the end, and the number has its room.
+        // Wherever the cut falls, a letter keeps its mark.
+        for start in ["", "b"] {
+            let name = put(&(start.to_owned() + &"\u{438}\u{306}".repeat(150)), &[]);
+            assert!(name.ends_with("\u{438}\u{306}"), "{name}");
+            assert!(name.encode_utf16().count() >= 160, "{name}");
+        }
+
+        // No line is left at its end, and the number has its room.
         for start in ["", "b"] {
             let long = start.to_owned() + &"a ".repeat(300);
             for end in ["a", "a-2"] {
