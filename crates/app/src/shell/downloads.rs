@@ -674,7 +674,7 @@ impl Shell {
         let clear = self.clear_button(window, cx);
         let field = self.link_field(window, cx);
         let field = self
-            .field_box_with(field, self.downloads.refused, clear)
+            .field_box(field, self.downloads.refused, clear)
             .capture_action(cx.listener(|this, _: &input::MoveDown, window, cx| {
                 if this.enter_list(window, cx) {
                     cx.stop_propagation();

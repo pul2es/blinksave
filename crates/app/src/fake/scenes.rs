@@ -9,6 +9,7 @@ use std::{
 
 use blinksave_engine::{
     api::{FirefoxStatus, Note, Profile, Update},
+    app_update::{AppUpdate, AppUpdateState},
     history::HistoryEntry,
     paths::Paths,
     queue::{Job, JobId, SavedFile, State, Step},
@@ -17,7 +18,7 @@ use blinksave_engine::{
     ytdlp::{Choice, Container, Entry, Kind, Media, Problem, SignIn, SubChoice},
 };
 
-use super::World;
+use super::{World, files};
 
 /// All names for `BLINKSAVE_SCENE`, with what they show.
 pub const SCENES: &[(&str, &str)] = &[
@@ -471,13 +472,13 @@ fn history(world: &mut World, count: usize) {
             let ix = (n * 5 + 4) % FILMS.len();
             let (title, look, _, size) = FILMS[ix];
             let id = world.new_id().0;
-            // Three a day. Every fifth file is missing; the others lead to a
-            // file that is surely there.
+            // Three a day. Every fifth file is missing.
             let days = n as u64 / 3;
             let page = format!("https://example.com/watch/{id}");
             let mut file = file(title, size);
             if n % 5 != 4 {
-                file.path = std::env::current_exe().unwrap_or_default();
+                let made = files::make(&format!("{title} {id}.mp4"));
+                file.path = made.unwrap_or(file.path);
             }
             HistoryEntry {
                 id,
@@ -497,6 +498,25 @@ fn history(world: &mut World, count: usize) {
         .collect();
     entries.reverse();
     world.history = entries;
+}
+
+/// `BLINKSAVE_UPDATE` (downloading, ready or failed) says what the updater of
+/// the app tells at the start, in every scene.
+pub fn app_update() -> Option<AppUpdateState> {
+    Some(match std::env::var("BLINKSAVE_UPDATE").as_deref() {
+        Ok("downloading") => AppUpdateState::Downloading {
+            done: 4 * MB,
+            total: 11 * MB,
+        },
+        Ok("ready") => AppUpdateState::Ready(AppUpdate {
+            version: "0.1.1".into(),
+            notes: String::new(),
+        }),
+        Ok("failed") => AppUpdateState::Failed(
+            "Couldn't update Blinksave: there is no internet connection".into(),
+        ),
+        _ => return None,
+    })
 }
 
 pub fn version(tool: Tool) -> &'static str {

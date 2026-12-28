@@ -24,7 +24,7 @@ use windows::{
 };
 
 /// Tells once how it went, or why it did not: "it was moved or deleted".
-pub type Outcome = Receiver<Result<(), String>>;
+pub type Outcome<T = ()> = Receiver<Result<T, String>>;
 
 /// Opens the file in the program that Windows has for it.
 pub fn open_file(path: PathBuf) -> Outcome {
@@ -37,10 +37,10 @@ pub fn show_in_folder(path: PathBuf) -> Outcome {
 }
 
 /// Runs `work` on a new thread, on which COM is running.
-pub(super) fn with_shell(
+pub(super) fn with_shell<T: Send + 'static>(
     name: &str,
-    work: impl FnOnce() -> Result<(), String> + Send + 'static,
-) -> Outcome {
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Outcome<T> {
     let (tell, outcome) = async_channel::bounded(1);
     let failed = tell.clone();
     let run = move || {

@@ -15,9 +15,9 @@ pub mod themes;
 pub mod zoom;
 
 use std::{
-    cell::RefCell,
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, SystemTime},
 };
 
@@ -144,22 +144,22 @@ fn backend(data: PathBuf, settings: &Settings) -> Box<dyn Backend> {
         return Box::new(fake::FakeBackend::new(&scene, settings.clone()));
     }
     let _ = settings;
-    Box::new(NoEngine::new(data))
+    Box::new(NoEngine::new(&data))
 }
 
 /// Holds the place of the engine until the two are joined. It keeps the
 /// settings and does nothing else.
 struct NoEngine {
-    settings: RefCell<SettingsFile>,
+    settings: Mutex<SettingsFile>,
     updates: async_channel::Receiver<Update>,
     _open: async_channel::Sender<Update>,
 }
 
 impl NoEngine {
-    fn new(data: PathBuf) -> Self {
+    fn new(data: &Path) -> Self {
         let (_open, updates) = async_channel::unbounded();
         Self {
-            settings: RefCell::new(SettingsFile::open(&data).0),
+            settings: Mutex::new(SettingsFile::open(data).0),
             updates,
             _open,
         }
@@ -169,7 +169,8 @@ impl NoEngine {
 impl Backend for NoEngine {
     fn send(&self, command: Command) {
         if let Command::Set(settings) = command {
-            self.settings.borrow_mut().set(settings);
+            let file = self.settings.lock();
+            file.unwrap_or_else(PoisonError::into_inner).set(settings);
         }
     }
 

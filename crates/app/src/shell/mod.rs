@@ -1,20 +1,26 @@
 //! The window: tabs, the sheet below them, and what floats over both.
 
 mod acts;
+mod app_update;
 mod bar;
 mod carry;
 pub mod controls;
+mod days;
 pub mod dialog;
 mod downloads;
 mod empty;
 mod field;
 mod files;
 mod first_start;
+mod history;
+mod history_lines;
 mod keys;
+mod licences;
 mod line;
 mod link_field;
 mod list_keys;
 mod look;
+mod looking;
 pub mod menu;
 mod outline;
 pub mod parts;
@@ -22,8 +28,9 @@ mod pickers;
 pub mod picture;
 mod places;
 mod row;
-mod sheets;
+mod settings;
 mod tabs;
+mod theme_tiles;
 pub mod toast;
 pub mod words;
 
@@ -38,6 +45,7 @@ use std::{
 
 use blinksave_engine::{
     api::{Backend, Command, FirefoxStatus, Note, Update},
+    app_update::AppUpdateState,
     history::HistoryEntry,
     queue::{Job, JobId, State},
     settings::{Settings, Tab},
@@ -48,7 +56,7 @@ use gpui::{
     IntoElement, MouseDownEvent, ParentElement as _, Render, Styled as _, Task, Window, div,
     prelude::FluentBuilder as _, rgb,
 };
-use gpui_component::input::InputState;
+use gpui_component::input::{InputEvent, InputState};
 
 use crate::{
     fading::Fading,
@@ -60,10 +68,13 @@ use crate::{
 };
 use dialog::OpenQuestion;
 use downloads::Downloads;
+use history::HistoryPage;
 use keys::ZoomNote;
+use licences::Licences;
 use menu::OpenMenu;
 use parts::{Spot, motion, spot};
 use picture::Pictures;
+use settings::SettingsPage;
 use tabs::Gliding;
 use toast::{Action, Toast};
 
@@ -83,8 +94,10 @@ pub struct Shell {
 
     link: Entity<InputState>,
     search: Entity<InputState>,
-    /// Of the sheet of the settings, which has no field.
-    focus: FocusHandle,
+    history_page: HistoryPage,
+    settings_page: SettingsPage,
+    /// What the updater of the app has told last.
+    app_update: Option<AppUpdateState>,
     tab_focus: [FocusHandle; 3],
     /// The field was reached by key, so it shows that it has the keyboard.
     ringed: bool,
@@ -97,6 +110,7 @@ pub struct Shell {
     /// Where the button of the open menu is in this frame.
     menu_at: Spot,
     question: Fading<OpenQuestion>,
+    licences: Fading<Licences>,
     toast: Option<Toast>,
     zoom_note: Option<ZoomNote>,
     /// What the wheel has turned towards the next step.
@@ -138,6 +152,7 @@ impl Shell {
         cx.observe_window_activation(window, |this, window, cx| {
             cx.set_reduce_motion(!animations_enabled());
             this.downloads.look_for_files();
+            this.history_page.look_again();
             // The user can come back from a file of a theme.
             if window.is_window_active() && themes::reload() {
                 this.show_theme(cx);
@@ -169,6 +184,12 @@ impl Shell {
             this.link_changed(event, window, cx);
         })
         .detach();
+        cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.search_history(cx);
+            }
+        })
+        .detach();
         let mut shell = Self {
             jobs: HashMap::new(),
             order: Vec::new(),
@@ -177,7 +198,9 @@ impl Shell {
             firefox: None,
             link,
             search,
-            focus: cx.focus_handle(),
+            history_page: HistoryPage::new(cx),
+            settings_page: SettingsPage::new(cx),
+            app_update: None,
             tab_focus: std::array::from_fn(|_| cx.focus_handle()),
             ringed: false,
             downloads: Downloads::new(cx.focus_handle()),
@@ -186,6 +209,7 @@ impl Shell {
             menu_shut: None,
             menu_at: Spot::default(),
             question: Fading::default(),
+            licences: Fading::default(),
             toast: None,
             zoom_note: None,
             wheel_rest: 0.,
@@ -253,14 +277,14 @@ impl Shell {
                 self.list_changed(window, cx);
                 self.job_gone(id);
             }
-            Update::History(entries) => self.history = entries,
+            Update::History(entries) => self.set_history(entries, window, cx),
             Update::Tools(tools) => {
                 let now = cx.background_executor().now();
                 self.downloads.first_start.hear(&tools, now);
                 self.tools = tools;
+                self.settings_page.tools_asked = None;
             }
-            // The history and the settings answer these.
-            Update::App(_) | Update::SettingsRead(_) | Update::FileDeleted { .. } => {}
+            Update::App(state) => self.set_app_update(state, cx),
             Update::Firefox(status) => self.firefox = Some(status),
             // The window has set all the rest itself, and may know better by now.
             Update::Settings(settings) => {
@@ -268,6 +292,8 @@ impl Shell {
                 self.settings.firefox_told = settings.firefox_told;
                 self.settings.bad_app_version = settings.bad_app_version;
             }
+            Update::SettingsRead(settings) => self.take_settings(settings, window, cx),
+            Update::FileDeleted { id, outcome } => self.file_deleted(id, outcome, cx),
             Update::Note(note) => self.hear(note, window, cx),
         }
         // The active tab gets the number or loses it.
@@ -290,7 +316,7 @@ impl Shell {
                 cx,
             ),
             Note::NotWritten => self.show_toast(
-                "Couldn't save the list: the disk is full or the file is in use",
+                "Couldn't save the list and the settings: the disk may be full",
                 None,
                 cx,
             ),
@@ -312,6 +338,19 @@ impl Shell {
         if self.settings != before {
             self.send(Command::Set(self.settings.clone()));
             cx.notify();
+        }
+    }
+
+    /// The file could not be read at the start, but now it could. What the window
+    /// has shown until now were the usual settings.
+    fn take_settings(&mut self, settings: Settings, window: &mut Window, cx: &mut Context<Self>) {
+        let other_tab = settings.tab != self.settings.tab;
+        self.close_menu(window, cx);
+        self.settings = settings;
+        self.fit(window);
+        self.show_theme(cx);
+        if other_tab {
+            self.give_back(None, window, cx);
         }
     }
 
@@ -470,10 +509,13 @@ impl Focusable for Shell {
         if let Some(open) = self.menu.as_ref() {
             return open.focus.clone();
         }
+        if let Some(open) = self.licences.as_ref() {
+            return open.focus.clone();
+        }
         match self.settings.tab {
             Tab::Downloads => self.link.focus_handle(cx),
             Tab::History => self.search.focus_handle(cx),
-            Tab::Settings => self.focus.clone(),
+            Tab::Settings => self.settings_page.focus.clone(),
         }
     }
 }
@@ -483,9 +525,14 @@ impl Render for Shell {
         frame_drawn();
         self.menu.sweep(cx);
         self.question.sweep(cx);
+        self.licences.sweep(cx);
         self.blend_colours(window, cx);
         self.tab_at.set(None);
         self.pictures.sweep(window, cx);
+        if self.settings.tab == Tab::History {
+            self.prepare_history(window, cx);
+        }
+        let covered = self.question.is_some() || self.licences.is_some();
         let toast = self.toast(window, cx);
         div()
             .id("shell")
@@ -499,7 +546,6 @@ impl Render for Shell {
             .line_height(px(20.))
             .font_family(FONT)
             .key_context(keys::CONTEXT)
-            .track_focus(&self.focus)
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                 // Only the press that closes a menu sets it, right after this.
                 this.menu_shut = None;
@@ -508,10 +554,11 @@ impl Render for Shell {
                 }
             }))
             .child(self.wheel(cx))
-            .when(self.question.is_none(), |d| self.keys(d, cx))
+            .when(!covered, |d| self.keys(d, cx))
             .child(self.ground())
             .child(self.top_row(window, cx))
             .child(self.sheet(window, cx))
+            .children(self.licences_panel(window, cx))
             .children(self.menu(window, cx))
             .children(self.question(window, cx))
             .children(self.zoom_note(window, cx))

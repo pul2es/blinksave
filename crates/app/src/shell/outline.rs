@@ -97,7 +97,7 @@ pub fn sheet_outline(
 
 /// A quarter circle between two points. It starts sideways when `flat`, else
 /// upwards or downwards.
-fn turn(path: &mut PathBuilder, from: Spot, to: Spot, flat: bool) {
+pub(super) fn turn(path: &mut PathBuilder, from: Spot, to: Spot, flat: bool) {
     /// Bends a cubic curve into a quarter circle.
     const K: f32 = 0.5523;
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);

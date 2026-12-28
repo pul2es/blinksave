@@ -40,13 +40,8 @@ impl Shell {
 
     /// The field for a link or for the search, in its place: 48 high, and 28
     /// below it for a `note`. Both tabs have it at the same place.
-    /// Make `field` with [`field`](Self::field).
-    pub fn field_box(&self, field: Stateful<Div>, note: Option<&'static str>) -> Div {
-        self.field_box_with(field, note, None)
-    }
-
-    /// With something at the right end of the line below it.
-    pub fn field_box_with(
+    /// `end` is at the right of that line. Make `field` with [`field`](Self::field).
+    pub fn field_box(
         &self,
         field: Stateful<Div>,
         note: Option<&'static str>,
