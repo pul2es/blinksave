@@ -24,6 +24,8 @@ const SPEED_OVER: f64 = 3.;
 
 pub struct Look {
     state: Discriminant<State>,
+    /// It was saved. A playlist can begin again after that.
+    done: bool,
     pub since: Instant,
     pub bar: Bar,
     /// Whether the bar has the colour of something that stands still.
@@ -40,6 +42,7 @@ impl Look {
     pub fn new(job: &Job, now: Instant) -> Self {
         let mut look = Self {
             state: discriminant(&job.state),
+            done: matches!(job.state, State::Saved(_)),
             since: now,
             bar: Bar::default(),
             rest: Way::done(rests(&job.state)),
@@ -56,6 +59,10 @@ impl Look {
     pub fn hear(&mut self, job: &Job, now: Instant, cx: &App) {
         let state = discriminant(&job.state);
         if state != self.state {
+            if self.done {
+                self.bar.restart();
+            }
+            self.done = matches!(job.state, State::Saved(_));
             (self.state, self.since) = (state, now);
             let told = self.told.take().map(|(line, ..)| line);
             self.saved = matches!(job.state, State::Saved(_))

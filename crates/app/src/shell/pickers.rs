@@ -69,6 +69,9 @@ impl Pick {
     }
 }
 
+/// The menu of a whole row, which no button opens.
+pub const ROW_MENU: &str = "row-menu";
+
 /// The id of a button in a row, which is also the key of its menu.
 pub fn in_row(name: &'static str, id: JobId) -> ElementId {
     ElementId::NamedInteger(name.into(), id.0)
@@ -92,7 +95,7 @@ impl Shell {
                     let _ = shell.update(cx, |this, cx| this.pick(id, Pick::Kind(KINDS[ix]), cx));
                 },
             );
-            picks.push(kinds.into_any_element());
+            picks.push(kinds.aria_label("Kind").into_any_element());
             if video {
                 picks.push(self.chip("quality", "Quality", id, quality(height), quality_menu, cx));
             }

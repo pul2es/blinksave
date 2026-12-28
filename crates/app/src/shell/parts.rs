@@ -8,11 +8,12 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, Context, Div, Element, ElementId,
-    FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Pixels, Point, Render, SharedString, Size, Stateful, StatefulInteractiveElement,
-    Styled, Svg, TextRun, Window, WindowControlArea, black, canvas, div, ease_out_quint, font,
-    point, prelude::FluentBuilder as _, relative, rgb, size, svg,
+    AccessibleAction, AnyElement, AnyView, App, AppContext as _, Bounds, BoxShadow, Context, Div,
+    Element, ElementId, FocusHandle, Font, FontFeatures, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Role, SharedString, Size,
+    Stateful, StatefulInteractiveElement, Styled, Svg, TextRun, Window, WindowControlArea, black,
+    canvas, div, ease_out_quint, font, point, prelude::FluentBuilder as _, relative, rgb, size,
+    svg,
 };
 use gpui_component::{
     FocusTrapElement as _,
@@ -427,6 +428,13 @@ pub fn caption_buttons(p: &Palette, window: &Window) -> Div {
 /// The hit area reaches the edge of the window; only the inner part shows.
 fn caption(p: &Palette, id: &'static str, name: &str, area: WindowControlArea) -> Stateful<Div> {
     let close = area == WindowControlArea::Close;
+    // Windows acts on the mouse. This is for screen readers alone.
+    let (label, act): (_, fn(&mut Window)) = match area {
+        WindowControlArea::Min => ("Minimize", |window| window.minimize_window()),
+        WindowControlArea::Max if name == "copy" => ("Restore", |window| window.zoom_window()),
+        WindowControlArea::Max => ("Maximize", |window| window.zoom_window()),
+        _ => ("Close", |window| window.remove_window()),
+    };
     let hover = if close { 0xd8354f } else { p.on_shell(0.12) };
     let pressed = if close { 0x000000 } else { p.shell_ink };
     let sign = icon(name, p.on_shell(0.78)).size(px(14.)).when(close, |d| {
@@ -442,6 +450,9 @@ fn caption(p: &Palette, id: &'static str, name: &str, area: WindowControlArea) -
         .justify_center()
         .occlude()
         .window_control_area(area)
+        .role(Role::Button)
+        .aria_label(label)
+        .on_a11y_action(AccessibleAction::Click, move |_, window, _| act(window))
         .child(
             div()
                 .id("chip")

@@ -22,7 +22,7 @@ use super::{
     line::{Line, title},
     look::Look,
     parts::{icon, small_line, tabular, tip},
-    pickers::in_row,
+    pickers::{ROW_MENU, in_row},
     picture::{Frame, length_label},
     places::{Fold, Key, part},
     words::length,
@@ -167,6 +167,19 @@ impl Shell {
             .px(px(edge))
             .opacity(shown.opacity)
             .when(shown.lit, |d| d.child(self.downloads.glide.row(key)))
+            // Its menu opens below the title.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(edge + if self.tiny() { 92. } else { 128. }))
+                    .top_0()
+                    .bottom(px(18.))
+                    .w(px(1.))
+                    .children(
+                        key.job()
+                            .and_then(|id| self.menu_anchor(&in_row(ROW_MENU, id))),
+                    ),
+            )
             .when(shown.current, |d| d.aria_active_descendant())
             .when(shown.ringed, |d| {
                 d.child(

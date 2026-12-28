@@ -121,13 +121,13 @@ impl World {
     }
 
     fn run(&mut self, commands: &Receiver<Command>) {
+        self.sum_up();
         self.tell(Update::Tools(self.tools.clone()));
         self.tell(Update::Firefox(self.firefox.clone()));
         self.tell(Update::History(self.history.clone()));
         for row in &self.rows {
             self.tell(Update::Job(row.job.clone()));
         }
-        self.sum_up();
         self.tell_order();
         loop {
             // At rest it only waits, so that the window can rest too.

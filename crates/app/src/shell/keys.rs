@@ -51,6 +51,7 @@ pub const SHORTCUTS: &[(&[&str], &str)] = &[
 ];
 
 pub fn bind_keys(cx: &mut App) {
+    super::menu::bind_keys(cx);
     fn key(keys: &'static str, action: impl Action) -> KeyBinding {
         KeyBinding::new(keys, action, Some(CONTEXT))
     }
@@ -142,6 +143,7 @@ impl Shell {
             _timer: timer,
         });
         if percent != self.settings.zoom {
+            self.close_menu(window, cx);
             self.change_settings(|settings| settings.zoom = percent, cx);
             self.fit(window);
             self.restyle(cx);
@@ -195,7 +197,16 @@ impl Shell {
                     {
                         gesture_goes_on(e.touch_phase);
                     }
-                    if phase != DispatchPhase::Capture || !e.modifiers.control {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if !e.modifiers.control {
+                        // Its button may scroll out of sight.
+                        let _ = this.update(cx, |this, cx| {
+                            if !this.menu_has(e.position) {
+                                this.close_menu(window, cx);
+                            }
+                        });
                         return;
                     }
                     cx.stop_propagation();

@@ -2,16 +2,15 @@
 //! Tab; the buttons of the row that is picked come after it.
 
 use blinksave_engine::queue::State;
-use gpui::{Context, KeyDownEvent, Window, point, px as exact};
+use gpui::{Context, KeyDownEvent, Window};
 
 use super::{
     Shell,
     menu::{Entry, Menu},
-    pickers::{in_row, whole_menu},
+    pickers::{ROW_MENU, in_row, whole_menu},
     places::Key,
     row::Act,
 };
-use crate::zoom::px;
 
 impl Shell {
     pub(super) fn enter_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -130,15 +129,12 @@ impl Shell {
             return;
         };
         let (id, ready) = (job.id, job.state == State::Ready && job.group.is_none());
-        let Some(row) = self.downloads.bounds_of(at) else {
+        // The row has the exact place for it.
+        let Some(place) = self.downloads.bounds_of(at) else {
             return;
         };
-        // Below the title.
-        let mut place = row;
-        place.origin = row.origin + point(px(140.), exact(0.));
-        place.size.height = row.size.height - px(18.);
         let (key, menu) = match ready {
-            true => (in_row("row-choices", id), whole_menu(id)),
+            true => (in_row(ROW_MENU, id), whole_menu(id)),
             false => {
                 let menu = Menu::new(
                     "Download",
@@ -163,7 +159,7 @@ impl Shell {
                         }
                     },
                 );
-                (in_row("row", id), menu)
+                (in_row(ROW_MENU, id), menu)
             }
         };
         self.open_menu(key, place, menu, true, window, cx);
