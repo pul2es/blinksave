@@ -127,13 +127,19 @@ impl Core {
             media.page
         };
         let picture = media.thumbnail.as_ref().and(self.thumbs.as_ref());
+        let mut choice = job.choice.clone();
+        if let Some(most) = choice.height {
+            // A video that has less than was asked for is remembered as what it is.
+            let mut offered = media.heights.iter().map(|(height, _)| *height);
+            choice.height = offered.find(|height| *height <= most).or(choice.height);
+        }
         let entry = HistoryEntry {
             id: 0,
             page,
             item: job.item,
             title: media.title,
             site: media.site,
-            choice: job.choice.clone(),
+            choice,
             file: file.clone(),
             when: SystemTime::now(),
             // The picture may still be on its way to this place.

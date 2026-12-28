@@ -141,8 +141,9 @@ pub fn language(code: &str) -> String {
         Some("orig") => format!("{name} (original)"),
         Some("Hans") => format!("{name} (simplified)"),
         Some("Hant") => format!("{name} (traditional)"),
-        Some(rest) => format!("{name} ({rest})"),
-        None => (*name).into(),
+        // A country. YouTube also puts the id of a sound track there, which says nothing.
+        Some(rest) if rest.len() <= 4 => format!("{name} ({rest})"),
+        Some(_) | None => (*name).into(),
     }
 }
 
