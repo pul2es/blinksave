@@ -26,6 +26,9 @@ const BETWEEN: Duration = Duration::from_secs(1);
 /// How long an antivirus may hold a file that has just arrived.
 const HELD: Duration = Duration::from_secs(15);
 const LONGEST_TEXT: u64 = 4 * 1024 * 1024;
+/// Nothing the app fetches comes near it. It keeps a mistaken server from filling the disk.
+const LARGEST_FILE: u64 = 500 * 1024 * 1024;
+const REDIRECTS: u32 = 10;
 
 #[derive(Debug)]
 pub enum NetError {
@@ -34,9 +37,18 @@ pub enum NetError {
         host: String,
         detail: String,
     },
+    /// The server could not prove who it is.
+    Insecure {
+        detail: String,
+    },
+    Proxy {
+        host: String,
+        wants_password: bool,
+    },
     Status(u16),
     /// The server's answer makes no sense here.
     Unexpected(&'static str),
+    TooLarge,
     Stopped,
     File(io::Error),
 }
@@ -46,8 +58,17 @@ impl fmt::Display for NetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             NetError::NoConnection { host, .. } => write!(f, "no connection to {host}"),
+            NetError::Insecure { .. } => {
+                f.write_str("the secure connection was refused; check the date and time")
+            }
+            NetError::Proxy {
+                host,
+                wants_password: true,
+            } => write!(f, "the proxy {host} asks for a password"),
+            NetError::Proxy { host, .. } => write!(f, "no connection through the proxy {host}"),
             NetError::Status(code) => write!(f, "the server answered with error {code}"),
             NetError::Unexpected(what) => f.write_str(what),
+            NetError::TooLarge => f.write_str("the file is larger than it can be"),
             NetError::Stopped => f.write_str("it was stopped"),
             NetError::File(error) => f.write_str(&file_reason(error)),
         }
@@ -98,7 +119,7 @@ impl Net {
 
     /// The address the server sends us on to, without going there.
     pub fn redirect(&self, url: &str) -> Result<String, NetError> {
-        let answer = self.get(url, None, 0)?;
+        let (answer, _) = self.get_one(url, None)?;
         if !answer.status().is_redirection() {
             good(answer)?;
             return Err(NetError::Unexpected("the server did not name a release"));
@@ -111,13 +132,14 @@ impl Net {
     }
 
     pub fn text(&self, url: &str) -> Result<String, NetError> {
-        let mut answer = good(self.get(url, None, 10)?)?;
+        let (answer, host) = self.get(url, None)?;
+        let mut answer = good(answer)?;
         let body = answer.body_mut().with_config().limit(LONGEST_TEXT);
-        body.read_to_string().map_err(|error| broken(url, error))
+        body.read_to_string().map_err(|error| broken(&host, error))
     }
 
     /// Downloads to `<to>.partial`, goes on with what is there from an earlier time, and gives the
-    /// file its name when it is whole. `seen` gets the bytes so far and the size, if it is known.
+    /// file its name when it is whole. Nothing over 500 MB is taken. `seen` gets the bytes so far and the size, if it is known.
     /// Whether it is the right file has to be checked afterwards.
     pub fn file(
         &self,
@@ -138,8 +160,12 @@ impl Net {
         let mut most = size();
         let mut fruitless = 0;
         while let Err(error) = self.rest_of_file(url, partial, &mut seen, stop) {
+            if let NetError::TooLarge = error {
+                let _ = fs::remove_file(partial);
+            }
             let may_pass = match error {
                 NetError::NoConnection { .. } => true,
+                NetError::Proxy { wants_password, .. } => !wants_password,
                 NetError::Status(code) => code >= 500,
                 _ => false,
             };
@@ -172,7 +198,7 @@ impl Net {
         options.create(true).write(true).truncate(false);
         let mut file = while_held(HELD, || options.open(partial)).map_err(NetError::File)?;
         let mut done = file.seek(SeekFrom::End(0)).map_err(NetError::File)?;
-        let mut answer = self.get(url, (done > 0).then_some(done), 10)?;
+        let (mut answer, host) = self.get(url, (done > 0).then_some(done))?;
 
         let range = header(&answer, CONTENT_RANGE);
         let total = match answer.status() {
@@ -189,7 +215,7 @@ impl Net {
                 }
                 // Not a part of this file at all. The next attempt begins anew.
                 file.set_len(0).map_err(NetError::File)?;
-                return Err(broken(url, "the part on disk does not fit"));
+                return Err(broken(&host, "the part on disk does not fit"));
             }
             _ => {
                 answer = good(answer)?;
@@ -200,6 +226,9 @@ impl Net {
             }
         };
 
+        if total.is_some_and(|total| total > LARGEST_FILE) {
+            return Err(NetError::TooLarge);
+        }
         seen(done, total);
         let mut body = answer.body_mut().as_reader();
         let mut buffer = vec![0; 128 * 1024];
@@ -211,38 +240,96 @@ impl Net {
                 Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(broken(url, error)),
+                Err(error) => return Err(broken(&host, error)),
             };
-            file.write_all(&buffer[..read]).map_err(NetError::File)?;
             done += read as u64;
+            if done > LARGEST_FILE {
+                return Err(NetError::TooLarge);
+            }
+            file.write_all(&buffer[..read]).map_err(NetError::File)?;
             seen(done, total);
         }
         if total.is_some_and(|total| done < total) {
-            return Err(broken(url, "the answer ended early"));
+            return Err(broken(&host, "the answer ended early"));
         }
         file.sync_all().map_err(NetError::File)
     }
 
-    fn get(
-        &self,
-        url: &str,
-        from: Option<u64>,
-        redirects: u32,
-    ) -> Result<Response<Body>, NetError> {
+    /// Follows redirects here and not in `ureq`, so that an error names the host that failed.
+    /// Returns that of the answer, too.
+    fn get(&self, url: &str, from: Option<u64>) -> Result<(Response<Body>, String), NetError> {
+        let mut url = url.to_owned();
+        for _ in 0..REDIRECTS {
+            let (answer, host) = self.get_one(&url, from)?;
+            let next = header(&answer, LOCATION).filter(|_| answer.status().is_redirection());
+            let Some(next) = next else {
+                return Ok((answer, host));
+            };
+            let next = onward(&url, next);
+            if url.starts_with("https://") && !next.starts_with("https://") {
+                let what = "the server leads to an address that is not secure";
+                return Err(NetError::Unexpected(what));
+            }
+            url = next;
+        }
+        Err(NetError::Unexpected("the server leads in a circle"))
+    }
+
+    fn get_one(&self, url: &str, from: Option<u64>) -> Result<(Response<Body>, String), NetError> {
+        let host = host(url).ok_or(NetError::Unexpected("the address makes no sense"))?;
+        let proxy = proxy_for(url, &host);
         let mut request = self.agent.get(url);
         if let Some(from) = from {
             request = request.header(RANGE, format!("bytes={from}-"));
         }
-        request
+        let answer = request
             .config()
-            .max_redirects(redirects)
-            // A secure address must not lead to an open one.
-            .https_only(url.starts_with("https://"))
-            .proxy(proxy_for(url))
+            .max_redirects(0)
+            .proxy(proxy.clone())
             .build()
-            .call()
-            .map_err(|error| broken(url, error))
+            .call();
+        match answer {
+            Ok(answer) => Ok((answer, host)),
+            Err(error) => Err(refused(&host, proxy.as_ref(), &error)),
+        }
     }
+}
+
+/// The address a redirect names. Without a host it belongs to the same server.
+fn onward(url: &str, location: String) -> String {
+    let server = url
+        .split_once("://")
+        .and_then(|(scheme, rest)| Some((scheme, rest.split('/').next()?)));
+    match server {
+        Some((scheme, _)) if location.starts_with("//") => format!("{scheme}:{location}"),
+        Some((scheme, host)) if location.starts_with('/') => format!("{scheme}://{host}{location}"),
+        _ => location,
+    }
+}
+
+/// Why no answer came.
+fn refused(host: &str, proxy: Option<&Proxy>, error: &ureq::Error) -> NetError {
+    if let ureq::Error::Io(io) = error
+        && io.kind() == io::ErrorKind::InvalidData
+        && io.to_string().contains("certificate")
+    {
+        return NetError::Insecure {
+            detail: format!("{host}: {io}"),
+        };
+    }
+    let through = |wants_password| {
+        proxy.map(|proxy| NetError::Proxy {
+            host: proxy.host().into(),
+            wants_password,
+        })
+    };
+    let by_proxy = match error {
+        ureq::Error::ConnectProxyFailed(reason) => through(reason.contains("407")),
+        // The site itself is behind the proxy, so it was the proxy that was not there.
+        ureq::Error::Io(io) if io.kind() == io::ErrorKind::ConnectionRefused => through(false),
+        _ => None,
+    };
+    by_proxy.unwrap_or_else(|| broken(host, error))
 }
 
 fn good(answer: Response<Body>) -> Result<Response<Body>, NetError> {
@@ -262,9 +349,9 @@ fn size_in(range: &str) -> Option<u64> {
     range.rsplit_once('/')?.1.parse().ok()
 }
 
-fn broken(url: &str, detail: impl fmt::Display) -> NetError {
+fn broken(host: &str, detail: impl fmt::Display) -> NetError {
     NetError::NoConnection {
-        host: host(url).unwrap_or_else(|| "the server".into()),
+        host: host.into(),
         detail: detail.to_string(),
     }
 }
@@ -275,12 +362,11 @@ fn host(url: &str) -> Option<String> {
 
 /// `HTTPS_PROXY` and its relatives, or else what the user set in Windows. It is read each time,
 /// because it changes while the app runs. A setup script (PAC) is not understood.
-fn proxy_for(url: &str) -> Option<Proxy> {
-    let host = host(url)?;
+fn proxy_for(url: &str, host: &str) -> Option<Proxy> {
     if host == "localhost" || host == "[::1]" || host.starts_with("127.") {
         return None;
     }
-    Proxy::try_from_env().or_else(|| {
+    let from_windows = || {
         let settings = windows_registry::CURRENT_USER
             .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
             .ok()?;
@@ -289,7 +375,11 @@ fn proxy_for(url: &str) -> Option<Proxy> {
         }
         let except = settings.get_string("ProxyOverride").unwrap_or_default();
         windows_proxy(&settings.get_string("ProxyServer").ok()?, &except)
-    })
+    };
+    let uri: Uri = url.parse().ok()?;
+    Proxy::try_from_env()
+        .or_else(from_windows)
+        .filter(|proxy| !proxy.is_no_proxy(&uri))
 }
 
 /// `servers` is "host:port", or "http=host:port;https=host:port" with one for each kind.

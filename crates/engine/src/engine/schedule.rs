@@ -1,0 +1,178 @@
+//! Which job runs next, and with which sign-in.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::groups;
+use super::{Core, Msg, Run, RunKind};
+use crate::queue::{Job, JobId, State};
+use crate::runner::{self, Stop, Target, Work};
+use crate::settings::FirefoxMode;
+use crate::ytdlp::{DownloadSpec, Problem, SignIn};
+
+/// Links that are read at the same time.
+const READING: usize = 3;
+/// The tools tell when they are there. Should one vanish without a word, it is seen after this.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+impl Core {
+    /// Starts what may start now.
+    pub(super) fn schedule(&mut self) {
+        if (self.no_tools).is_some_and(|since| since.elapsed() < ASK_AGAIN) {
+            return;
+        }
+        for (id, kind, sign_in, gentle) in self.next_runs() {
+            let Some(lease) = self.tools.lease() else {
+                self.no_tools = Some(Instant::now());
+                return;
+            };
+            self.no_tools = None;
+            let Some(job) = self.queue.get(id) else {
+                continue;
+            };
+            let set = (*lease).clone();
+            let done = job.done;
+            let work = self.work(job, kind, &sign_in, gentle);
+            let stop = Arc::new(Stop::default());
+            let inbox = self.inbox.clone();
+            // Fails only when the engine has ended.
+            let tell = move |news| drop(inbox.send(Msg::News(id, news)));
+            let limits = self.limits.clone();
+            if let Err(error) = runner::start(work, lease, limits, stop.clone(), tell) {
+                let problem = Problem::Other(error.to_string());
+                self.change(id, |job| job.state = State::Failed(problem));
+                continue;
+            }
+            let run = Run {
+                kind,
+                stop,
+                sign_in,
+                gentle,
+                tools: set,
+                done,
+                after: None,
+            };
+            self.runs.insert(id, run);
+            if kind == RunKind::Download {
+                self.change(id, |job| job.state = State::Starting);
+            }
+        }
+    }
+
+    fn next_runs(&self) -> Vec<(JobId, RunKind, SignIn, bool)> {
+        let running = |kind| self.runs.values().filter(|run| run.kind == kind).count();
+        let mut reading = running(RunKind::Probe);
+        let mut downloading = running(RunKind::Download);
+        // Jobs that show one account to YouTube go one after the other.
+        let mut account_busy = self.runs.values().any(|run| run.gentle);
+        let at_once = self.settings.get().at_once as usize;
+        let headers = groups::headers(&self.queue);
+        let mut next = Vec::new();
+        for job in self.queue.jobs() {
+            let attempt = self.attempts.get(&job.id);
+            // A stopped run that has not answered yet still uses the work folder.
+            let busy = self.runs.contains_key(&job.id) || attempt.is_some_and(|a| a.held);
+            if busy || headers.contains(&job.id) {
+                continue;
+            }
+            let urgent = attempt.is_some_and(|attempt| attempt.urgent);
+            let kind = match job.state {
+                State::Finishing(_) => RunKind::Finish,
+                State::Reading if reading < READING => RunKind::Probe,
+                State::Waiting if downloading < at_once || urgent => RunKind::Download,
+                _ => continue,
+            };
+            let sign_in = match kind {
+                RunKind::Finish => SignIn::None,
+                RunKind::Probe | RunKind::Download => self.sign_in_for(job),
+            };
+            let gentle = sign_in != SignIn::None && is_youtube(&job.url);
+            if gentle && account_busy {
+                continue;
+            }
+            account_busy |= gentle;
+            match kind {
+                RunKind::Probe => reading += 1,
+                RunKind::Download => downloading += 1,
+                RunKind::Finish => {}
+            }
+            next.push((job.id, kind, sign_in, gentle));
+        }
+        next
+    }
+
+    fn work(&self, job: &Job, kind: RunKind, sign_in: &SignIn, gentle: bool) -> Work {
+        let media = job.media.as_ref();
+        let target = Target {
+            folder: job.folder.clone(),
+            title: media.map(|media| media.title.clone()).unwrap_or_default(),
+            id: media.map(|media| media.id.clone()).unwrap_or_default(),
+        };
+        let work_dir = self.work_dir(job.id);
+        match kind {
+            RunKind::Probe => Work::Probe {
+                url: job.url.clone(),
+                sign_in: sign_in.clone(),
+                playlist: self.attempts.get(&job.id).is_some_and(|a| a.whole),
+            },
+            RunKind::Download => Work::Download {
+                spec: DownloadSpec {
+                    url: job.url.clone(),
+                    item: job.item,
+                    choice: job.choice.clone(),
+                    sign_in: sign_in.clone(),
+                    work_dir,
+                    format_id: job.format_id.clone(),
+                    live: job.is_live(),
+                    gentle,
+                },
+                target,
+                done: job.done,
+                total: job.total,
+            },
+            RunKind::Finish => Work::Finish {
+                work_dir,
+                kind: job.choice.kind,
+                target,
+            },
+        }
+    }
+
+    pub(super) fn work_dir(&self, id: JobId) -> PathBuf {
+        self.jobs_dir.join(id.0.to_string())
+    }
+
+    fn sign_in_for(&self, job: &Job) -> SignIn {
+        let settings = self.settings.get();
+        let profile = &settings.firefox_profile;
+        let wanted = match settings.firefox {
+            FirefoxMode::Never => return SignIn::None,
+            FirefoxMode::Always => self.firefox.has_cookies(profile.as_deref()),
+            FirefoxMode::WhenNeeded => false,
+        };
+        let asked = self.attempts.get(&job.id).is_some_and(|a| a.firefox);
+        match &job.sign_in {
+            // What worked before is kept.
+            SignIn::Firefox { .. } => job.sign_in.clone(),
+            SignIn::None if wanted || asked => SignIn::Firefox {
+                profile: profile.clone(),
+            },
+            SignIn::None => SignIn::None,
+        }
+    }
+}
+
+fn is_youtube(url: &str) -> bool {
+    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split(':').next().unwrap_or_default();
+    let host = host.to_ascii_lowercase();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+        .iter()
+        .any(|site| {
+            host.strip_suffix(site)
+                .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+        })
+}

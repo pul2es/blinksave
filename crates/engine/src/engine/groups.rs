@@ -1,0 +1,190 @@
+//! Playlists: the header, its videos, and what the header says about them.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::queue::{Job, JobId, Queue, SavedFile, State};
+use crate::ytdlp::{Media, SignIn};
+
+/// What one video counts in the bar of its playlist.
+const SHARE: u64 = 1000;
+
+/// The videos of a header, or none for an ordinary job.
+pub(super) fn videos(queue: &Queue, header: JobId) -> Vec<JobId> {
+    let jobs = queue.jobs().iter();
+    jobs.filter(|job| job.group == Some(header))
+        .map(|job| job.id)
+        .collect()
+}
+
+pub(super) fn headers(queue: &Queue) -> HashSet<JobId> {
+    queue.jobs().iter().filter_map(|job| job.group).collect()
+}
+
+/// The videos of a playlist that was just read, all `Ready`.
+pub(super) fn make_videos(queue: &mut Queue, header: &Job, list: &Media) -> Vec<Job> {
+    let video = |entry: &crate::ytdlp::Entry| {
+        let choice = header.choice.clone();
+        let mut job = Job::new(
+            queue.new_id(),
+            entry.page.clone(),
+            choice,
+            header.folder.clone(),
+        );
+        job.item = entry.item;
+        job.group = Some(header.id);
+        job.sign_in = header.sign_in.clone();
+        job.state = State::Ready;
+        job.media = Some(Media {
+            title: entry.title.clone(),
+            site: list.site.clone(),
+            page: entry.page.clone(),
+            seconds: entry.seconds,
+            thumbnail: entry.thumbnail.clone(),
+            ..Media::default()
+        });
+        job
+    };
+    list.entries.iter().map(video).collect()
+}
+
+/// Puts every video behind its header, in the order they have now.
+pub(super) fn tidy_order(queue: &mut Queue) {
+    let mut videos: HashMap<JobId, Vec<JobId>> = HashMap::new();
+    for job in queue.jobs() {
+        if let Some(header) = job.group {
+            videos.entry(header).or_default().push(job.id);
+        }
+    }
+    let mut order = Vec::new();
+    for job in queue.jobs().iter().filter(|job| job.group.is_none()) {
+        order.push(job.id);
+        order.extend(videos.remove(&job.id).unwrap_or_default());
+    }
+    queue.set_order(&order);
+}
+
+/// Moves a job to this place among those of its level: a video among the videos of its playlist,
+/// anything else among the rows without the videos.
+pub(super) fn move_to(queue: &mut Queue, id: JobId, place: usize) {
+    let Some(group) = queue.get(id).map(|job| job.group) else {
+        return;
+    };
+    let others = queue.jobs().iter();
+    let others: Vec<JobId> = others
+        .filter(|job| job.group == group && job.id != id)
+        .map(|job| job.id)
+        .collect();
+    let next = others.get(place).copied();
+    let mut order = queue.order();
+    order.retain(|other| *other != id);
+    let at = next.and_then(|next| order.iter().position(|other| *other == next));
+    order.insert(at.unwrap_or(order.len()), id);
+    queue.set_order(&order);
+    tidy_order(queue);
+}
+
+/// Brings the headers of these jobs up to date and gives those that changed.
+pub(super) fn refresh(queue: &mut Queue, changed: &HashSet<JobId>) -> Vec<JobId> {
+    let mut told = Vec::new();
+    for id in changed {
+        let videos: Vec<&Job> = (queue.jobs().iter())
+            .filter(|job| job.group == Some(*id))
+            .collect();
+        let Some(header) = queue.get(*id).filter(|_| !videos.is_empty()) else {
+            continue;
+        };
+        let done = videos.iter().map(|job| share(job)).sum();
+        let total = Some(videos.len() as u64 * SHARE);
+        let speeds = || videos.iter().filter_map(|job| job.speed);
+        let speed = speeds().next().is_some().then(|| speeds().sum());
+        let state = state(header, &videos, done);
+        let same = header.state == state
+            && (header.done, header.total, header.speed) == (done, total, speed);
+        if !same {
+            queue.edit(*id, |header| {
+                (header.done, header.total, header.speed) = (done, total, speed);
+                header.state = state;
+            });
+            told.push(*id);
+        }
+    }
+    told
+}
+
+fn share(job: &Job) -> u64 {
+    match (&job.state, job.total) {
+        (State::Saved(_), _) => SHARE,
+        (_, Some(total)) if total > 0 => {
+            (job.done.min(total) as u128 * u128::from(SHARE) / u128::from(total)) as u64
+        }
+        _ => 0,
+    }
+}
+
+/// The first of these that is true of any video.
+fn state(header: &Job, videos: &[&Job], done: u64) -> State {
+    let any = |is: fn(&State) -> bool| videos.iter().any(|job| is(&job.state));
+    let first = |is: fn(&State) -> bool| {
+        let found = videos.iter().find(|job| is(&job.state));
+        found.map(|job| job.state.clone())
+    };
+    if any(|state| matches!(state, State::Running | State::Live | State::Finishing(_))) {
+        return State::Running;
+    }
+    if any(|state| *state == State::Starting) {
+        // Between two videos the list goes on.
+        return if done > 0 {
+            State::Running
+        } else {
+            State::Starting
+        };
+    }
+    if any(|state| *state == State::Pausing) {
+        return State::Pausing;
+    }
+    if any(|state| *state == State::Waiting) {
+        return State::Waiting;
+    }
+    let offline = videos.iter().filter_map(|job| match job.state {
+        State::Offline { again_at } => Some(again_at),
+        _ => None,
+    });
+    if let Some(again_at) = offline.min() {
+        return State::Offline { again_at };
+    }
+    if any(|state| *state == State::Paused) {
+        return State::Paused;
+    }
+    if let Some(failed) = first(|state| matches!(state, State::Failed(_))) {
+        return failed;
+    }
+    if any(|state| !matches!(state, State::Saved(_))) {
+        return State::Ready;
+    }
+    let mut all = SavedFile {
+        path: header.folder.clone(),
+        bytes: 0,
+        without_subs: false,
+    };
+    for job in videos {
+        if let State::Saved(file) = &job.state {
+            all.bytes += file.bytes;
+            all.without_subs |= file.without_subs;
+        }
+    }
+    State::Saved(all)
+}
+
+/// The sign-in that worked for one video is used for the others that have not begun.
+pub(super) fn share_sign_in(queue: &mut Queue, header: JobId, sign_in: &SignIn) -> Vec<JobId> {
+    let waiting: Vec<JobId> = (queue.jobs().iter())
+        .filter(|job| job.group == Some(header) && job.sign_in == SignIn::None)
+        .filter(|job| matches!(job.state, State::Ready | State::Waiting | State::Paused))
+        .filter(|job| job.format_id.is_none())
+        .map(|job| job.id)
+        .collect();
+    for id in &waiting {
+        queue.edit(*id, |job| job.sign_in = sign_in.clone());
+    }
+    waiting
+}

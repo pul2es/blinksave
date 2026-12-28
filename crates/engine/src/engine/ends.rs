@@ -1,0 +1,377 @@
+//! What a run has told, and what follows from it.
+
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use super::{After, Core, Msg, Run, RunKind, groups};
+use crate::api::{Note, Update};
+use crate::firefox;
+use crate::history::HistoryEntry;
+use crate::queue::{Job, JobId, SavedFile, State, Step};
+use crate::runner::{End, News};
+use crate::settings::FirefoxMode;
+use crate::tools::{Channel, CheckResult, Why};
+use crate::ytdlp::{Media, Problem, SignIn};
+
+/// How often a job that got stuck is tried again.
+const STUCK: u32 = 3;
+/// One failed job after the other must not ask for a newer yt-dlp each time.
+const LOOK_AGAIN: Duration = Duration::from_secs(10 * 60);
+
+impl Core {
+    pub(super) fn news(&mut self, id: JobId, news: News) {
+        match news {
+            News::Formats { title, format_id } => {
+                if let Some(sign_in) = self.runs.get(&id).map(|run| run.sign_in.clone()) {
+                    self.sign_in_worked(id, &sign_in);
+                }
+                self.begun(id, &title, format_id);
+            }
+            News::Progress { done, total, speed } => {
+                let runs = |state: &State| matches!(state, State::Running | State::Live);
+                if self.queue.get(id).is_some_and(|job| runs(&job.state)) {
+                    // Not `change`, since progress alone is written less often.
+                    self.queue.edit(id, |job| {
+                        (job.done, job.total, job.speed) = (done, total, speed);
+                    });
+                    self.outbox.job(id);
+                    let group = self.queue.get(id).and_then(|job| job.group);
+                    self.changed_groups.extend(group);
+                }
+            }
+            News::Step(step) => self.change(id, |job| {
+                if matches!(job.state, State::Running | State::Finishing(_)) {
+                    job.state = State::Finishing(step);
+                    job.speed = None;
+                }
+            }),
+            News::Ended(end) => self.ended(id, end),
+        }
+    }
+
+    fn begun(&mut self, id: JobId, title: &str, format_id: String) {
+        self.change(id, |job| {
+            job.format_id = Some(format_id);
+            if let Some(media) = &mut job.media
+                && (media.title.is_empty() || media.title == media.page)
+                && !title.is_empty()
+            {
+                media.title = title.into();
+            }
+            if job.state == State::Starting {
+                job.state = if job.is_live() {
+                    State::Live
+                } else {
+                    State::Running
+                };
+            }
+        });
+    }
+
+    fn ended(&mut self, id: JobId, end: End) {
+        let Some(run) = self.runs.remove(&id) else {
+            return;
+        };
+        match end {
+            End::Stopped => self.change(id, |job| match run.after {
+                Some(After::Pause) => job.state = State::Paused,
+                Some(After::Go) => job.state = State::Waiting,
+                Some(After::Keep) | None => {}
+            }),
+            End::Saved(file) => self.saved(id, file),
+            // What was told to a hidden job is told again when it comes back. The same goes for
+            // one that failed in the moment it was stopped.
+            _ if self.queue.get(id).is_none() || run.after.is_some() => {
+                self.change(id, |job| {
+                    if job.state == State::Pausing {
+                        job.state = State::Paused;
+                    }
+                });
+            }
+            End::Read(media) => self.read(id, &run, *media),
+            End::Cut => self.change(id, |job| {
+                job.state = State::Finishing(Step::Joining);
+                job.speed = None;
+            }),
+            End::Failed(problem) => self.failed(id, &run, problem),
+        }
+        self.drop_forgotten();
+    }
+
+    fn saved(&mut self, id: JobId, file: SavedFile) {
+        let Some(job) = self.job(id) else {
+            return;
+        };
+        let media = job.media.clone().unwrap_or_default();
+        let page = if media.page.is_empty() {
+            job.url.clone()
+        } else {
+            media.page
+        };
+        let picture = media.thumbnail.as_ref().and(self.thumbs.as_ref());
+        let entry = HistoryEntry {
+            id: 0,
+            page,
+            item: job.item,
+            title: media.title,
+            site: media.site,
+            choice: job.choice.clone(),
+            file: file.clone(),
+            when: SystemTime::now(),
+            // The picture may still be on its way to this place.
+            thumbnail: (job.thumb.clone())
+                .or_else(|| picture.map(|thumbs| thumbs.path(&job.url, job.item))),
+        };
+        // First, so that no file is saved that nobody can find again.
+        self.history.add(entry);
+        self.outbox.history();
+        self.change(id, |job| {
+            job.done = file.bytes;
+            job.total = Some(file.bytes);
+            job.speed = None;
+            job.state = State::Saved(file);
+        });
+        self.attempts.remove(&id);
+        self.saved += 1;
+        self.discard(id);
+    }
+
+    fn read(&mut self, id: JobId, run: &Run, media: Media) {
+        if run.kind != RunKind::Probe {
+            return;
+        }
+        self.sign_in_worked(id, &run.sign_in);
+        let attempt = self.attempts.remove(&id).unwrap_or_default();
+        let starts = attempt.start || self.settings.get().start_at_once;
+        let state = if starts { State::Waiting } else { State::Ready };
+        self.change(id, |job| {
+            let offered = |lang: &str| media.subs.iter().any(|sub| sub.lang == lang);
+            // The last choice may name languages this video does not have.
+            if media.entries.is_empty() {
+                job.choice.subs.retain(|sub| offered(&sub.lang));
+            }
+            job.media = Some(media.clone());
+            job.state = state.clone();
+        });
+        let Some(header) = self.queue.get(id).cloned() else {
+            return;
+        };
+        self.fetch_picture(&header);
+        if media.entries.is_empty() {
+            return;
+        }
+        let mut videos = groups::make_videos(&mut self.queue, &header, &media);
+        for video in &mut videos {
+            video.state = state.clone();
+            self.fetch_picture(video);
+        }
+        let ids: Vec<JobId> = videos.iter().map(|job| job.id).collect();
+        self.queue.insert_after(id, videos);
+        for id in ids {
+            self.touch(id);
+        }
+        self.outbox.order();
+    }
+
+    pub(super) fn fetch_picture(&self, job: &Job) {
+        let url = job.media.as_ref().and_then(|media| media.thumbnail.clone());
+        if let (Some(url), Some(thumbs)) = (url, &self.thumbs) {
+            thumbs.fetch(job.id, url, thumbs.path(&job.url, job.item));
+        }
+    }
+
+    /// The site has given what was asked, so the way it was asked is kept.
+    fn sign_in_worked(&mut self, id: JobId, sign_in: &SignIn) {
+        if *sign_in == SignIn::None || self.job(id).is_none_or(|job| job.sign_in == *sign_in) {
+            return;
+        }
+        self.change(id, |job| job.sign_in = sign_in.clone());
+        if let Some(header) = self.queue.get(id).and_then(|job| job.group) {
+            for id in groups::share_sign_in(&mut self.queue, header, sign_in) {
+                self.touch(id);
+            }
+        }
+        if !self.settings.get().firefox_told {
+            let mut settings = self.settings.get().clone();
+            settings.firefox_told = true;
+            self.settings.set(settings.clone());
+            self.outbox.send(Update::Settings(settings));
+            self.outbox.note(Note::UsedFirefox(id));
+        }
+    }
+
+    fn failed(&mut self, id: JobId, run: &Run, problem: Problem) {
+        let advanced = self.queue.get(id).is_some_and(|job| job.done > run.done);
+        let attempt = self.attempts.entry(id).or_default();
+        attempt.urgent = false;
+        if advanced {
+            attempt.offline = 0;
+            attempt.stuck = 0;
+        }
+        let with_firefox = run.sign_in != SignIn::None;
+        let mut again = false;
+        let mut verdict = problem.clone();
+        match problem {
+            // The recording is there, and trying again changes nothing.
+            _ if run.kind == RunKind::Finish => {}
+            Problem::NeedsSignIn if !with_firefox => {
+                let settings = self.settings.get();
+                if settings.firefox != FirefoxMode::Never {
+                    let profile = settings.firefox_profile.clone();
+                    self.look_for_firefox();
+                    again = self.firefox.has_cookies(profile.as_deref());
+                    self.attempts.entry(id).or_default().firefox = again;
+                    if !again {
+                        verdict = Problem::FirefoxMissing;
+                    }
+                }
+            }
+            Problem::CookiesStale => {
+                again = with_firefox && !attempt.stale;
+                attempt.stale = true;
+                verdict = Problem::NeedsSignIn;
+            }
+            Problem::Network => {
+                let waits = &self.limits.waits;
+                let wait = waits.get(attempt.offline).or(waits.last()).copied();
+                attempt.offline += 1;
+                return self.wait_offline(id, wait.unwrap_or_default());
+            }
+            Problem::Stuck if attempt.stuck < STUCK => {
+                attempt.stuck += 1;
+                let wait = self.limits.waits.first().copied();
+                return self.wait_offline(id, wait.unwrap_or_default());
+            }
+            Problem::SiteChanged if !attempt.looked => {
+                attempt.looked = true;
+                attempt.held = true;
+                let used = run.tools.clone();
+                let recent = |at: Instant| at.elapsed() < LOOK_AGAIN;
+                let why = (!self.nothing_newer.is_some_and(recent)).then_some(Why::JobFailed);
+                self.change(id, |job| job.state = goes_on(job));
+                return self.look_for_newer(id, used, why);
+            }
+            _ => {}
+        }
+        self.change(id, |job| {
+            job.speed = None;
+            job.state = if again {
+                goes_on(job)
+            } else {
+                State::Failed(verdict)
+            };
+        });
+    }
+
+    fn wait_offline(&mut self, id: JobId, wait: Duration) {
+        let again_at = SystemTime::now() + wait;
+        self.change(id, |job| {
+            job.speed = None;
+            job.state = State::Offline { again_at };
+        });
+    }
+
+    /// Jobs whose wait for the connection is over go back into the line.
+    pub(super) fn wake_offline(&mut self) {
+        let now = SystemTime::now();
+        let longest = self.limits.waits.iter().max().copied().unwrap_or_default();
+        let is_over = |job: &&Job| match job.state {
+            // A clock that was set back must not make the wait longer.
+            State::Offline { again_at } => again_at
+                .duration_since(now)
+                .map_or(true, |left| left.is_zero() || left > longest),
+            _ => false,
+        };
+        let headers = groups::headers(&self.queue);
+        let jobs = self.queue.jobs().iter().filter(is_over);
+        let over: Vec<JobId> = jobs
+            .map(|job| job.id)
+            .filter(|id| !headers.contains(id))
+            .collect();
+        for id in over {
+            self.change(id, |job| job.state = goes_on(job));
+        }
+    }
+
+    pub(super) fn look_for_firefox(&mut self) {
+        let found = firefox::find_in(&self.firefox_places);
+        if found != self.firefox {
+            self.firefox = found.clone();
+            self.outbox.send(Update::Firefox(found));
+        }
+    }
+
+    /// Asks for a newer yt-dlp on a thread of its own, since that can take minutes. Without a
+    /// `why` it only compares with what is there by now.
+    pub(super) fn look_for_newer(
+        &mut self,
+        job: JobId,
+        used: crate::ytdlp::ToolSet,
+        why: Option<Why>,
+    ) {
+        let tools = Arc::clone(&self.tools);
+        let inbox = self.inbox.clone();
+        let look = move || {
+            let found = why.map(|why| tools.check(why)) == Some(CheckResult::Updated);
+            // An update may have come while the job ran.
+            let newer = found || tools.lease().is_some_and(|lease| *lease != used);
+            let _ = inbox.send(Msg::Looked { job, newer });
+        };
+        let started = thread::Builder::new().name("tools-job".into()).spawn(look);
+        if started.is_err() {
+            self.looked(job, false);
+        }
+    }
+
+    pub(super) fn looked(&mut self, id: JobId, newer: bool) {
+        self.nothing_newer = (!newer).then(Instant::now);
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return;
+        };
+        let was_held = std::mem::take(&mut attempt.held);
+        let waits = |job: &Job| matches!(job.state, State::Waiting | State::Reading);
+        if was_held && !newer && self.queue.get(id).is_some_and(waits) {
+            self.change(id, |job| job.state = State::Failed(Problem::SiteChanged));
+        }
+    }
+
+    /// The user wants the nightly yt-dlp for a job that failed. It is tried again if there is one.
+    pub(super) fn try_nightly(&mut self, id: JobId) {
+        let failed = |job: &Job| matches!(job.state, State::Failed(_));
+        if self.queue.get(id).is_none_or(|job| !failed(job)) {
+            return;
+        }
+        let mut settings = self.settings.get().clone();
+        let used = self.tools.lease().map(|lease| (*lease).clone());
+        if settings.channel != Channel::Nightly {
+            settings.channel = Channel::Nightly;
+            self.settings.set(settings);
+            self.settings_changed();
+        }
+        let videos = groups::videos(&self.queue, id);
+        let ids = if videos.is_empty() { vec![id] } else { videos };
+        for id in ids {
+            if !self.queue.get(id).is_some_and(failed) {
+                continue;
+            }
+            let attempt = self.attempts.entry(id).or_default();
+            attempt.renew();
+            attempt.looked = true;
+            if let Some(used) = &used {
+                attempt.held = true;
+                self.look_for_newer(id, used.clone(), Some(Why::Asked));
+            }
+            self.change(id, |job| job.state = goes_on(job));
+        }
+    }
+}
+
+/// The state in which a job is taken up again: its link is read, or it waits for its turn.
+pub(super) fn goes_on(job: &Job) -> State {
+    if job.media.is_none() {
+        State::Reading
+    } else {
+        State::Waiting
+    }
+}

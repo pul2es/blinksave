@@ -90,6 +90,8 @@ impl Failures {
                 1 => MINUTE,
                 2 => 5 * MINUTE,
                 3 => 30 * MINUTE,
+                // Without a tool the app is of no use, so it does not rest for half a day.
+                _ if looks.iter().any(|(_, look)| look.missing) => 30 * MINUTE,
                 _ => NORMAL,
             };
             return Some(left(at, wait, now));
@@ -257,11 +259,14 @@ mod tests {
 
         for wait in [MINUTE, 5 * MINUTE, 30 * MINUTE, NORMAL, NORMAL] {
             failures.add(Why::Timer, start);
-            assert_eq!(failures.next(&with_missing, true, start), Some(wait));
+            assert_eq!(failures.next(&looks, true, start), Some(wait));
             assert_eq!(
                 failures.next(&looks, true, start + wait),
                 Some(Duration::ZERO)
             );
+            // Nobody waits half a day for a tool that is missing.
+            let short = wait.min(30 * MINUTE);
+            assert_eq!(failures.next(&with_missing, true, start), Some(short));
         }
         failures.clear();
         failures.add(Why::Asked, start);
