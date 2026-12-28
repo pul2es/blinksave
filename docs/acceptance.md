@@ -111,7 +111,7 @@ behind.
 - Windows 10, other graphics cards, more than one screen, and a slow line.
 - A screen reader.
 - The question of the uninstaller whether to keep the settings and the history.
-- An update from GitHub itself, as there is no release yet.
+- An update from GitHub itself, before the first release.
 
 ## 0.2.0: files for editing
 
@@ -142,5 +142,6 @@ Limits:
 - In trials under heavy load the process ended late in a few of some 230 closes. The app itself was done by
   then, and the cause is not known.
 
-Not tried: opening the files in DaVinci Resolve or After Effects, dragging with a real mouse or into
-these programs or Explorer, encoders of Intel and AMD, a real HDR film, a disk that is full.
+One person has also used it by hand with DaVinci Resolve and was content. That was not measured.
+
+Not tried: After Effects, drags into Explorer, encoders of Intel and AMD, a real HDR film, a disk that is full.

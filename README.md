@@ -2,13 +2,30 @@
 
 A light Windows app that saves video and sound from links. The interface is written in Rust with [GPUI](https://www.gpui.rs); there is no browser inside.
 
-It uses [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org) and [Deno](https://deno.com) as separate programs. The app fetches them from their official releases, checks them and keeps them up to date.
-
-- **Prepare for editing** (off at first): videos are saved as H.264 MP4 with an even frame rate and simple names, for programs such as DaVinci Resolve and After Effects. What fits already is not touched; the rest is converted, which takes longer and makes larger files.
-- **WAV** for sound, 48 kHz and 16 bit.
+- Paste a link, choose the quality, download. Playlists, subtitles and several downloads at once.
+- MP4, MKV or WebM for video; M4A, MP3, Opus or WAV for sound.
 - **Drag a saved file** from its card into another program, like a file from a folder.
+- **Prepare for editing** (off at first): videos are saved as H.264 MP4 with an even frame rate and simple names, for programs such as DaVinci Resolve and After Effects. What fits already is not touched; the rest is converted. That takes longer, HDR becomes ordinary colours, and the files are often 2 to 4 times as large.
 
-**In the making:** there is no release yet.
+## Install
+
+Windows 11, 64-bit. It should also run on Windows 10, but nobody has tried that yet.
+
+1. Get `Blinksave-Setup.exe` from the [latest release](https://github.com/pul2es/blinksave/releases/latest) and start it. It installs for you only and needs no administrator.
+2. Windows may warn of an unknown publisher, because the program has no paid signature. If you took it from the page above: `More info`, then `Run anyway`.
+3. At its first start the app fetches its tools, about 160 MB: [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org) and [Deno](https://deno.com), from their official releases. It checks them and keeps them up to date.
+
+To use it without installing, unpack `blinksave-x64.zip` into a folder of its own.
+
+New versions of the app are looked for here on GitHub and are put in only if their signature is right. Settings can turn that off.
+
+## Videos that need an account
+
+Some sites show a video only to people who are signed in. Sign in to the site in Firefox, and Blinksave uses that sign-in when a site refuses a guest. It does not save your cookies. A site may limit an account that downloads a lot. `Settings` can turn this off.
+
+Save only what you have the right to save.
+
+What was tried, what was not, and the known limits are in [docs/acceptance.md](docs/acceptance.md).
 
 ## Build
 
