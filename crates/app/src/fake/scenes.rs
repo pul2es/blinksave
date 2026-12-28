@@ -350,6 +350,10 @@ fn titles(world: &mut World) {
         "🎬 Making of 🐰 the big meadow 🌿 (4K, 60 fps) 🎧",
         "Averyveryverylongwordwithoutanyspaceinitthatcannotbebrokenanywhereatallinthewholeroworwindow",
         "Как снимали открытое кино",
+        "How we say سلام and שלום (2 words) in one film",
+        "أفضل 10 أفلام في 2024 (الجزء 3): Big Buck Bunny!",
+        "איך צילמנו את הסרט הפתוח הראשון ב-2008, פרק 2",
+        "פרק 12 🎬 כל מה שרציתם לדעת על Blender, על אנימציה, על תאורה ועל עריכה, מההתחלה ועד הסוף, עם כל האורחים וכל השאלות",
     ];
     for (ix, title) in titles.into_iter().enumerate() {
         let state = match ix {
