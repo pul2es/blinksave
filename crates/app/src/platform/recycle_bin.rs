@@ -93,9 +93,11 @@ unsafe fn came_from(item: &IShellItem2, path: &Path) -> bool {
     let same = |a: Option<&str>, b: Option<&std::ffi::OsStr>| {
         a.map(str::to_lowercase) == b.map(|b| b.to_string_lossy().to_lowercase())
     };
-    // Windows may be set to hide the ending. In the bin the file has another
-    // name, but the same ending.
-    let name = name.as_deref();
+    // The name can come with the whole path that it had. Windows may be set to
+    // hide the ending; in the bin the file has another name, but the same
+    // ending.
+    let name = name.as_deref().map(Path::new);
+    let name = name.and_then(|name| name.file_name()?.to_str());
     same(folder.as_deref(), path.parent().map(Path::as_os_str))
         && (same(name, path.file_name()) || same(name, path.file_stem()))
         && now.is_some_and(|now| {

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use blinksave_engine::{
     api::Command,
+    app_update::AppUpdateState,
     tools::{Busy, Channel, Tool, ToolStatus},
 };
 use gpui::{
@@ -31,21 +32,6 @@ const LONG: Duration = Duration::from_secs(20);
 /// The order in which they are named.
 const NAMED: [Tool; 3] = [Tool::YtDlp, Tool::Ffmpeg, Tool::Deno];
 
-/// How far the updater of the app is.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppUpdate {
-    /// This is the newest version.
-    Same,
-    Downloading {
-        done: u64,
-        total: u64,
-    },
-    /// The version that a restart puts in.
-    Ready(String),
-    /// A whole sentence for the user.
-    Failed(String),
-}
-
 /// `Check for updates` was pressed.
 pub(super) struct Asked {
     /// It takes so long that the row says it.
@@ -54,7 +40,7 @@ pub(super) struct Asked {
 }
 
 impl Shell {
-    pub fn set_app_update(&mut self, state: AppUpdate, cx: &mut Context<Self>) {
+    pub(super) fn set_app_update(&mut self, state: AppUpdateState, cx: &mut Context<Self>) {
         self.app_update = Some(state);
         self.settings_page.app_asked = None;
         cx.notify();
@@ -71,12 +57,24 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> [Stateful<Div>; 5] {
         let settings = &self.settings;
-        let app = self.on_off("app-updates", settings.app_updates, cx, |settings, on| {
-            settings.app_updates = on;
-        });
-        let tools = self.on_off("tool-updates", settings.tool_updates, cx, |settings, on| {
-            settings.tool_updates = on;
-        });
+        let app = self.on_off(
+            "app-updates",
+            "Update the app automatically",
+            settings.app_updates,
+            cx,
+            |settings, on| {
+                settings.app_updates = on;
+            },
+        );
+        let tools = self.on_off(
+            "tool-updates",
+            "Update tools automatically",
+            settings.tool_updates,
+            cx,
+            |settings, on| {
+                settings.tool_updates = on;
+            },
+        );
         let channels = [Channel::Stable, Channel::Nightly];
         let pick = change(cx, move |this, ix: usize, _, cx| {
             this.change_settings(|settings| settings.channel = channels[ix], cx);
@@ -88,7 +86,8 @@ impl Shell {
             Size::Settings,
             &self.palette,
             pick,
-        );
+        )
+        .aria_label("yt-dlp channel");
         [
             self.app_row(window, cx),
             self.setting(
@@ -136,20 +135,20 @@ impl Shell {
         };
         let slow = is_slow(&self.settings_page.app_asked);
         let (row, control) = match &self.app_update {
-            Some(AppUpdate::Ready(version)) => {
+            Some(AppUpdateState::Ready(new)) => {
                 let row = row("Without a restart it is put in at the next start".into())
-                    .named(format!("{} is ready", app_named(version)));
+                    .named(format!("{} is ready", app_named(&new.version)));
                 let restart = button("restart", "Restart to update", false, p)
                     .on_click(cx.listener(|this, _, _, cx| this.restart_to_update(cx)));
                 (row, restart)
             }
-            Some(AppUpdate::Downloading { done, total }) => {
+            Some(AppUpdateState::Downloading { done, total }) => {
                 let about = format!("Getting a newer version, {}", size_of(*done, *total));
                 (row(about.into()), check(true))
             }
             _ if slow => (row("Looking for a newer version...".into()), check(true)),
-            Some(AppUpdate::Same) => (row("This is the newest version".into()), check(false)),
-            Some(AppUpdate::Failed(problem)) => {
+            Some(AppUpdateState::Same) => (row("This is the newest version".into()), check(false)),
+            Some(AppUpdateState::Failed(problem)) => {
                 let row = row(SharedString::default()).problem(problem.clone());
                 (row, check(false))
             }

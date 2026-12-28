@@ -18,7 +18,7 @@ use gpui_component::input::Input;
 
 use super::{
     Shell,
-    controls::{row_button, small_button},
+    controls::{row_button, small_button, small_menu_button},
     history_lines::{DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What},
     looking::{Looking, went_away},
     menu::{Entry, Menu},
@@ -732,11 +732,8 @@ impl Shell {
         let (again_click, show) = (act(Do::Again), act(Do::ShowInFolder));
         let more = if lit {
             let open = self.menu_open(&key);
-            let pressed = p.over(0.18);
-            let button = small_button(key.clone(), "dots-three", p)
+            let button = small_menu_button(key.clone(), "dots-three", open, p)
                 .aria_label("More")
-                .aria_expanded(open)
-                .when(open, |d| d.bg(pressed).hover(move |d| d.bg(pressed)))
                 .when(!open, |d| d.tooltip(tip(p, "More", "")));
             self.opens_menu(button, key, move || history_menu(id), cx)
                 .into_any_element()

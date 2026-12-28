@@ -52,7 +52,23 @@ pub fn small_sign(name: &str, p: &Palette) -> Svg {
 }
 
 pub fn small_button_with(id: impl Into<ElementId>, sign: Lively, p: &Palette) -> Stateful<Div> {
-    let (hover, pressed) = (p.over(0.1), p.over(PRESSED));
+    small(id, sign, false, p)
+}
+
+/// A small button for a menu. It stays pressed while the menu is `open`.
+pub fn small_menu_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    open: bool,
+    p: &Palette,
+) -> Stateful<Div> {
+    small(id, Lively::new(small_sign(name, p)), open, p)
+        .aria_expanded(open)
+        .when(open, |d| d.bg(p.over(PRESSED)))
+}
+
+fn small(id: impl Into<ElementId>, sign: Lively, open: bool, p: &Palette) -> Stateful<Div> {
+    let (hover, pressed) = (p.over(if open { PRESSED } else { 0.1 }), p.over(PRESSED));
     let button = control(id, Role::Button, rgb(p.on_page(0.6)))
         .size(px(28.))
         .rounded(px(7.))

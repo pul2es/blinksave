@@ -208,9 +208,15 @@ impl Shell {
             p,
             step,
         );
-        let start = self.on_off("start", settings.start_at_once, cx, |settings, on| {
-            settings.start_at_once = on;
-        });
+        let start = self.on_off(
+            "start",
+            "Start at once",
+            settings.start_at_once,
+            cx,
+            |settings, on| {
+                settings.start_at_once = on;
+            },
+        );
         [
             self.setting(
                 Row::new("Folder", settings.folder.display().to_string()),
@@ -308,6 +314,7 @@ impl Shell {
                 &self.palette,
                 pick,
             )
+            .aria_label("Use my sign-in")
             .into_any_element()
         };
         let mode = self.setting(
@@ -495,6 +502,7 @@ impl Shell {
     pub(super) fn on_off(
         &self,
         id: &'static str,
+        name: &'static str,
         on: bool,
         cx: &mut Context<Self>,
         set: fn(&mut Settings, bool),
@@ -503,7 +511,9 @@ impl Shell {
             this.change_settings(|settings| set(settings, ix == 1), cx);
         });
         let choices = ["Off", "On"];
-        segmented(id, &choices, on.into(), Size::Settings, &self.palette, pick).into_any_element()
+        segmented(id, &choices, on.into(), Size::Settings, &self.palette, pick)
+            .aria_label(name)
+            .into_any_element()
     }
 }
 

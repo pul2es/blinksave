@@ -1,6 +1,6 @@
 //! The window: tabs, the sheet below them, and what floats over both.
 
-pub mod app_update;
+mod app_update;
 pub mod controls;
 mod days;
 pub mod dialog;
@@ -33,6 +33,7 @@ use std::{
 
 use blinksave_engine::{
     api::{Backend, Command, FirefoxStatus, Note, Update},
+    app_update::AppUpdateState,
     history::HistoryEntry,
     queue::{Job, JobId, State},
     settings::{Settings, Tab},
@@ -53,7 +54,6 @@ use crate::{
     themes::{self, themes},
     zoom::{Layout, px},
 };
-use app_update::AppUpdate;
 use dialog::OpenQuestion;
 use history::HistoryPage;
 use keys::ZoomNote;
@@ -84,7 +84,7 @@ pub struct Shell {
     history_page: HistoryPage,
     settings_page: SettingsPage,
     /// What the updater of the app has told last.
-    app_update: Option<AppUpdate>,
+    app_update: Option<AppUpdateState>,
     tab_focus: [FocusHandle; 3],
     /// The field was reached by key, so it shows that it has the keyboard.
     ringed: bool,
@@ -245,6 +245,7 @@ impl Shell {
                 self.tools = tools;
                 self.settings_page.tools_asked = None;
             }
+            Update::App(state) => self.set_app_update(state, cx),
             Update::Firefox(status) => self.firefox = Some(status),
             // The window has set all the rest itself, and may know better by now.
             Update::Settings(settings) => {

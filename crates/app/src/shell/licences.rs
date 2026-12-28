@@ -44,6 +44,11 @@ static LINES: LazyLock<Vec<Line>> = LazyLock::new(|| {
     let mut new = false;
     for text in include_str!("../../assets/THIRD-PARTY.txt").lines() {
         if is_rule(text) {
+            // The room above a heading takes the place of an empty line.
+            while lines
+                .pop_if(|line: &mut Line| line.text.is_empty())
+                .is_some()
+            {}
             new = true;
             continue;
         }
@@ -217,7 +222,11 @@ fn tools(p: &Palette) -> Div {
             .child(*licence)
             .children(addresses.iter().map(|address| link(address, p)))
     });
-    sides(div()).pt(px(2.)).child(about).children(entries)
+    sides(div())
+        .pt(px(2.))
+        .pb(px(28.))
+        .child(about)
+        .children(entries)
 }
 
 fn link(address: &'static str, p: &Palette) -> Div {

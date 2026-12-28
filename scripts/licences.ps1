@@ -38,7 +38,7 @@ finally {
 }
 
 $parts = @(
-    'Blinksave contains the work of others. The rest of this file names it and gives its licences.',
+    'Blinksave contains the work of others. It is named below, with its licences.',
     '',
     $line,
     'gpui-markdown-editor 0.3.0 - https://github.com/taulit/gpui-markdown-editor',

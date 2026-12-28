@@ -1,6 +1,7 @@
 //! A made-up engine, to see and try the window without the net. It is chosen
 //! with `BLINKSAVE_SCENE` and is not in a release build.
 
+mod files;
 mod pictures;
 mod scenes;
 
@@ -13,6 +14,7 @@ use std::{
 use async_channel::{Receiver as Updates, Sender as Tell};
 use blinksave_engine::{
     api::{Backend, Command, FirefoxStatus, HistoryCommand, Note, Update},
+    app_update::AppUpdateState,
     history::HistoryEntry,
     paths::Paths,
     queue::{Job, JobId, SavedFile, State, Step},
@@ -121,6 +123,9 @@ impl World {
         self.tell(Update::Tools(self.tools.clone()));
         self.tell(Update::Firefox(self.firefox.clone()));
         self.tell(Update::History(self.history.clone()));
+        if let Some(state) = scenes::app_update() {
+            self.tell(Update::App(state));
+        }
         for row in &self.rows {
             self.tell(Update::Job(row.job.clone()));
         }
@@ -386,7 +391,8 @@ impl World {
                 self.tools_held = false;
                 self.tell(Update::Tools(self.tools.clone()));
             }
-            Command::CheckApp | Command::Shutdown(_) => {}
+            Command::CheckApp => self.tell(Update::App(AppUpdateState::Same)),
+            Command::Shutdown(_) => {}
             Command::History(command) => self.obey_history(command),
         }
     }
@@ -511,8 +517,12 @@ impl World {
                     self.history.sort_by_key(|entry| entry.when);
                 }
             }
-            // The files are made up too: there is nothing to delete.
-            HistoryCommand::DeleteFile(id) => self.history.retain(|entry| entry.id != id),
+            // As with the engine, the entry stays.
+            HistoryCommand::DeleteFile(id) => {
+                if let Some(entry) = self.history.iter().find(|entry| entry.id == id) {
+                    files::recycle(entry.file.path.clone());
+                }
+            }
             HistoryCommand::Again(id) => {
                 let entry = self.history.iter().find(|entry| entry.id == id);
                 if let Some(page) = entry.map(|entry| entry.page.clone()) {
