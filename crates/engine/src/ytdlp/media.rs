@@ -142,6 +142,8 @@ struct RawFormat {
     #[serde(default, deserialize_with = "loose")]
     preference: Option<f64>,
     #[serde(default, deserialize_with = "loose")]
+    audio_channels: Option<u32>,
+    #[serde(default, deserialize_with = "loose")]
     protocol: Option<String>,
     #[serde(default, deserialize_with = "loose")]
     width: Option<f64>,
@@ -174,6 +176,7 @@ impl From<RawFormat> for Stream {
         Stream {
             vcodec: codec(raw.vcodec),
             acodec: codec(raw.acodec),
+            channels: raw.audio_channels,
             ext: raw.ext.unwrap_or_default(),
             protocol: raw.protocol.unwrap_or_default(),
             width: side(raw.width),

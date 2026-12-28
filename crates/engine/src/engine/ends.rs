@@ -123,13 +123,23 @@ impl Core {
             }),
             End::Unreachable(barrier) => self.unreachable(id, &run, barrier),
             End::Failed(problem) => self.failed(id, &run, problem),
-            End::Refused(problem) => {
+            End::Refused(problem, seen) => {
+                let earlier = self.queue.get(id).and_then(|job| job.refused);
+                // Once it is fetched afresh by itself, to see whether the same comes again.
+                let again = seen.is_some() && earlier.is_none();
                 // Without its format the next run empties the work folder.
                 self.change(id, |job| {
                     job.format_id = None;
                     (job.done, job.total) = (0, None);
+                    job.refused = seen.or(job.refused);
+                    if again {
+                        job.speed = None;
+                        job.state = State::Waiting;
+                    }
                 });
-                self.failed(id, &run, problem);
+                if !again {
+                    self.failed(id, &run, problem);
+                }
             }
         }
         self.drop_forgotten();
@@ -173,6 +183,7 @@ impl Core {
             job.done = file.bytes;
             job.total = Some(file.bytes);
             job.speed = None;
+            job.refused = None;
             job.state = State::Saved(file);
         });
         self.attempts.remove(&id);

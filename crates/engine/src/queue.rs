@@ -87,6 +87,10 @@ pub struct Job {
     /// The format the first run began with, so that its part files are used again.
     #[serde(default)]
     pub format_id: Option<String>,
+    /// The last whole download that was refused. If the next one comes out the same, the site is
+    /// wrong and not the file.
+    #[serde(default)]
+    pub refused: Option<Refused>,
     /// In bytes, like `total`. In the header of a playlist both count thousandths of a video, so
     /// that each video has the same share of the bar.
     #[serde(default)]
@@ -103,6 +107,15 @@ pub struct Job {
     pub thumb: Option<PathBuf>,
 }
 
+/// A whole download that did not come up to what the site had said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub bytes: u64,
+    /// The length in thousandths of a second, if the file tells it.
+    #[serde(default)]
+    pub millis: Option<u64>,
+}
+
 impl Job {
     /// A link that has not been read yet.
     pub fn new(id: JobId, url: String, choice: Choice, folder: PathBuf) -> Job {
@@ -116,6 +129,7 @@ impl Job {
             group: None,
             state: State::Reading,
             format_id: None,
+            refused: None,
             done: 0,
             total: None,
             speed: None,

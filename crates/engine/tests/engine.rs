@@ -386,20 +386,53 @@ fn a_file_in_its_place_is_not_fetched_again() {
 #[test]
 fn what_is_not_the_video_is_not_saved() {
     let mut trial = Trial::new("refused", false, json!({}));
-    for script in ["hotel", "half"] {
-        let link = format!("http://site.test/{script}/a");
-        let job = trial.add(&link);
-        trial.until(|trial| matches!(trial.state(job), State::Failed(_)));
-        assert!(matches!(trial.state(job), State::Failed(Problem::Other(why)) if !why.is_empty()));
-        assert_eq!(trial.saved_files(), [""; 0]);
+    let link = "http://site.test/hotel/a";
+    let job = trial.add(link);
+    trial.until(|trial| matches!(trial.state(job), State::Failed(_)));
+    assert!(matches!(trial.state(job), State::Failed(Problem::Other(why)) if !why.is_empty()));
+    assert_eq!(trial.saved_files(), [""; 0]);
 
-        // Nothing of the wrong file is used again.
-        trial.send(Command::Retry(job));
-        assert_eq!(trial.until_saved(job).height, Some(1080));
-        let runs = trial.runs("start", &link);
-        assert_eq!(runs.last().unwrap()["files"], json!([]));
-        fs::remove_dir_all(trial.dir.join("saved")).unwrap();
-    }
+    // Nothing of the wrong file is used again.
+    trial.send(Command::Retry(job));
+    assert_eq!(trial.until_saved(job).height, Some(1080));
+    let runs = trial.runs("start", link);
+    assert_eq!(runs.last().unwrap()["files"], json!([]));
+}
+
+#[test]
+fn a_length_that_comes_twice_is_the_true_one() {
+    let mut trial = Trial::new("length", false, json!({}));
+    let downloads = |trial: &Trial, link: &str| {
+        let mut runs = trial.runs("start", link);
+        runs.retain(|run| !has_arg(run, "-J"));
+        for run in &runs {
+            assert_eq!(run["files"], json!([]), "each begins afresh");
+        }
+        runs.len()
+    };
+    let wrong = "http://site.test/wrong/a";
+    let job = trial.add(wrong);
+    assert_eq!(trial.until_saved(job).height, Some(1080));
+    assert_eq!(downloads(&trial, wrong), 2);
+
+    // Cut off at another place each time, until the third comes out like the second.
+    let outage = "http://site.test/outage/b";
+    let job = trial.add(outage);
+    trial.until_failed(job);
+    assert_eq!(downloads(&trial, outage), 2);
+    trial.send(Command::Retry(job));
+    trial.until_saved(job);
+    assert_eq!(downloads(&trial, outage), 3);
+
+    // The same twice, but the file breaks off.
+    let broken = "http://site.test/broken/c";
+    let job = trial.add(broken);
+    trial.until_failed(job);
+    assert_eq!(downloads(&trial, broken), 2);
+    trial.send(Command::Retry(job));
+    trial.until(|trial| downloads(trial, broken) == 3);
+    trial.until_failed(job);
+    assert_eq!(trial.saved_files().len(), 2);
 }
 
 #[test]
