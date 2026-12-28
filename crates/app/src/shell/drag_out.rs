@@ -1,7 +1,8 @@
 //! Dragging saved files out of the window, into the timeline of an editor or
-//! into a folder. A row calls [`Shell::hold_files`] when the button goes down
-//! on it, and lays [`Shell::held_spot`] over its picture. All else is here and
-//! in `platform/drag_out`.
+//! into a folder. A row of the downloads or of the history calls
+//! [`Shell::hold_files`] when the button goes down on it, and lays
+//! [`Shell::held_spot`] over its picture. All else is here and in
+//! `platform/drag_out`.
 
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -27,11 +28,19 @@ const WIDTH: f32 = 96.;
 const HEIGHT: f32 = 54.;
 const CORNER: f32 = 7.;
 
+/// The row that has the files.
+#[derive(Clone, Copy, PartialEq)]
+pub enum From {
+    /// Also the header of a playlist.
+    Job(JobId),
+    /// An entry of the history.
+    Entry(u64),
+}
+
 /// What a row gives to a drag.
 #[derive(Clone)]
 pub struct Files {
-    /// The row, or the header of a playlist, that has them.
-    pub of: JobId,
+    pub from: From,
     pub paths: Vec<PathBuf>,
     /// The file of the picture, and the icon if there is none.
     pub picture: Option<PathBuf>,
@@ -84,9 +93,9 @@ impl Shell {
 
     /// Belongs in the picture of a row, which the drag lifts from there. Only
     /// the row that is held has one.
-    pub(super) fn held_spot(&self, row: JobId) -> Option<impl IntoElement + use<>> {
+    pub(super) fn held_spot(&self, row: From) -> Option<impl IntoElement + use<>> {
         let held = self.held.as_ref()?;
-        (held.files.of == row).then(|| spot(&held.spot))
+        (held.files.from == row).then(|| spot(&held.spot))
     }
 
     /// To be called before each frame: the row may not be in it any more.
@@ -177,19 +186,34 @@ impl Shell {
                 seen.then_some(Home { bounds, corner })
             }),
         };
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let ended = drag_out(handle, what).await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                cx.notify();
+                if let Ended::Missing(gone) = &ended {
+                    // Their rows say so then.
+                    this.downloads.look_for_files();
+                    this.history_page.look_again();
+                    if this.goes_without(gone, &stage) {
+                        return this.drag_files(window, cx);
+                    }
+                }
                 // Another row may be held by now.
                 this.held.take_if(|held| Rc::ptr_eq(&held.stage, &stage));
-                if let Ended::Missing(_) = ended {
-                    // Its row says so then.
-                    this.downloads.look_for_files();
-                }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Whether files are left that can go, and are still wanted: the button has
+    /// not come up while all were looked for.
+    fn goes_without(&mut self, gone: &[PathBuf], stage: &Rc<Cell<Stage>>) -> bool {
+        let same = |held: &&mut Held| Rc::ptr_eq(&held.stage, stage);
+        let Some(held) = self.held.as_mut().filter(same) else {
+            return false;
+        };
+        held.files.paths.retain(|path| !gone.contains(path));
+        !held.files.paths.is_empty()
     }
 
     /// The icon on its ground, like in a row without a picture.

@@ -6,11 +6,12 @@ use blinksave_engine::{
     api::{Command, Deleted, HistoryCommand},
     history::HistoryEntry,
     settings::Tab,
+    ytdlp::Kind,
 };
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, FocusHandle,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseMoveEvent, ParentElement as _, Pixels, Role, ScrollHandle,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Role, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, point,
     prelude::FluentBuilder as _, rgb,
 };
@@ -19,6 +20,7 @@ use gpui_component::input::Input;
 use super::{
     Shell,
     controls::{ring, row_button, small_button, small_menu_button},
+    drag_out::{Files, From},
     history_lines::{DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What},
     lead::Lead,
     line::MISSING,
@@ -32,7 +34,7 @@ use super::{
 };
 use crate::{
     gliding::Glide,
-    platform::{Day, Local, restore_file},
+    platform::{Day, Local, is_drag, restore_file},
     zoom::{Layout, px},
 };
 
@@ -688,12 +690,15 @@ impl Shell {
             parts.retain(|part| !part.is_empty());
             parts.join(DOT)
         };
-        let sign = match entry.choice.kind {
-            blinksave_engine::ytdlp::Kind::Audio => "music-note",
-            blinksave_engine::ytdlp::Kind::Video => "film-strip",
-        };
-        let file = entry.thumbnail.as_deref();
-        let picture = self.picture(file, sign, Frame::SMALL, window, cx);
+        let picture = self
+            .picture(
+                entry.thumbnail.as_deref(),
+                sign(entry),
+                Frame::SMALL,
+                window,
+                cx,
+            )
+            .children(self.held_spot(From::Entry(entry.id)));
         div()
             .relative()
             .h(px(ROW))
@@ -769,7 +774,22 @@ impl Shell {
             .aria_label(entry.title.clone())
             .when(!missing, |d| {
                 d.cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            let files = this.entry(id).map(file_to_drag);
+                            if let Some(files) = files {
+                                this.hold_files(files, e.position, cx);
+                            }
+                        }),
+                    )
                     .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                        // Not after it was dragged.
+                        if let ClickEvent::Mouse(click) = e
+                            && is_drag(window, click.down.position, click.up.position)
+                        {
+                            return;
+                        }
                         // The second click of two would open it once more.
                         if e.click_count() == 1 {
                             this.do_with_entry(id, Do::Open, window, cx);
@@ -850,6 +870,24 @@ impl Shell {
             return flush(buttons.child(more));
         }
         flush(buttons.child(folder).child(more))
+    }
+}
+
+fn sign(entry: &HistoryEntry) -> &'static str {
+    match entry.choice.kind {
+        Kind::Audio => "music-note",
+        Kind::Video => "film-strip",
+    }
+}
+
+/// Whether it is still there is looked for when the drag begins.
+fn file_to_drag(entry: &HistoryEntry) -> Files {
+    Files {
+        from: From::Entry(entry.id),
+        paths: vec![entry.file.path.clone()],
+        picture: entry.thumbnail.clone(),
+        sign: sign(entry),
+        corner: Frame::SMALL.corner,
     }
 }
 

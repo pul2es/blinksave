@@ -148,7 +148,7 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
             playlist(world, "Open movies", 12, |ix| match ix {
                 2 => State::Failed(Problem::Private),
                 7 => State::Failed(Problem::Network),
-                _ => State::Saved(file("Video", FILMS[ix].3)),
+                _ => State::Saved(file(FILMS[ix].0, FILMS[ix].3)),
             });
         }
         "playlist-500" => {
