@@ -356,31 +356,6 @@ impl Queue {
         self.get(id)
     }
 
-    /// Goes through all jobs and writes once.
-    pub fn change_all(&mut self, change: impl FnMut(&mut Job)) {
-        self.jobs.iter_mut().for_each(change);
-        self.changed();
-    }
-
-    pub fn progress(&mut self, id: JobId, done: u64, total: Option<u64>, speed: Option<f64>) {
-        if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
-            job.done = done;
-            job.total = total;
-            job.speed = speed;
-            self.saving.unsaved = true;
-            self.save_if_due();
-        }
-    }
-
-    /// Moves a job to this place in the list, or to the end if the list is shorter.
-    pub fn move_to(&mut self, id: JobId, place: usize) {
-        if let Some(at) = self.jobs.iter().position(|job| job.id == id) {
-            let job = self.jobs.remove(at);
-            self.jobs.insert(place.min(self.jobs.len()), job);
-            self.changed();
-        }
-    }
-
     /// Brings the jobs into this order. Those it does not name come last.
     pub fn set_order(&mut self, order: &[JobId]) {
         let places: HashMap<JobId, usize> = order.iter().copied().zip(0..).collect();
