@@ -167,11 +167,13 @@ fn state(header: &Job, videos: &[&Job], done: u64) -> State {
         bytes: 0,
         without_subs: false,
         height: None,
+        unprepared: None,
     };
     for job in videos {
         if let State::Saved(file) = &job.state {
             all.bytes = all.bytes.saturating_add(file.bytes);
             all.without_subs |= file.without_subs;
+            all.unprepared = all.unprepared.or_else(|| file.unprepared.clone());
         }
     }
     State::Saved(all)

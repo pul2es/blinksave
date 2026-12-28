@@ -49,6 +49,7 @@ fn saved() -> State {
         bytes: 7,
         without_subs: false,
         height: Some(1080),
+        unprepared: None,
     })
 }
 
@@ -65,6 +66,7 @@ fn entry(title: &str) -> HistoryEntry {
             bytes: 7,
             without_subs: false,
             height: Some(1080),
+            unprepared: None,
         },
         when: SystemTime::now(),
         thumbnail: None,

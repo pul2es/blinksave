@@ -18,7 +18,7 @@ fn main() {
     }
     let this = std::env::current_exe().expect("own path");
     if this.file_stem().is_some_and(|name| name == "ffmpeg") {
-        return ffmpeg(&args);
+        return ffmpeg(&args, &this.with_file_name("runs.txt"));
     }
     if this.file_stem().is_some_and(|name| name == "ffprobe") {
         return ffprobe(&args);
@@ -33,10 +33,80 @@ fn main() {
     run.end(0);
 }
 
-/// "-nostdin -y -i <from> -c copy [-vn] <to>"
-fn ffmpeg(args: &[String]) {
+/// "-nostdin -y -i <from> -c copy [-vn] <to>", or what prepares a file for editing.
+fn ffmpeg(args: &[String], log: &Path) {
+    let has = |arg: &str| args.iter().any(|other| other == arg);
+    if has("lavfi") {
+        // Only the card of NVIDIA is there.
+        exit(i32::from(!has("h264_nvenc")));
+    }
     assert_eq!(args[..3], ["-nostdin", "-y", "-i"]);
-    fs::copy(&args[3], &args[args.len() - 1]).expect("a copy");
+    let (from, to) = (&args[3], &args[args.len() - 1]);
+    if has("-progress") {
+        return prepare(&fs::read_to_string(from).expect("a text"), args, to, log);
+    }
+    if has("-vn") {
+        fs::write(to, "sound").expect("a sound");
+        return;
+    }
+    fs::copy(from, to).expect("a copy");
+}
+
+/// The last word of the file says how it goes.
+fn prepare(file: &str, args: &[String], to: &str, log: &Path) {
+    let codec = args.iter().position(|arg| arg == "-c:v");
+    let codec = codec.map_or("sound", |at| &args[at + 1]);
+    let mut log = OpenOptions::new().create(true).append(true).open(log);
+    let log = log.as_mut().expect("a log");
+    log.write_all(format!("{file}: {codec}\n").as_bytes())
+        .expect("a line");
+    fs::write(to, "half").expect("a file");
+    println!("out_time_us=N/A\nprogress=continue\nout_time_us=5000000\nprogress=continue");
+    let again = Path::new(to).with_file_name("again");
+    let is_first = !again.exists();
+    match file.rsplit(' ').next().unwrap_or_default() {
+        "slow" => sleep(Duration::from_secs(60)),
+        "once" if is_first => {
+            fs::write(again, "").expect("a file");
+            sleep(Duration::from_secs(60));
+        }
+        "bad" => exit(1),
+        "card" if codec == "h264_nvenc" => exit(1),
+        _ => {}
+    }
+    let made = match file {
+        "vp9 short" => "film short",
+        "sound" => "wav",
+        _ => "film",
+    };
+    fs::write(to, made).expect("a file");
+}
+
+/// What is asked about a file for editing. It has 10 seconds.
+fn look_into(file: &str, args: &[String]) {
+    let is_sound = ["sound", "wav"].contains(&file);
+    if args.iter().any(|arg| arg.starts_with("packet=")) {
+        let frames = if file == "film short" { 125 } else { 250 };
+        for frame in 0..frames {
+            let at = f64::from(frame) / 25.0;
+            println!("0,{at:.6},{at:.6},0.040000,K__");
+        }
+        return;
+    }
+    let (kind, codec) = match file {
+        "sound" => ("matroska,webm", "aac"),
+        "wav" => ("wav", "pcm_s16le"),
+        _ if file.starts_with("vp9") => ("matroska,webm", "vp9"),
+        _ => ("mov,mp4,m4a", "h264"),
+    };
+    let stream = json!({
+        "index": 0, "codec_type": if is_sound { "audio" } else { "video" }, "codec_name": codec,
+        "pix_fmt": "yuv420p", "width": 1920, "height": 1080, "r_frame_rate": "25/1",
+    });
+    println!(
+        "{}",
+        json!({"streams": [stream], "format": {"format_name": kind}})
+    );
 }
 
 /// The content of a file says what it is.
@@ -44,6 +114,12 @@ fn ffprobe(args: &[String]) {
     let file = fs::read_to_string(&args[args.len() - 1]).expect("a text");
     if file == "hotel" || file.starts_with('<') {
         exit(1);
+    }
+    if args
+        .iter()
+        .any(|arg| arg.contains("pix_fmt") || arg.ends_with("flags"))
+    {
+        return look_into(&file, args);
     }
     // "uneven N": the sound ends there, and the picture goes on.
     let sound = file.strip_prefix("uneven ");
@@ -288,6 +364,14 @@ impl Run {
                 };
                 self.formats("22", &[4]);
                 let file = self.write("media.22.mp4", &format!("uneven {end}"));
+                self.done(&file);
+            }
+            // The last word of the address says how it can be prepared.
+            "edit" => {
+                self.formats("22", &[8]);
+                self.progress("media.22.webm", 8, 8);
+                let how = self.url.rsplit('/').next().unwrap();
+                let file = self.write("media.22.webm", &format!("vp9 {how}"));
                 self.done(&file);
             }
             "unnamed" => {

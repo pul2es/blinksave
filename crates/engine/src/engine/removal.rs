@@ -25,6 +25,7 @@ impl Core {
             }
             job.state = hidden(job, goes_on);
             job.speed = None;
+            job.settle();
             self.outbox.gone(job.id);
         }
         self.changed_groups.extend(group);
@@ -103,7 +104,12 @@ impl Core {
     pub(super) fn stop_all(&mut self) {
         let ids: Vec<JobId> = self.runs.keys().copied().collect();
         for id in ids {
-            let live = self.job(id).is_some_and(|job| job.state == State::Live);
+            // A recording that is being prepared goes on by itself after the next start too.
+            let live = self.job(id).is_some_and(|job| match job.state {
+                State::Live => true,
+                State::Finishing(_) => job.is_live(),
+                _ => false,
+            });
             let Some(run) = self.runs.get_mut(&id) else {
                 continue;
             };

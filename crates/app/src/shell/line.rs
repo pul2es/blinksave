@@ -169,7 +169,7 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             Some(size(job.done)),
         ])),
         State::Finishing(step) => Line::plain(match step {
-            _ if job.is_live() => "Closing the recording...",
+            _ if job.is_live() && *step != Step::Preparing => "Closing the recording...",
             _ if tiny => "Finishing...",
             Step::Joining => "Putting video and sound together...",
             // The site has all others itself, as a rule. Then they are not changed.
@@ -177,6 +177,7 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             Step::Converting if job.choice.container == Container::Wav => "Changing to WAV...",
             Step::Converting => "Finishing the sound...",
             Step::Subtitles => "Adding subtitles...",
+            Step::Preparing => "Preparing for editing...",
         }),
         State::Offline { again_at } => {
             let left = again_at

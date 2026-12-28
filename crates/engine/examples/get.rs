@@ -1,6 +1,7 @@
 //! Downloads from the command line, to try the engine with the real tools:
-//! `cargo run --example get -- <address> [mp3|m4a|opus|wav|mkv|webm|<height>|<language>]...`
+//! `cargo run --example get -- <address> [mp3|m4a|opus|wav|mkv|webm|<height>|<language>|edit]...`
 //!
+//! `edit` prepares the file for editing, and `skip` leaves that out as soon as it begins.
 //! `BLINKSAVE_DATA` must name a folder for the trial; everything goes there, the videos to `saved`.
 //! Without an address it goes on with what an earlier trial left. Firefox is never looked at.
 
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 use blinksave_engine::api::{Backend, Command, Deleted, Note, Update};
 use blinksave_engine::engine::{Engine, Limits, Options};
 use blinksave_engine::paths::Paths;
-use blinksave_engine::queue::State;
+use blinksave_engine::queue::{State, Step};
 use blinksave_engine::settings::Settings;
 use blinksave_engine::tools::Sources;
 use blinksave_engine::ytdlp::{Choice, Container, Kind, SubChoice};
@@ -21,7 +22,14 @@ fn main() -> ExitCode {
         eprintln!("Set BLINKSAVE_DATA to a folder for this trial.");
         return ExitCode::FAILURE;
     };
-    let mut args = env::args().skip(1);
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let mut is_there = |word: &str| {
+        let before = args.len();
+        args.retain(|arg| arg != word);
+        args.len() < before
+    };
+    let (edit, skip) = (is_there("edit"), is_there("skip"));
+    let mut args = args.into_iter();
     let link = args.next();
     let engine = Engine::with(Options {
         paths: Paths::from_env(),
@@ -37,6 +45,7 @@ fn main() -> ExitCode {
     engine.send(Command::Set(Settings {
         folder: folder.unwrap_or_default(),
         start_at_once: link.is_none(),
+        prepare_for_editing: edit,
         ..Settings::default()
     }));
     let choice = choice(args);
@@ -54,7 +63,13 @@ fn main() -> ExitCode {
                     "{} {:?} {} of {total}  {title}",
                     job.id.0, job.state, job.done
                 );
+                if let Some(share) = job.prepared {
+                    println!("prepared {:.0} %, {:?} left", share * 100.0, job.left);
+                }
                 match job.state {
+                    State::Finishing(Step::Preparing) if skip => {
+                        engine.send(Command::SkipPreparing(job.id));
+                    }
                     State::Ready if job.group.is_none() => {
                         engine.send(Command::Choose(job.id, choice.clone()));
                         engine.send(Command::Start(job.id));

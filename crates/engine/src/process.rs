@@ -39,6 +39,14 @@ pub enum Line {
     Err(String),
 }
 
+/// How much of the processor a program gets while others want it too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    Normal,
+    /// Less than the programs that the user works with.
+    Low,
+}
+
 /// A running program. Dropping it ends the program and everything it started.
 pub struct Child {
     process: OwnedHandle,
@@ -50,6 +58,16 @@ impl Child {
     /// `lines` is called from two threads, one for each pipe. `env` holds variables that the
     /// program gets besides those of the app.
     pub fn start(
+        exe: &Path,
+        args: &[OsString],
+        env: &[(&str, &OsStr)],
+        lines: impl Fn(Line) + Send + Sync + 'static,
+    ) -> io::Result<Child> {
+        Child::start_at(Priority::Normal, exe, args, env, lines)
+    }
+
+    pub fn start_at(
+        priority: Priority,
         exe: &Path,
         args: &[OsString],
         env: &[(&str, &OsStr)],
@@ -68,7 +86,7 @@ impl Child {
         // find a program that lies there by chance or by intent.
         let mut env = env.to_vec();
         env.push(("PATH", system.as_os_str()));
-        let Spawned { process, out, err } = spawn(exe, args, &env, &system, raw(&job.0))?;
+        let Spawned { process, out, err } = spawn(exe, args, &env, &system, raw(&job.0), priority)?;
 
         // From here on an early return drops the job, which ends the process.
         let pipes = Arc::new(Pipes::default());

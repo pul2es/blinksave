@@ -283,6 +283,7 @@ fn file(title: &str, mb: u64) -> SavedFile {
         bytes: mb * MB,
         without_subs: false,
         height: None,
+        unprepared: None,
     }
 }
 

@@ -15,14 +15,16 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use super::whole::{Bad, Cuts, inspect};
-use crate::queue::SavedFile;
+use crate::queue::{SavedFile, Unprepared};
 use crate::store::{HELD, clear_way, while_held, write_atomic};
-use crate::ytdlp::{Choice, Container};
+use crate::ytdlp::{Choice, Container, Kind};
 
 /// Every file of yt-dlp begins like this, see `download_args`.
 const MEDIA: &str = "media.";
 /// What ffmpeg makes of a recording.
 pub(super) const KEPT: &str = "kept.mkv";
+/// What is made of a finished download for editing.
+const PREPARED: &str = "prepared.";
 /// For the temporary files of the programs. yt-dlp puts a copy of all cookies there.
 const TEMP: &str = "tmp";
 /// Between the name of a file and the number of its piece.
@@ -49,6 +51,16 @@ pub(super) struct Finished {
     /// As in `SavedFile`.
     #[serde(default)]
     pub height: Option<u32>,
+    /// Whether it is prepared for editing, and named for it. The setting may change until the file
+    /// is in its place.
+    #[serde(default)]
+    pub for_editing: bool,
+    /// The file that was made of it. Only a whole one is noted here.
+    #[serde(default)]
+    pub prepared: Option<String>,
+    /// As in `SavedFile`.
+    #[serde(default)]
+    pub unprepared: Option<Unprepared>,
 }
 
 /// Written before each attempt to move the file to its place. The app can end right after the
@@ -62,6 +74,27 @@ pub(super) struct Placing {
 }
 
 impl Finished {
+    /// The file to save.
+    pub fn best(&self) -> &str {
+        self.prepared.as_ref().unwrap_or(&self.file)
+    }
+
+    /// The sound of a recording, which yt-dlp does not convert. It is made a WAV if that was chosen,
+    /// for editing or not.
+    pub fn is_sound_for_wav(&self) -> bool {
+        let Choice {
+            kind, container, ..
+        } = &self.choice;
+        self.file == KEPT && *kind == Kind::Audio && *container == Container::Wav
+    }
+
+    /// After a failure too: this time there may be more room, for instance.
+    pub fn is_to_prepare(&self) -> bool {
+        (self.for_editing || self.is_sound_for_wav())
+            && self.prepared.is_none()
+            && self.unprepared != Some(Unprepared::Skipped)
+    }
+
     fn open(dir: &Path, choice: &Choice) -> Option<Finished> {
         let finished = fs::read(dir.join(FINISHED)).ok()?;
         let finished: Finished = serde_json::from_slice(&finished).ok()?;
@@ -78,19 +111,40 @@ impl Finished {
             bytes: placing.bytes,
             without_subs: placing.without_subs,
             height: finished.height,
+            unprepared: finished.unprepared,
         })
     }
 
     pub fn read(dir: &Path, choice: &Choice) -> Option<Finished> {
-        let finished = Finished::open(dir, choice)?;
-        let plain = Path::new(&finished.file).file_name()?.to_str()? == finished.file;
-        let whole = plain && size(&dir.join(&finished.file)).is_some_and(|size| size > 0);
-        whole.then_some(finished)
+        let mut finished = Finished::open(dir, choice)?;
+        let is_there = |name: &String| {
+            let plain = Path::new(name)
+                .file_name()
+                .is_some_and(|plain| *plain == **name);
+            plain && size(&dir.join(name)).is_some_and(|size| size > 0)
+        };
+        finished.prepared.take_if(|name| !is_there(name));
+        is_there(&finished.file).then_some(finished)
     }
 
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         write_atomic(&dir.join(FINISHED), &serde_json::to_vec(self)?)
     }
+}
+
+/// The name of the file for editing.
+pub(super) fn prepared(ending: &str) -> String {
+    format!("{PREPARED}{ending}")
+}
+
+/// Deletes what was made for editing, whole or not.
+pub(super) fn drop_prepared(dir: &Path) -> io::Result<()> {
+    for (name, path) in files(dir) {
+        if name.starts_with(PREPARED) {
+            while_held(HELD, || fs::remove_file(&path))?;
+        }
+    }
+    Ok(())
 }
 
 /// Makes an empty folder for temporary files.

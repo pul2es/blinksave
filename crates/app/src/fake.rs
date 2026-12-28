@@ -366,6 +366,8 @@ impl World {
                 let ids: Vec<_> = self.rows.iter().map(|row| row.job.id).collect();
                 ids.into_iter().for_each(|id| self.each_with(id, pause));
             }
+            // Nothing is prepared here yet.
+            Command::SkipPreparing(_) => {}
             Command::StopAndKeep(id) => {
                 self.each_with(id, |_| Some(State::Finishing(Step::Joining)));
             }
@@ -597,6 +599,7 @@ fn together(videos: &[&Job], header: &Job) -> State {
                 bytes: videos.iter().map(|video| video.done).sum(),
                 without_subs: false,
                 height: None,
+                unprepared: None,
             })
         })
 }
@@ -627,5 +630,6 @@ fn saved(job: &Job) -> SavedFile {
         bytes: job.done,
         without_subs: false,
         height: None,
+        unprepared: None,
     }
 }

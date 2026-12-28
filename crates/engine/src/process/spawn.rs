@@ -10,12 +10,15 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    UpdateProcThreadAttribute,
 };
 use windows::core::{PCWSTR, PWSTR};
+
+use super::Priority;
 
 pub(super) struct Spawned {
     pub(super) process: OwnedHandle,
@@ -30,6 +33,7 @@ pub(super) fn spawn(
     env: &[(&str, &OsStr)],
     dir: &Path,
     job: HANDLE,
+    priority: Priority,
 ) -> io::Result<Spawned> {
     let program = wide(exe.as_os_str())?;
     let mut line = command_line(exe, args)?;
@@ -67,6 +71,10 @@ pub(super) fn spawn(
     ] = ends;
     start.lpAttributeList = attributes.list();
 
+    let mut flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    if priority == Priority::Low {
+        flags |= BELOW_NORMAL_PRIORITY_CLASS;
+    }
     let mut started = PROCESS_INFORMATION::default();
     // SAFETY: all texts end with a zero and, like the attributes, outlive the call. The size in
     // `start` and the flag say that it is the extended structure.
@@ -77,7 +85,7 @@ pub(super) fn spawn(
             None,
             None,
             true,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            flags,
             Some(variables.as_ptr().cast()),
             PCWSTR(dir.as_ptr()),
             &raw const start.StartupInfo,

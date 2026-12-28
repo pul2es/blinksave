@@ -16,7 +16,7 @@ use blinksave_engine::engine::{Engine, Limits, Options};
 use blinksave_engine::net::Net;
 use blinksave_engine::paths::Paths;
 use blinksave_engine::place::{is_media_ending, place};
-use blinksave_engine::queue::{Job, JobId, SavedFile, State, Step};
+use blinksave_engine::queue::{Job, JobId, SavedFile, State, Step, Unprepared};
 use blinksave_engine::tools::Sources;
 use blinksave_engine::ytdlp::{Choice, Container, Kind, Problem, SubChoice};
 use serde_json::{Value, json};
@@ -197,6 +197,13 @@ impl Trial {
         let (answer, answered) = async_channel::bounded(1);
         self.send(Command::Shutdown(answer));
         answered.recv_blocking().expect("an answer");
+    }
+
+    /// What ffmpeg was to prepare, and with which encoder.
+    fn prepared(&self) -> Vec<String> {
+        let log = self.dir.join("local/tools/ffmpeg/1/runs.txt");
+        let log = fs::read_to_string(log).unwrap_or_default();
+        log.lines().map(str::to_owned).collect()
     }
 
     /// The jobs as they lie on the disk, without what `Queue::open` makes of them.
@@ -870,6 +877,130 @@ fn hard_titles_become_names() {
     assert_eq!(put("Same", "x1"), "Same [x1] (2).mp4");
     assert_eq!(fs::read_to_string(&other).unwrap(), "not ours");
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_video_is_prepared_for_editing() {
+    let mut trial = Trial::new("edit", false, json!({"prepare_for_editing": true}));
+    let list = trial.add("http://site.test/list/1");
+    let jobs = [
+        trial.add("http://site.test/edit/good"),
+        trial.add("http://site.test/edit/card"),
+    ];
+    for job in jobs {
+        let file = trial.until_saved(job);
+        assert_eq!(fs::read_to_string(&file.path).unwrap(), "film");
+        assert_eq!(file.path.extension().unwrap(), "mp4");
+        assert_eq!((file.height, file.unprepared), (Some(1080), None));
+        assert_eq!(trial.jobs[&job].prepared, None);
+    }
+    // This one opens as it is.
+    trial.until_saved(list);
+    let names = ["One-title-2.mp4", "One-title-3.mp4", "One-title.mp4"];
+    assert_eq!(trial.saved_files(), names);
+    let mut prepared = trial.prepared();
+    prepared.sort();
+    let expected = [
+        "vp9 card: h264_nvenc",
+        "vp9 card: libx264",
+        "vp9 good: h264_nvenc",
+    ];
+    assert_eq!(prepared, expected);
+}
+
+#[test]
+fn what_cannot_be_prepared_is_saved_as_it_came() {
+    let mut trial = Trial::new("unprepared", false, json!({"prepare_for_editing": true}));
+    let preparing = State::Finishing(Step::Preparing);
+    let slow = trial.add("http://site.test/edit/slow");
+    trial.until(|trial| trial.jobs[&slow].prepared == Some(0.5));
+    assert_eq!(*trial.state(slow), preparing);
+    assert_eq!(trial.jobs[&slow].done, 8);
+    assert_eq!(trial.saved_files(), [""; 0]);
+    // A pause is no skip.
+    trial.send(Command::Pause(slow));
+    trial.until_state(slow, State::Paused);
+    trial.send(Command::Resume(slow));
+    trial.until_state(slow, preparing);
+    trial.send(Command::SkipPreparing(slow));
+    let mut left = vec![(trial.until_saved(slow), "vp9 slow", Unprepared::Skipped)];
+    for (how, why) in [
+        ("bad", "ffmpeg could not change it"),
+        ("short", "what was made of it was not whole"),
+    ] {
+        let job = trial.add(&format!("http://site.test/edit/{how}"));
+        let file = trial.until_saved(job);
+        let content = if how == "bad" { "vp9 bad" } else { "vp9 short" };
+        left.push((file, content, Unprepared::Failed(why.into())));
+    }
+    for (file, content, unprepared) in left {
+        assert_eq!(fs::read_to_string(&file.path).unwrap(), content);
+        assert_eq!(file.path.extension().unwrap(), "webm");
+        assert_eq!(file.unprepared, Some(unprepared));
+    }
+    let downloads = trial.runs("start", "http://site.test/edit/slow").len();
+    assert_eq!(downloads, 2, "read and fetched once");
+}
+
+#[test]
+fn half_a_prepared_file_is_made_anew() {
+    let mut trial = Trial::new("prepare-again", false, json!({"prepare_for_editing": true}));
+    let links = ["http://site.test/edit/once", "http://site.test/edit/slow"];
+    let [once, slow] = links.map(|link| trial.add(link));
+    for job in [once, slow] {
+        trial.until(|trial| trial.jobs[&job].prepared.is_some());
+    }
+    trial.shut_down();
+    let work_dir = trial.dir.join("local/jobs").join(once.0.to_string());
+    assert_eq!(trial.saved_files(), [""; 0]);
+    // A killed app would not have deleted it.
+    let half = work_dir.join("prepared.mp4");
+    assert!(!half.exists());
+    fs::write(&half, "half").unwrap();
+
+    // It was finished with the setting on, and that counts.
+    let settings = trial.dir.join("roaming/settings.json");
+    let mut off: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+    off["prepare_for_editing"] = false.into();
+    fs::write(&settings, off.to_string()).unwrap();
+    trial.open_again();
+    trial.until_state(once, State::Paused);
+    trial.send(Command::Resume(once));
+    let file = trial.until_saved(once);
+    assert_eq!(fs::read_to_string(&file.path).unwrap(), "film");
+    assert_eq!(trial.saved_files(), ["One-title.mp4"]);
+    trial.shut_down();
+
+    // Now there is no room for a second file.
+    trial.limits.least_free = u64::MAX;
+    trial.open_again();
+    trial.until_state(slow, State::Paused);
+    trial.send(Command::Resume(slow));
+    let file = trial.until_saved(slow);
+    let why = Unprepared::Failed("the disk is full".into());
+    assert_eq!(file.unprepared, Some(why));
+    assert_eq!(fs::read_to_string(&file.path).unwrap(), "vp9 slow");
+    for link in links {
+        assert_eq!(trial.runs("start", link).len(), 2, "read and fetched once");
+    }
+}
+
+#[test]
+fn a_recording_of_sound_ends_as_the_wav_that_was_chosen() {
+    let choice = Choice {
+        kind: Kind::Audio,
+        container: Container::Wav,
+        ..Choice::default()
+    };
+    let mut trial = Trial::new("live-wav", false, json!({"last": choice}));
+    let job = trial.add("http://site.test/live/a");
+    trial.until_state(job, State::Live);
+    let work_dir = trial.dir.join("local/jobs").join(job.0.to_string());
+    trial.until(|_| work_dir.join("media.91.mp4.part").exists());
+    trial.send(Command::StopAndKeep(job));
+    let file = trial.until_saved(job);
+    assert_eq!(fs::read_to_string(&file.path).unwrap(), "wav");
+    assert_eq!(trial.saved_files(), ["One title [x1].wav"]);
 }
 
 fn open(id: u32) -> Option<OwnedHandle> {

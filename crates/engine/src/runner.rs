@@ -2,7 +2,10 @@
 //! decides nothing about the job.
 
 mod check;
+mod edit;
+mod encoder;
 mod pace;
+mod prepare;
 mod stream;
 mod weigh;
 mod whole;
@@ -19,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::place::{NOT_MEDIA, Naming, is_media_ending, place_unless};
-use crate::process::{Child, Line};
+use crate::process::{Child, Line, Priority};
 use crate::queue::{Refused, SavedFile, Step};
 use crate::store::{is_held, while_held};
 use crate::tools::Lease;
@@ -121,7 +124,7 @@ pub(crate) struct Target {
     pub seconds: Option<u64>,
     /// As in `Job`.
     pub refused: Option<Refused>,
-    /// As in `DownloadSpec`. Here it decides the name.
+    /// As in `DownloadSpec`. For what finishes in this run, see `Finished`.
     pub for_editing: bool,
 }
 
@@ -137,6 +140,11 @@ pub(crate) enum News {
         speed: Option<f64>,
     },
     Step(Step),
+    /// How far the file for editing is, from 0 to 1, and how long the rest takes.
+    Prepared {
+        share: f64,
+        left: Option<Duration>,
+    },
     /// It turned out to be on air, so it is begun anew as a recording, without the sign-in.
     Live,
     /// Always the last one.
@@ -163,6 +171,7 @@ pub(crate) enum End {
 #[derive(Default)]
 pub(crate) struct Stop {
     wanted: AtomicBool,
+    skip: AtomicBool,
     child: Mutex<Option<Arc<Child>>>,
 }
 
@@ -170,6 +179,11 @@ impl Stop {
     /// Returns at once. The run answers with `End::Stopped`, or with what it had already done.
     pub fn ask(&self) {
         self.wanted.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends only the preparing for editing. The run goes on and saves the download.
+    pub fn skip(&self) {
+        self.skip.store(true, Ordering::Relaxed);
     }
 
     /// Ends the programs from this thread, for a run that does not answer.
@@ -182,6 +196,10 @@ impl Stop {
 
     fn is_wanted(&self) -> bool {
         self.wanted.load(Ordering::Relaxed)
+    }
+
+    fn is_skipped(&self) -> bool {
+        self.skip.load(Ordering::Relaxed)
     }
 
     fn child(&self) -> std::sync::MutexGuard<'_, Option<Arc<Child>>> {
@@ -259,6 +277,7 @@ struct Run<'a> {
 enum Exit {
     Code(i32),
     Stopped,
+    Skipped,
     Silent,
     DiskFull,
     /// It is on air, and yt-dlp was not told to record it.
@@ -325,7 +344,7 @@ impl Run<'_> {
             Exit::Code(0) => Media::open(answer).map(|media| End::Read(Box::new(media))),
             Exit::Code(_) => verdict(&errors),
             Exit::Stopped => Ok(End::Stopped),
-            Exit::Silent | Exit::Live | Exit::Bad => Err(Problem::Stuck),
+            Exit::Silent | Exit::Skipped | Exit::Live | Exit::Bad => Err(Problem::Stuck),
             Exit::DiskFull => Err(Problem::DiskFull),
         }
     }
@@ -341,7 +360,7 @@ impl Run<'_> {
             return Ok(End::Saved(file));
         }
         if let Some(finished) = Finished::read(&dir, &spec.choice) {
-            return self.put(&dir, finished, &spec.choice.subs, &target);
+            return self.save(&dir, finished, &spec.choice.subs, &target);
         }
         // Without a format nothing of worth was fetched yet, or something else was chosen since.
         let fresh = spec.format_id.is_none() && !spec.live;
@@ -496,10 +515,13 @@ impl Run<'_> {
                         choice,
                         placing: None,
                         height,
+                        for_editing: target.for_editing,
+                        prepared: None,
+                        unprepared: None,
                     };
                     finished.write(&dir).map_err(problem)?;
                     let subs = finished.choice.subs.clone();
-                    return self.put(&dir, finished, &subs, &target);
+                    return self.save(&dir, finished, &subs, &target);
                 }
                 Exit::Code(_) => {
                     let refused = |line: &String| {
@@ -556,7 +578,7 @@ impl Run<'_> {
                         (failed, _) => failed,
                     }
                 }
-                Exit::Silent => Err(Problem::Stuck),
+                Exit::Silent | Exit::Skipped => Err(Problem::Stuck),
                 Exit::DiskFull => Err(Problem::DiskFull),
             };
             return if cut { Ok(End::Cut) } else { failed };
@@ -787,23 +809,41 @@ impl Run<'_> {
         dir: &Path,
         limit: Duration,
     ) -> (Result<Exit, Problem>, String, bool) {
+        let mut answer = String::new();
+        let (exit, is_silent) = self.ask_lines(question, file, dir, limit, |line| {
+            answer.push_str(line);
+            answer.push('\n');
+        });
+        (exit, answer, is_silent)
+    }
+
+    /// The same for a long answer: `take` gets each line of it.
+    fn ask_lines(
+        &self,
+        question: &[&str],
+        file: &Path,
+        dir: &Path,
+        limit: Duration,
+        mut take: impl FnMut(&str),
+    ) -> (Result<Exit, Problem>, bool) {
         let mut args: Vec<OsString> = question.iter().map(Into::into).collect();
         args.push(file.into());
         let ffprobe = self.lease.ffmpeg_dir.join("ffprobe.exe");
-        let (mut answer, mut is_silent) = (String::new(), true);
+        let mut is_silent = true;
         let started = Instant::now();
         let exit = self.watch(&ffprobe, &args, dir, |line| {
             match line {
-                Some(Line::Out(text)) => {
-                    answer.push_str(&text);
-                    answer.push('\n');
-                }
+                Some(Line::Out(text)) => take(&text),
                 Some(Line::Err(text)) => is_silent &= text.trim().is_empty(),
                 None => {}
             }
+            if self.stop.is_skipped() {
+                // Only a file for editing is looked into after this.
+                return Some(Exit::Skipped);
+            }
             (started.elapsed() > limit).then_some(Exit::Silent)
         });
-        (exit, answer, is_silent)
+        (exit, is_silent)
     }
 
     fn finish(&self, dir: &Path, choice: Choice, target: Target) -> Result<End, Problem> {
@@ -812,7 +852,7 @@ impl Run<'_> {
         }
         // A recording has no subtitles, so none are missing.
         if let Some(finished) = Finished::read(dir, &choice) {
-            return self.put(dir, finished, &[], &target);
+            return self.save(dir, finished, &[], &target);
         }
         let Some(recording) = work_dir::recording(dir) else {
             return Err(Problem::Other("nothing was recorded".into()));
@@ -869,18 +909,35 @@ impl Run<'_> {
                     id: target.id.clone(),
                     choice,
                     placing: None,
+                    for_editing: target.for_editing,
+                    prepared: None,
+                    unprepared: None,
                 };
                 finished.write(dir).map_err(problem)?;
-                self.put(dir, finished, &[], &target)
+                self.save(dir, finished, &[], &target)
             }
             Exit::Stopped => Ok(End::Stopped),
             Exit::Code(_) => Err(match classify(&errors) {
                 Problem::DiskFull => Problem::DiskFull,
                 _ => Problem::Other("ffmpeg could not close the recording".into()),
             }),
-            Exit::Silent | Exit::Live | Exit::Bad => Err(Problem::Stuck),
+            Exit::Silent | Exit::Skipped | Exit::Live | Exit::Bad => Err(Problem::Stuck),
             Exit::DiskFull => Err(Problem::DiskFull),
         }
+    }
+
+    /// Prepares a whole download for editing if it has to be, and puts it in its place.
+    fn save(
+        &self,
+        dir: &Path,
+        mut finished: Finished,
+        chosen: &[SubChoice],
+        target: &Target,
+    ) -> Result<End, Problem> {
+        if !self.prepare(dir, &mut finished, target) {
+            return Ok(End::Stopped);
+        }
+        self.put(dir, finished, chosen, &target.folder)
     }
 
     /// Gives a whole file its final name. Only this makes a job `Saved`.
@@ -889,9 +946,9 @@ impl Run<'_> {
         dir: &Path,
         mut finished: Finished,
         chosen: &[SubChoice],
-        target: &Target,
+        folder: &Path,
     ) -> Result<End, Problem> {
-        let file = dir.join(&finished.file);
+        let file = dir.join(finished.best());
         let subs = work_dir::subtitles(dir);
         let is_missing = |lang: &String| !subs.iter().any(|(there, _)| there == lang);
         let mut chosen = chosen.iter().map(|sub| &sub.lang);
@@ -901,7 +958,7 @@ impl Run<'_> {
             None => chosen.any(|lang| lang != "live_chat" && is_missing(lang)),
         };
         let (title, id) = (finished.title.clone(), finished.id.clone());
-        let naming = if target.for_editing {
+        let naming = if finished.for_editing {
             Naming::Simple { title: &title }
         } else {
             Naming::Full {
@@ -909,7 +966,7 @@ impl Run<'_> {
                 id: &id,
             }
         };
-        let height = finished.height;
+        let (height, unprepared) = (finished.height, finished.unprepared.clone());
         let mut before = |from: &Path, to: &Path| {
             finished.placing = Some(Placing {
                 from: from.into(),
@@ -919,14 +976,7 @@ impl Run<'_> {
             });
             finished.write(dir)
         };
-        let path = place_unless(
-            &self.stop.wanted,
-            &file,
-            &subs,
-            &target.folder,
-            naming,
-            &mut before,
-        );
+        let path = place_unless(&self.stop.wanted, &file, &subs, folder, naming, &mut before);
         let path = match path {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(End::Stopped),
             path => path.map_err(problem)?,
@@ -938,6 +988,7 @@ impl Run<'_> {
             bytes,
             without_subs,
             height,
+            unprepared,
         }))
     }
 
@@ -945,6 +996,17 @@ impl Run<'_> {
     /// ends the program. Its temporary files lie in the work folder and are deleted in the end.
     fn watch(
         &self,
+        exe: &Path,
+        args: &[OsString],
+        dir: &Path,
+        step: impl FnMut(Option<Line>) -> Option<Exit>,
+    ) -> Result<Exit, Problem> {
+        self.watch_at(Priority::Normal, exe, args, dir, step)
+    }
+
+    fn watch_at(
+        &self,
+        priority: Priority,
         exe: &Path,
         args: &[OsString],
         dir: &Path,
@@ -958,7 +1020,7 @@ impl Run<'_> {
             .map(|name| (name, temp.as_os_str()))
             .to_vec();
         env.push(("DENO_DIR", self.deno_dir.as_os_str()));
-        let child = Child::start(exe, args, &env, move |line| {
+        let child = Child::start_at(priority, exe, args, &env, move |line| {
             // Fails only when the run is over.
             let _ = send.send(line);
         });

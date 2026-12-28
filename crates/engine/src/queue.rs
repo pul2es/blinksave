@@ -51,6 +51,8 @@ pub enum Step {
     Joining,
     Converting,
     Subtitles,
+    /// Making a file that programs for cutting video open.
+    Preparing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +66,17 @@ pub struct SavedFile {
     /// sound only, or not known.
     #[serde(default)]
     pub height: Option<u32>,
+    /// It should have been made ready for editing, but it is as it was downloaded.
+    #[serde(default)]
+    pub unprepared: Option<Unprepared>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unprepared {
+    /// The user did not want to wait.
+    Skipped,
+    /// A short reason, such as "the disk is full".
+    Failed(String),
 }
 
 /// One link: a video, or the header of a playlist, whose videos are jobs with its id as `group`.
@@ -100,6 +113,13 @@ pub struct Job {
     /// Bytes a second. It means nothing after a restart.
     #[serde(skip)]
     pub speed: Option<f64>,
+    /// While it is prepared for editing: how much of that is done, from 0 to 1. `done` and `total`
+    /// stay with the download.
+    #[serde(skip)]
+    pub prepared: Option<f64>,
+    /// How long the rest of it takes, once that can be told.
+    #[serde(skip)]
+    pub left: Option<Duration>,
     /// Where the file goes in the end.
     pub folder: PathBuf,
     /// A local file the engine has fetched.
@@ -133,6 +153,8 @@ impl Job {
             done: 0,
             total: None,
             speed: None,
+            prepared: None,
+            left: None,
             folder,
             thumb: None,
         }
@@ -143,6 +165,13 @@ impl Job {
         if let (State::Saved(_), Some(media)) = (&self.state, &mut self.media) {
             media.subs = Vec::new();
             media.heights = Vec::new();
+        }
+    }
+
+    /// Drops what holds only while it is prepared.
+    pub(crate) fn settle(&mut self) {
+        if self.state != State::Finishing(Step::Preparing) {
+            (self.prepared, self.left) = (None, None);
         }
     }
 

@@ -615,10 +615,14 @@ impl Core {
     /// Changes a job on the list or one that was removed and can come back.
     fn change(&mut self, id: JobId, change: impl FnOnce(&mut Job)) {
         if self.queue.get(id).is_some() {
-            self.queue.edit(id, change);
+            self.queue.edit(id, |job| {
+                change(job);
+                job.settle();
+            });
             self.touch(id);
         } else if let Some(job) = self.removed_job(id) {
             change(job);
+            job.settle();
         }
     }
 

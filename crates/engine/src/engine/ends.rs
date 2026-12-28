@@ -29,7 +29,7 @@ impl Core {
                 matches!(barrier, Barrier::Server | Barrier::Certificate)
             }
             News::Progress { done, .. } => self.queue.get(id).is_some_and(|job| job.done < *done),
-            News::Step(_) | News::Ended(_) => false,
+            News::Step(_) | News::Prepared { .. } | News::Ended(_) => false,
         };
         if has_come {
             self.got_through = Some(Instant::now());
@@ -54,11 +54,23 @@ impl Core {
                 }
             }
             News::Step(step) => self.change(id, |job| {
-                if matches!(job.state, State::Running | State::Finishing(_)) {
+                // What is whole already may only have to be prepared, also a recording.
+                let begins =
+                    step == Step::Preparing && matches!(job.state, State::Starting | State::Live);
+                if begins || matches!(job.state, State::Running | State::Finishing(_)) {
                     job.state = State::Finishing(step);
                     job.speed = None;
                 }
             }),
+            News::Prepared { share, left } => {
+                let is_prepared = |job: &Job| job.state == State::Finishing(Step::Preparing);
+                if self.queue.get(id).is_some_and(is_prepared) {
+                    self.queue.edit(id, |job| {
+                        (job.prepared, job.left) = (Some(share), left);
+                    });
+                    self.outbox.progress(id);
+                }
+            }
             News::Live => {
                 if let Some(run) = self.runs.get_mut(&id) {
                     run.sign_in = SignIn::None;

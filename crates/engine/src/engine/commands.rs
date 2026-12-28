@@ -55,6 +55,11 @@ impl Core {
                     self.pause(id);
                 }
             }
+            Command::SkipPreparing(id) => {
+                for id in self.with_videos(id) {
+                    self.skip_preparing(id);
+                }
+            }
             Command::StopAndKeep(id) => self.stop_and_keep(id),
             Command::Remove(id) => self.remove(id),
             Command::UndoRemove(id) => self.undo_remove(id),
@@ -263,7 +268,9 @@ impl Core {
                 self.change(id, |job| job.state = State::Paused);
             }
             // A recording cannot go on later, so it has no pause, not even while it starts.
-            State::Starting | State::Running if !job.is_live() => {
+            State::Starting | State::Running | State::Finishing(Step::Preparing)
+                if !job.is_live() =>
+            {
                 if let Some(run) = self.runs.get_mut(&id) {
                     run.after = Some(After::Pause);
                     run.stop.ask();
@@ -279,6 +286,15 @@ impl Core {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn skip_preparing(&mut self, id: JobId) {
+        let state = self.queue.get(id).map(|job| &job.state);
+        if state == Some(&State::Finishing(Step::Preparing))
+            && let Some(run) = self.runs.get(&id)
+        {
+            run.stop.skip();
         }
     }
 

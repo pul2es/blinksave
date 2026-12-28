@@ -26,6 +26,8 @@ pub enum Command {
     /// Ends a live recording and saves what is there.
     StopAndKeep(JobId),
     Resume(JobId),
+    /// Saves the download as it is, without preparing it for editing.
+    SkipPreparing(JobId),
     Retry(JobId),
     /// Hides the job. Its files stay until `Forget`.
     Remove(JobId),
