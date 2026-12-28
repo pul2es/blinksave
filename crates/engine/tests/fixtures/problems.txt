@@ -14,3 +14,8 @@ DiskFull|ERROR: unable to write data: [Errno 28] No space left on device
 NoAccess|ERROR: unable to open for writing: [Errno 13] Permission denied: 'D:\\Videos\\media.22.mp4.part'
 SiteChanged|ERROR: [example] 42: Unable to extract player data; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
 Stuck|ERROR: Did not get any data blocks
+Restricted|ERROR: [Instagram] Abc123_x: This content isn't available to everyone: It can't be seen by certain audiences.
+Restricted|ERROR: [facebook] 1: The video is not available, Facebook said: "This content isn't available right now"; please report nothing
+Restricted|ERROR: [TikTok] 7: You do not have permission to view this post. Log into an account that has access. Use --cookies-from-browser or --cookies for the authentication
+NeedsSignIn|ERROR: [Douyin] 7: Fresh cookies (not necessarily logged in) are needed
+NoVideo|ERROR: [Instagram] abc: There is no video in this post

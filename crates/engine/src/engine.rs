@@ -31,7 +31,7 @@ use crate::settings::SettingsFile;
 use crate::store::{HELD, Patience, Recovered, clear_way};
 use crate::thumbs::{Thumbs, is_picture};
 use crate::tools::{CheckResult, Sources, Tool, ToolEvent, Tools};
-use crate::ytdlp::{SignIn, ToolSet};
+use crate::ytdlp::{Problem, SignIn, ToolSet};
 use outbox::Outbox;
 
 pub use crate::files::Recycle;
@@ -177,6 +177,11 @@ enum After {
 struct Attempt {
     /// With the sign-in of Firefox, since the site asked for one.
     firefox: bool,
+    /// Why it did not go without the sign-in.
+    guest: Option<Problem>,
+    /// For a playlist: the account did not help with one of its videos where the site had not asked
+    /// for one. It is not tried for the others then.
+    vain: bool,
     /// Again, since the cookies were out of date.
     stale: bool,
     /// Again, since the site had refused the file. It does so now and then, without a reason.

@@ -134,7 +134,14 @@ impl Core {
                 job.speed = None;
             }),
             End::Unreachable(barrier) => self.unreachable(id, &run, barrier),
-            End::Failed(problem) => self.failed(id, &run, problem),
+            End::Failed(problem) => {
+                // Later the site has given the video, so the account is not what is missing.
+                let job = self.queue.get(id);
+                let is_shut = job.is_some_and(|job| {
+                    !job.is_live() && (run.kind == RunKind::Probe || job.format_id.is_none())
+                });
+                self.failed(id, &run, problem, is_shut);
+            }
             End::Refused(problem, seen) => {
                 let earlier = self.queue.get(id).and_then(|job| job.refused);
                 // Once it is fetched afresh by itself, to see whether the same comes again.
@@ -150,7 +157,7 @@ impl Core {
                     }
                 });
                 if !again {
-                    self.failed(id, &run, problem);
+                    self.failed(id, &run, problem, false);
                 }
             }
         }
@@ -339,21 +346,44 @@ impl Core {
         self.wait_offline(id, wait.copied().unwrap_or_default());
     }
 
-    fn failed(&mut self, id: JobId, run: &Run, problem: Problem) {
+    /// `is_shut`: the site has not given the video at all yet.
+    fn failed(&mut self, id: JobId, run: &Run, problem: Problem, is_shut: bool) {
+        let group = self.queue.get(id).and_then(|job| job.group);
+        let group_in_vain = group
+            .and_then(|header| self.attempts.get(&header))
+            .is_some_and(|attempt| attempt.vain);
         let attempt = self.attempt_after(id, run);
         let with_firefox = run.sign_in != SignIn::None;
         let mut again = false;
         let mut verdict = problem.clone();
+        let guest = attempt.guest.clone().filter(|_| with_firefox && is_shut);
         match problem {
             // The recording is there, and trying again changes nothing.
             _ if run.kind == RunKind::Finish => {}
-            Problem::NeedsSignIn if !with_firefox => {
-                let settings = self.settings.get();
-                if settings.firefox != FirefoxMode::Never {
-                    let profile = settings.firefox_profile.clone();
-                    self.look_for_firefox();
-                    again = self.firefox.has_cookies(profile.as_deref());
-                    self.attempts.entry(id).or_default().firefox = again;
+            // It was only a guess that the account may help, so nothing more is tried with it.
+            problem if matches!(guest, Some(Problem::Private | Problem::Other(_))) => {
+                verdict = clearer(guest.unwrap_or(problem.clone()), problem);
+                if let Some(header) = group {
+                    self.attempts.entry(header).or_default().vain = true;
+                }
+            }
+            Problem::Other(_) if guest == Some(Problem::Restricted) => {
+                verdict = Problem::Restricted;
+            }
+            Problem::Private | Problem::Other(_) if !with_firefox && is_shut && !group_in_vain => {
+                // Sites word it in many ways that a guest may not see something.
+                again = self.settings.get().firefox == FirefoxMode::WhenNeeded
+                    && self.has_firefox_cookies();
+                let attempt = self.attempts.entry(id).or_default();
+                attempt.firefox = again;
+                attempt.guest = Some(problem);
+            }
+            Problem::NeedsSignIn | Problem::Restricted if !with_firefox => {
+                if self.settings.get().firefox != FirefoxMode::Never {
+                    again = self.has_firefox_cookies();
+                    let attempt = self.attempts.entry(id).or_default();
+                    attempt.firefox = again;
+                    attempt.guest = Some(problem);
                     if !again {
                         verdict = Problem::FirefoxMissing;
                     }
@@ -427,6 +457,13 @@ impl Core {
         for id in over {
             self.change(id, |job| job.state = goes_on(job));
         }
+    }
+
+    /// Looks for Firefox anew.
+    fn has_firefox_cookies(&mut self) -> bool {
+        self.look_for_firefox();
+        let profile = self.settings.get().firefox_profile.as_deref();
+        self.firefox.has_cookies(profile)
     }
 
     pub(super) fn look_for_firefox(&mut self) {
@@ -510,6 +547,20 @@ impl Core {
         if let Some(used) = used {
             self.look_for_newer(held, used, Some(Why::Asked));
         }
+    }
+}
+
+/// Which of the two to tell, after a try without the sign-in and one with it that nobody had asked
+/// for.
+fn clearer(guest: Problem, account: Problem) -> Problem {
+    match account {
+        Problem::Other(_)
+        | Problem::SiteChanged
+        | Problem::Stuck
+        | Problem::FirefoxMissing
+        | Problem::FirefoxBlocked => guest,
+        Problem::NeedsSignIn | Problem::CookiesStale if guest == Problem::Private => guest,
+        account => account,
     }
 }
 
