@@ -36,6 +36,13 @@ pub fn open_file(path: PathBuf) -> Outcome {
     })
 }
 
+pub fn open_folder(path: PathBuf) -> Outcome {
+    with_shell("open folder", move || match path.is_dir() {
+        true => open(&path),
+        false => Err("it was moved or deleted".into()),
+    })
+}
+
 /// Opens the folder of the file, with the file selected.
 pub fn show_in_folder(path: PathBuf) -> Outcome {
     with_shell("show in folder", move || select(&path))

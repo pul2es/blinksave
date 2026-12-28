@@ -136,9 +136,13 @@ impl Shell {
         let slow = is_slow(&self.settings_page.app_asked);
         let (row, control) = match &self.app_update {
             Some(AppUpdateState::Ready(new)) => {
+                let settings = &self.settings;
+                let by_itself =
+                    settings.app_updates && settings.bad_app_version.as_ref() != Some(&new.version);
                 let about = match self.restart {
                     Restart::AfterDownloads => "Blinksave restarts when the downloads are done",
-                    _ => "Without a restart it is put in at the next start",
+                    _ if by_itself => "Without a restart it is put in at the next start",
+                    _ => "It is put in only with this button",
                 };
                 let row = row(about.into()).named(format!("{} is ready", app_named(&new.version)));
                 let restart = button("restart", self.restart_label(), false, p)
@@ -151,6 +155,11 @@ impl Shell {
             }
             _ if slow => (row("Looking for a newer version...".into()), check(true)),
             Some(AppUpdateState::Same) => (row("This is the newest version".into()), check(false)),
+            Some(AppUpdateState::DidNotStart(version)) => {
+                let about =
+                    format!("{version} did not start here. Check for updates tries it again");
+                (row(about.into()), check(false))
+            }
             Some(AppUpdateState::Failed(problem)) => {
                 let row = row(SharedString::default()).problem(problem.clone());
                 (row, check(false))

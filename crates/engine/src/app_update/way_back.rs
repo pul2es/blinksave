@@ -83,6 +83,10 @@ pub fn settle(paths: &Paths, exe: &Path, started: &Started, setup: &Setup) -> Ne
         return Next::GoOn;
     }
     if !files.is_spare && setup.present != swap.version {
+        if swap.failed {
+            // The way back was cut off before the bad download was gone.
+            home.forget(None);
+        }
         home.finish(&swap, true);
         return Next::GoOn;
     }

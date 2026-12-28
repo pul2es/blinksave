@@ -500,7 +500,7 @@ fn history(world: &mut World, count: usize) {
     world.history = entries;
 }
 
-/// `BLINKSAVE_UPDATE` (downloading, ready or failed) says what the updater of
+/// `BLINKSAVE_UPDATE` (downloading, ready, failed or did-not-start) says what the updater of
 /// the app tells at the start, in every scene.
 pub fn app_update() -> Option<AppUpdateState> {
     Some(match std::env::var("BLINKSAVE_UPDATE").as_deref() {
@@ -515,6 +515,7 @@ pub fn app_update() -> Option<AppUpdateState> {
         Ok("failed") => AppUpdateState::Failed(
             "Couldn't update Blinksave: there is no internet connection".into(),
         ),
+        Ok("did-not-start") => AppUpdateState::DidNotStart("0.1.1".into()),
         _ => return None,
     })
 }

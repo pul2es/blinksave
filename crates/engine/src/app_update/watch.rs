@@ -143,8 +143,7 @@ impl AppUpdater {
                 failures,
             });
             tell(match result {
-                Ok(None) => AppUpdateState::Same,
-                Ok(Some(update)) => AppUpdateState::Ready(update),
+                Ok(state) => state,
                 // A failed check does not take away the update that is here already.
                 Err(error) => match self.ready() {
                     Some(update) => AppUpdateState::Ready(update),

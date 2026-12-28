@@ -356,6 +356,23 @@ fn a_swap_that_was_cut_off_is_taken_back_at_the_next_start() {
 }
 
 #[test]
+fn a_way_back_that_was_cut_off_does_not_bring_the_bad_version_again() {
+    let trial = Trial::new("way-back");
+    let bad = zip(&program("quits"));
+    trial.release(bad.clone(), &bad);
+    assert_eq!(trial.updater().check().unwrap(), Some(update()));
+    // The old program is in its place already, and the app was killed right after that.
+    let note = serde_json::json!({ "version": "0.1.1", "exe": trial.exe, "failed": true });
+    let updates = trial.paths.local.join("updates");
+    fs::write(updates.join("unconfirmed.json"), note.to_string()).unwrap();
+
+    let next = settle(&trial.paths, &trial.exe, &Started::Normally, &trial.setup);
+    assert_eq!(next, Next::GoOn);
+    assert_eq!(trial.updater().ready(), None);
+    assert_taken_back(&trial);
+}
+
+#[test]
 fn a_program_that_could_not_be_renamed_back_is_put_back_later() {
     // By the shortcut, which leads to the bad version, and by the spare copy itself.
     for by_spare in [false, true] {
@@ -438,7 +455,7 @@ fn assert_taken_back(trial: &Trial) {
     };
     updater.keep_current(true, tell).unwrap();
     let next = || told.recv_timeout(Duration::from_secs(20)).unwrap();
-    assert_eq!(next(), AppUpdateState::Same);
+    assert_eq!(next(), AppUpdateState::DidNotStart("0.1.1".into()));
     updater.ask();
     let mut state = next();
     while let AppUpdateState::Downloading { .. } = state {

@@ -49,6 +49,9 @@ pub struct AppUpdate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppUpdateState {
     Same,
+    /// There is a newer version, this one. It did not start here before, so only the user can
+    /// bring it back.
+    DidNotStart(String),
     Downloading {
         done: u64,
         total: u64,
@@ -197,6 +200,10 @@ impl AppUpdater {
     /// while another check runs.
     pub fn check(&self) -> Result<Option<AppUpdate>, UpdateError> {
         self.check_and_tell(false, |_, _| {})
+            .map(|state| match state {
+                AppUpdateState::Ready(update) => Some(update),
+                _ => None,
+            })
     }
 
     /// `asked`: the user wants it, also a version that did not start before. `seen` gets the
@@ -205,12 +212,13 @@ impl AppUpdater {
         &self,
         asked: bool,
         mut seen: impl FnMut(u64, u64),
-    ) -> Result<Option<AppUpdate>, UpdateError> {
+    ) -> Result<AppUpdateState, UpdateError> {
+        let ready_or = |other| self.ready().map_or(other, AppUpdateState::Ready);
         let _one = lock(&self.checking);
         let latest = format!("{}/latest/download/latest.json", self.setup.releases);
         let manifest = match self.net.text(&latest) {
             // Nothing has been released yet.
-            Err(NetError::Status(404)) => return Ok(self.ready()),
+            Err(NetError::Status(404)) => return Ok(ready_or(AppUpdateState::Same)),
             text => text?,
         };
         let signature = self.net.text(&format!("{latest}.minisig"))?;
@@ -218,12 +226,12 @@ impl AppUpdater {
             Err(UpdateError::NotNewer) => {
                 // An update that waits here was withdrawn, or it is the present version by now.
                 self.home.forget(None);
-                return Ok(None);
+                return Ok(AppUpdateState::Same);
             }
             found => found?,
         };
         if !asked && self.bad.as_ref() == Some(&found.version) {
-            return Ok(self.ready());
+            return Ok(ready_or(AppUpdateState::DidNotStart(found.version)));
         }
 
         let zip = self.zip(&found);
@@ -254,7 +262,7 @@ impl AppUpdater {
         let staged = serde_json::to_vec(&staged).map_err(io::Error::from)?;
         write_atomic(&self.home.updates.join(STAGED), &staged)?;
         self.home.forget(Some(&found));
-        Ok(Some(found.into()))
+        Ok(AppUpdateState::Ready(found.into()))
     }
 
     /// The update that waits to be put in. Its file is checked in full by `prepare`.

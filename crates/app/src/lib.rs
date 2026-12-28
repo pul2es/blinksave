@@ -19,14 +19,17 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 use async_channel::{Receiver, Sender, TryRecvError};
 use blinksave_engine::{
     api::{Backend, Command},
-    app_update::{AppUpdater, Next, Setup, Started, how_started, settle},
+    app_update::{AppUpdate, AppUpdater, Next, Setup, Started, how_started, settle},
     engine::Engine,
     net::Net,
     paths::Paths,
@@ -73,7 +76,9 @@ pub fn run() {
     }
     // Without the folder the app still opens; only the crash note is lost.
     let _ = fs::create_dir_all(&paths.roaming);
-    write_panics_to(paths.roaming.join("crash.txt"));
+    // The version before takes this one back, and tells it.
+    let is_trial = matches!(started, Started::AfterUpdate(_));
+    write_panics_to(paths.roaming.join("crash.txt"), is_trial);
     let Some(guard) = claim(&paths) else { return };
     let (settings, _) = Settings::open(&paths.roaming);
     let updater = Arc::new(AppUpdater::open(&paths, Arc::new(Net::new())));
@@ -133,7 +138,10 @@ fn put_in_waiting(
     paths: &Paths,
 ) -> Option<InstanceGuard> {
     let wanted = *started == Started::Normally && settings.app_updates && !is_scene();
-    if !wanted || updater.ready().is_none() || updater.prepare(exe).is_err() {
+    // One that did not start here before is put in only if the user asks.
+    let is_bad = |new: &AppUpdate| settings.bad_app_version.as_ref() == Some(&new.version);
+    let has_one = || updater.ready().is_some_and(|new| !is_bad(&new));
+    if !wanted || !has_one() || updater.prepare(exe).is_err() {
         return Some(guard);
     }
     guard.release();
@@ -151,12 +159,29 @@ fn shut_down(engine: &Engine) {
     }
 }
 
-/// A release build has no console, so a panic would leave no trace.
-fn write_panics_to(path: PathBuf) {
+/// The window is there, so the user sees that something happens.
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// A release build has no console, so a panic would leave no trace. What the app cannot go on
+/// without is told, and ends it: a window that never came, and the engine. `quietly`: not even
+/// then.
+fn write_panics_to(path: PathBuf, quietly: bool) {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = write_crash(&path, &info.to_string());
         usual(info);
+        let what = match std::thread::current().name() {
+            Some("main") if !OPEN.load(Ordering::Relaxed) => "Couldn't open the window.",
+            Some("engine") => {
+                "Blinksave has to close, since its downloads stopped working. Open it again to go \
+                 on with them."
+            }
+            _ => return,
+        };
+        if !quietly {
+            platform::say(&format!("{what}\n\nMore about it is in {}", path.display()));
+        }
+        std::process::exit(1);
     }));
 }
 
@@ -277,6 +302,7 @@ fn open_window(
         cx.new(|cx| Root::new(shell, window, cx))
     })
     .expect("the window could not be opened");
+    OPEN.store(true, Ordering::Relaxed);
 }
 
 /// From here on this version counts as one that works. It touches files, so not on the thread of
@@ -284,6 +310,7 @@ fn open_window(
 fn after_first_frame(Updating { updater, exe }: Updating, started: Started, go: Sender<()>) {
     let tell = move || {
         updater.first_frame(&exe, &started);
+        platform::tell_version(&exe, env!("CARGO_PKG_VERSION"));
         let _ = go.try_send(());
     };
     let thread = std::thread::Builder::new().name("first-frame".into());
