@@ -3,6 +3,7 @@
 pub mod controls;
 pub mod dialog;
 mod field;
+mod files;
 mod keys;
 pub mod menu;
 mod outline;
