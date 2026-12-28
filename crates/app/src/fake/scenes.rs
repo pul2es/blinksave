@@ -1,0 +1,526 @@
+//! What the scenes hold.
+
+use std::{
+    path::PathBuf,
+    sync::OnceLock,
+    time::{Duration, SystemTime},
+};
+
+use blinksave_engine::{
+    api::{FirefoxStatus, Note, Profile, Update},
+    history::HistoryEntry,
+    queue::{Job, JobId, SavedFile, State, Step},
+    settings::Settings,
+    tools::{Busy, Tool, ToolStatus},
+    ytdlp::{Choice, Container, Entry, Kind, Media, Problem, SignIn, SubChoice},
+};
+
+use super::World;
+
+/// All names for `BLINKSAVE_SCENE`, with what they show.
+pub const SCENES: &[(&str, &str)] = &[
+    ("downloads", "the usual mixture, as in the mockup"),
+    ("states", "each state once, all standing still"),
+    ("reading", "links that are being looked up"),
+    ("ready", "links that wait for a choice"),
+    ("busy", "downloads that move, and some in line"),
+    ("finishing", "each last step, and saved rows"),
+    ("saved", "nothing but saved rows"),
+    ("failed", "each problem"),
+    ("playlist", "one to choose from and one that runs"),
+    ("playlist-failed", "one of which some videos failed"),
+    ("playlist-500", "one with 500 videos"),
+    ("titles", "long and foreign titles"),
+    ("first", "the tools arrive for the first time"),
+    ("tools-failed", "the tools could not be fetched"),
+    ("empty", "nothing at all, also no history"),
+    ("history", "some days, with missing files"),
+    ("history-500", "500 entries"),
+    ("firefox-many", "several profiles"),
+    ("firefox-missing", "Firefox is not installed"),
+    ("firefox-used", "the note that the sign-in was used"),
+];
+
+const MB: u64 = 1_000_000;
+
+/// Title, picture, seconds, and MB at 1080p. All are open movies.
+const FILMS: [(&str, usize, u64, u64); 12] = [
+    ("Big Buck Bunny", 0, 596, 372),
+    ("Sintel", 1, 888, 540),
+    ("Tears of Steel", 2, 734, 468),
+    ("Cosmos Laundromat: First Cycle", 3, 730, 455),
+    ("Spring", 4, 464, 298),
+    ("Caminandes: Llamigos", 3, 150, 96),
+    ("Elephants Dream", 5, 654, 366),
+    ("Agent 327: Operation Barbershop", 2, 232, 148),
+    ("Glass Half", 4, 193, 118),
+    ("Coffee Run", 3, 184, 112),
+    ("Sprite Fright", 0, 630, 402),
+    ("Charge", 5, 263, 170),
+];
+
+static PICTURES: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+fn picture(ix: usize) -> Option<PathBuf> {
+    let all = PICTURES.get()?;
+    all.get(ix % all.len().max(1)).cloned()
+}
+
+pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
+    let _ = PICTURES.set(pictures.to_vec());
+    match scene {
+        "empty" => return,
+        "first" => {
+            world.tools = tools_arriving(43);
+            film(world, 0, State::Waiting, 0);
+        }
+        "tools-failed" => {
+            world.tools = tools_arriving(0);
+            for tool in &mut world.tools {
+                tool.busy = None;
+                tool.problem = Some("Couldn't get the tools: no connection".into());
+            }
+            film(world, 0, State::Waiting, 0);
+        }
+        "states" => states(world),
+        "reading" => {
+            for ix in 0..2 {
+                let id = film(world, ix, State::Reading, 0);
+                change(world, id, |job| {
+                    (job.media, job.thumb, job.total) = (None, None, None);
+                });
+            }
+        }
+        "ready" => {
+            film(world, 0, State::Ready, 0);
+            let audio = film(world, 1, State::Ready, 0);
+            change(world, audio, |job| {
+                job.choice.kind = Kind::Audio;
+                job.choice.container = Container::M4a;
+            });
+            let part = film(world, 2, State::Ready, 0);
+            change(world, part, |job| {
+                if let Some(media) = &mut job.media {
+                    media.in_playlist = true;
+                }
+                job.choice.subs = vec![subtitle("en", false)];
+            });
+        }
+        "busy" => {
+            for (ix, done) in [40, 227, 380].into_iter().enumerate() {
+                let id = film(world, ix, State::Running, done);
+                release(world, id);
+            }
+            for ix in 3..6 {
+                let id = film(world, ix, State::Waiting, 0);
+                release(world, id);
+            }
+        }
+        "finishing" => {
+            let steps = [Step::Joining, Step::Converting, Step::Subtitles];
+            for (ix, step) in steps.into_iter().enumerate() {
+                film(world, ix, State::Finishing(step), FILMS[ix].3);
+            }
+            saved(world, 4, false);
+            saved(world, 10, true);
+        }
+        "saved" => {
+            for ix in 0..FILMS.len() {
+                saved(world, ix, ix == 2);
+            }
+        }
+        "failed" => failed(world),
+        "playlist" => {
+            playlist(world, "Open movie shorts", 12, |_| State::Ready);
+            running_playlist(world);
+        }
+        "playlist-failed" => {
+            let id = playlist(world, "Open movies", 12, |ix| match ix {
+                2 => State::Failed(Problem::Private),
+                7 => State::Failed(Problem::Network),
+                _ => State::Saved(file("Video", 0)),
+            });
+            change(world, id, |job| job.state = State::Failed(Problem::Network));
+        }
+        "playlist-500" => {
+            playlist(world, "Every open movie there is", 500, |_| State::Ready);
+        }
+        "titles" => titles(world),
+        "firefox-many" => world.firefox = firefox(3),
+        "firefox-missing" => world.firefox = FirefoxStatus::Missing,
+        "firefox-used" => {
+            let id = film(world, 1, State::Running, 227);
+            change(world, id, |job| {
+                job.sign_in = SignIn::Firefox { profile: None };
+            });
+            world.tell(Update::Note(Note::UsedFirefox(id)));
+        }
+        "history" | "history-500" => {
+            film(world, 1, State::Running, 227);
+        }
+        _ => {
+            film(world, 0, State::Ready, 0);
+            film(world, 1, State::Running, 227);
+            film(world, 2, State::Paused, 150);
+            film(world, 3, State::Failed(Problem::Network), 0);
+            saved(world, 4, false);
+            running_playlist(world);
+        }
+    }
+    world.tools_held = scene == "first" || scene == "tools-failed";
+    history(world, if scene == "history-500" { 500 } else { 8 });
+}
+
+// ---- Rows ----
+
+/// It stands still until a command touches it.
+fn film(world: &mut World, ix: usize, state: State, done: u64) -> JobId {
+    let id = world.new_id();
+    let job = film_job(world, id, ix, state, done);
+    world.put(job, true);
+    id
+}
+
+fn film_job(world: &World, id: JobId, ix: usize, state: State, done: u64) -> Job {
+    let (title, look, _, size) = FILMS[ix % FILMS.len()];
+    let url = format!("https://example.com/watch/{}", id.0);
+    let folder = world.settings.folder.clone();
+    let choice = Choice {
+        height: Some(1080),
+        ..usual_choice(&world.settings)
+    };
+    let mut job = Job::new(id, url.clone(), choice, folder);
+    job.media = Some(media(ix, title, url));
+    job.thumb = picture(look);
+    job.total = Some(size * MB);
+    job.done = done * MB;
+    job.speed = (state == State::Running).then_some(8.4e6);
+    job.state = state;
+    job
+}
+
+fn media(ix: usize, title: &str, page: String) -> Media {
+    let (_, _, seconds, size) = FILMS[ix % FILMS.len()];
+    let size = |share: f64| Some((size as f64 * share) as u64 * MB);
+    Media {
+        id: format!("film-{ix}"),
+        title: title.into(),
+        site: "youtube.com".into(),
+        page,
+        seconds: Some(seconds),
+        heights: vec![
+            (2160, size(4.1)),
+            (1440, size(2.2)),
+            (1080, size(1.)),
+            (720, size(0.55)),
+            (480, size(0.3)),
+            (360, size(0.18)),
+        ],
+        subs: vec![
+            subtitle("en", false),
+            subtitle("de", false),
+            subtitle("es", false),
+            subtitle("fr", false),
+            subtitle("uz", true),
+            subtitle("tr", true),
+        ],
+        ..Media::default()
+    }
+}
+
+fn subtitle(lang: &str, auto: bool) -> SubChoice {
+    SubChoice {
+        lang: lang.into(),
+        auto,
+    }
+}
+
+/// What a pasted link turns out to be.
+pub fn read_link(url: &str, ix: usize) -> (Media, Option<PathBuf>) {
+    let (title, look, ..) = FILMS[ix % FILMS.len()];
+    let mut media = media(ix, title, url.into());
+    media.in_playlist = url.contains("list=");
+    (media, picture(look))
+}
+
+pub fn usual_choice(settings: &Settings) -> Choice {
+    Choice {
+        kind: settings.kind,
+        height: settings.quality,
+        container: match settings.kind {
+            Kind::Video => settings.video_container,
+            Kind::Audio => settings.audio_container,
+        },
+        subs: Vec::new(),
+    }
+}
+
+fn change(world: &mut World, id: JobId, change: impl FnOnce(&mut Job)) {
+    if let Some(row) = world.rows.iter_mut().find(|row| row.job.id == id) {
+        change(&mut row.job);
+    }
+}
+
+fn release(world: &mut World, id: JobId) {
+    for row in &mut world.rows {
+        if row.job.id == id || row.job.group == Some(id) {
+            row.held = false;
+        }
+    }
+}
+
+fn file(title: &str, mb: u64) -> SavedFile {
+    SavedFile {
+        path: PathBuf::from(format!("C:\\Videos\\{title}.mp4")),
+        bytes: mb * MB,
+        without_subs: false,
+    }
+}
+
+fn saved(world: &mut World, ix: usize, without_subs: bool) {
+    let (title, _, _, size) = FILMS[ix];
+    let file = SavedFile {
+        without_subs,
+        ..file(title, size)
+    };
+    film(world, ix, State::Saved(file), size);
+}
+
+fn states(world: &mut World) {
+    let signed_in = film(world, 1, State::Running, 227);
+    change(world, signed_in, |job| {
+        job.sign_in = SignIn::Firefox { profile: None };
+    });
+    film(world, 0, State::Waiting, 0);
+    film(world, 2, State::Starting, 0);
+    film(world, 9, State::Pausing, 60);
+    // Far enough away for a picture.
+    let again_at = SystemTime::now() + Duration::from_secs(3600);
+    film(world, 4, State::Offline { again_at }, 180);
+    let live = film(world, 5, State::Live, 84);
+    change(world, live, |job| {
+        (job.total, job.speed) = (None, Some(0.6e6));
+        if let Some(media) = &mut job.media {
+            media.title = "Open Movie Night".into();
+            (media.live, media.seconds) = (true, None);
+        }
+    });
+    film(world, 3, State::Finishing(Step::Joining), 455);
+    let unknown = film(world, 6, State::Running, 84);
+    change(world, unknown, |job| {
+        job.total = None;
+        if let Some(media) = &mut job.media {
+            media.seconds = None;
+        }
+    });
+    saved(world, 10, true);
+}
+
+fn failed(world: &mut World) {
+    let problems = [
+        Problem::NeedsSignIn,
+        Problem::CookiesStale,
+        Problem::FirefoxMissing,
+        Problem::FirefoxBlocked,
+        Problem::AgeCheck,
+        Problem::Private,
+        Problem::Gone,
+        Problem::Region,
+        Problem::Unsupported,
+        Problem::Drm,
+        Problem::RateLimited,
+        Problem::Network,
+        Problem::DiskFull,
+        Problem::NoAccess,
+        Problem::SiteChanged,
+        Problem::Stuck,
+        Problem::Other("Unable to extract the player response of this page".into()),
+    ];
+    for (ix, problem) in problems.into_iter().enumerate() {
+        film(world, ix, State::Failed(problem), 0);
+    }
+}
+
+fn titles(world: &mut World) {
+    let titles = [
+        "A very long title that goes on and on, with every guest, the place, the year and the \
+         number of the episode, so that it never fits into one row of the window",
+        "أفلام مفتوحة المصدر: كيف صُنع الفيلم القصير من البداية إلى النهاية",
+        "オープンムービーの作り方 第三回 キャラクターの動きと光",
+        "🎬 Making of 🐰 the big meadow 🌿 (4K, 60 fps) 🎧",
+        "Averyveryverylongwordwithoutanyspaceinitthatcannotbebrokenanywhereatallinthewholeroworwindow",
+        "Как снимали открытое кино",
+    ];
+    for (ix, title) in titles.into_iter().enumerate() {
+        let state = match ix {
+            0 => State::Running,
+            1 => State::Ready,
+            2 => State::Paused,
+            3 => State::Failed(Problem::Other(titles[0].into())),
+            _ => State::Saved(file("Video", 120)),
+        };
+        let id = film(world, ix, state, 80);
+        change(world, id, |job| {
+            if let Some(media) = &mut job.media {
+                media.title = title.into();
+            }
+        });
+    }
+}
+
+// ---- Playlists ----
+
+/// The videos for the header `of`.
+pub fn videos(world: &mut World, of: &Job, count: usize) -> Vec<Job> {
+    let video = |ix| {
+        let id = world.new_id();
+        let mut job = film_job(world, id, ix, State::Ready, 0);
+        job.group = Some(of.id);
+        job.choice = of.choice.clone();
+        job
+    };
+    (0..count).map(video).collect()
+}
+
+pub fn entry_of(video: &Job) -> Entry {
+    let media = video.media.clone().unwrap_or_default();
+    Entry {
+        page: video.url.clone(),
+        item: None,
+        title: media.title,
+        seconds: media.seconds,
+        thumbnail: None,
+    }
+}
+
+fn playlist(world: &mut World, title: &str, count: usize, state: impl Fn(usize) -> State) -> JobId {
+    let id = world.new_id();
+    let mut header = film_job(world, id, 4, state(0), 0);
+    let mut videos = videos(world, &header, count);
+    for (ix, video) in videos.iter_mut().enumerate() {
+        video.state = state(ix);
+        if let State::Saved(_) = video.state {
+            video.done = video.total.unwrap_or(0);
+        }
+    }
+    if let Some(media) = &mut header.media {
+        media.title = title.into();
+        media.seconds = None;
+        media.entries = videos.iter().map(entry_of).collect();
+    }
+    header.total = Some(videos.iter().filter_map(|video| video.total).sum());
+    header.done = videos.iter().map(|video| video.done).sum();
+    world.put(header, true);
+    for video in videos {
+        world.put(video, true);
+    }
+    id
+}
+
+fn running_playlist(world: &mut World) {
+    let id = playlist(world, "Open movies", 12, |ix| match ix {
+        0..3 => State::Saved(file(FILMS[ix].0, FILMS[ix].3)),
+        3 => State::Running,
+        _ => State::Waiting,
+    });
+    change(world, id, |job| {
+        job.state = State::Running;
+        job.speed = Some(3.6e6);
+    });
+    let running =
+        |row: &&mut super::Row| row.job.group == Some(id) && row.job.state == State::Running;
+    if let Some(row) = world.rows.iter_mut().find(running) {
+        row.job.done = row.job.total.unwrap_or(0) * 38 / 100;
+        row.job.speed = Some(3.6e6);
+    }
+}
+
+// ---- History, tools, Firefox ----
+
+fn history(world: &mut World, count: usize) {
+    const DAY: u64 = 24 * 60 * 60;
+    let now = SystemTime::now();
+    let mut entries: Vec<_> = (0..count)
+        .map(|n| {
+            let ix = (n * 5 + 4) % FILMS.len();
+            let (title, look, _, size) = FILMS[ix];
+            let id = world.new_id().0;
+            // Three a day. Every fifth file is missing; the others lead to a
+            // file that is surely there.
+            let days = n as u64 / 3;
+            let page = format!("https://example.com/watch/{id}");
+            let mut file = file(title, size);
+            if n % 5 != 4 {
+                file.path = std::env::current_exe().unwrap_or_default();
+            }
+            HistoryEntry {
+                id,
+                page,
+                item: None,
+                title: title.into(),
+                site: ["youtube.com", "archive.org", "vimeo.com"][n % 3].into(),
+                choice: Choice {
+                    height: Some([1080, 720, 2160][n % 3]),
+                    ..usual_choice(&world.settings)
+                },
+                file,
+                when: now - Duration::from_secs(days * DAY + n as u64 * 60),
+                thumbnail: picture(look),
+            }
+        })
+        .collect();
+    entries.reverse();
+    world.history = entries;
+}
+
+pub fn version(tool: Tool) -> &'static str {
+    match tool {
+        Tool::YtDlp => "2026.12.20",
+        Tool::Ffmpeg => "8.0.1",
+        Tool::Deno => "2.6.3",
+    }
+}
+
+fn tool(tool: Tool) -> ToolStatus {
+    ToolStatus {
+        tool,
+        version: Some(version(tool).into()),
+        checked: Some(SystemTime::now() - Duration::from_secs(3 * 60 * 60)),
+        busy: None,
+        problem: None,
+    }
+}
+
+pub fn tools_ready() -> Vec<ToolStatus> {
+    Tool::ALL.map(tool).into()
+}
+
+/// `mb` of 112 have come.
+pub fn tools_arriving(mb: u64) -> Vec<ToolStatus> {
+    let sizes = [18, 40, 54];
+    let mut left = mb;
+    let arriving = Tool::ALL.into_iter().zip(sizes).map(|(kind, size)| {
+        let done = left.min(size);
+        left -= done;
+        ToolStatus {
+            version: None,
+            checked: None,
+            busy: Some(Busy::Fetching {
+                done: done * MB,
+                total: Some(size * MB),
+            }),
+            ..tool(kind)
+        }
+    });
+    arriving.collect()
+}
+
+pub fn firefox(count: usize) -> FirefoxStatus {
+    let names = ["default-release", "Work", "Old"];
+    let profile = |(ix, name): (usize, &&str)| Profile {
+        name: (*name).into(),
+        folder: format!("abcd123{ix}.{}", name.to_lowercase()),
+        store: ix != 2,
+    };
+    FirefoxStatus::Found(names.iter().take(count).enumerate().map(profile).collect())
+}

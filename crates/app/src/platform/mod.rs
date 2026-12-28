@@ -1,0 +1,12 @@
+//! What depends on the operating system.
+
+mod hands;
+mod motion;
+mod rest;
+mod single_instance;
+mod window_fit;
+
+pub use motion::animations_enabled;
+pub use rest::{frame_drawn, gesture_goes_on, rest_when_idle};
+pub use single_instance::{Instance, InstanceGuard, claim_instance, leaving, say_already_running};
+pub use window_fit::{DisplayArea, SavedWindow, fit_window, placement_area};

@@ -1,0 +1,10 @@
+# A theme of Blinksave. The name of the file is the name of the theme.
+# Change the colours, save the file and go back to the Blinksave window.
+# A copy of this file under another name is a new theme.
+
+page = #fefdff
+text = #2b1f55
+sidebar = #dfd8fa
+sidebar text = #2b1f55
+accent = #6845c7
+accent text = #ffffff

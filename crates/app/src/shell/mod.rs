@@ -1,0 +1,443 @@
+//! The window: tabs, the sheet below them, and what floats over both.
+
+pub mod controls;
+pub mod dialog;
+mod field;
+mod keys;
+pub mod menu;
+mod outline;
+pub mod parts;
+mod sheets;
+mod tabs;
+pub mod toast;
+
+pub use keys::{SHORTCUTS, bind_keys};
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use blinksave_engine::{
+    api::{Backend, Command, FirefoxStatus, Note, Update},
+    history::HistoryEntry,
+    queue::{Job, JobId, State},
+    settings::{Settings, Tab},
+    tools::ToolStatus,
+};
+use gpui::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, MouseDownEvent, ParentElement as _, Render, Styled as _, Task, Window, div,
+    prelude::FluentBuilder as _, rgb,
+};
+use gpui_component::input::InputState;
+
+use crate::{
+    fading::Fading,
+    platform::{SavedWindow, animations_enabled, frame_drawn, leaving},
+    scale::set_ui_scale,
+    theme::{FONT, Palette, look},
+    themes::{self, themes},
+    zoom::{Layout, px},
+};
+use dialog::OpenQuestion;
+use keys::ZoomNote;
+use menu::OpenMenu;
+use parts::{Spot, motion, spot};
+use tabs::Gliding;
+use toast::{Action, Toast};
+
+pub struct Shell {
+    backend: Box<dyn Backend>,
+
+    // What the engine has told last.
+    jobs: HashMap<JobId, Job>,
+    /// All jobs from top to bottom, the videos of a playlist after its header.
+    order: Vec<JobId>,
+    /// The oldest first.
+    history: Vec<HistoryEntry>,
+    tools: Vec<ToolStatus>,
+    firefox: Option<FirefoxStatus>,
+    /// Changed only here, except for what the engine remembers for itself.
+    settings: Settings,
+
+    link: Entity<InputState>,
+    search: Entity<InputState>,
+    /// Of the sheet of the settings, which has no field.
+    focus: FocusHandle,
+    tab_focus: [FocusHandle; 3],
+    /// The field was reached by key, so it shows that it has the keyboard.
+    ringed: bool,
+
+    menu: Fading<OpenMenu>,
+    menu_shut: menu::Shut,
+    question: Fading<OpenQuestion>,
+    toast: Option<Toast>,
+    zoom_note: Option<ZoomNote>,
+    /// What the wheel has turned towards the next step.
+    wheel_rest: f32,
+
+    palette: Palette,
+    /// The colours from before a change of the theme, and when that was.
+    old_palette: Option<(Palette, Instant)>,
+    /// Of the window, at 100 % zoom.
+    width: f32,
+    place_timer: Option<Task<()>>,
+    /// When the sheet that shows came in.
+    shown_since: Option<Instant>,
+    history_popped: Option<Instant>,
+    gliding: Rc<RefCell<Gliding>>,
+    tab_at: Spot,
+    sheet_at: Spot,
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        // The engine finishes its work after this, without a window.
+        leaving();
+    }
+}
+
+impl Shell {
+    pub fn new(
+        backend: Box<dyn Backend>,
+        settings: Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_bounds(window, Self::resized).detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            cx.set_reduce_motion(!animations_enabled());
+            // The user can come back from a file of a theme.
+            if window.is_window_active() && themes::reload() {
+                this.show_theme(cx);
+            }
+        })
+        .detach();
+        cx.on_focus_lost(window, |this, window, cx| {
+            // What had the focus is gone. The shortcuts need it somewhere.
+            this.give_back(None, window, cx);
+        })
+        .detach();
+        let mut field = |placeholder: &'static str| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let focus = input.focus_handle(cx);
+            cx.on_focus(&focus, window, |this, window, cx| {
+                this.ringed = window.last_input_was_keyboard();
+                cx.notify();
+            })
+            .detach();
+            input
+        };
+        let (link, search) = (field("Paste a link"), field("Search history"));
+        let mut shell = Self {
+            jobs: HashMap::new(),
+            order: Vec::new(),
+            history: Vec::new(),
+            tools: Vec::new(),
+            firefox: None,
+            link,
+            search,
+            focus: cx.focus_handle(),
+            tab_focus: std::array::from_fn(|_| cx.focus_handle()),
+            ringed: false,
+            menu: Fading::default(),
+            menu_shut: None,
+            question: Fading::default(),
+            toast: None,
+            zoom_note: None,
+            wheel_rest: 0.,
+            palette: theme_named(settings.theme.as_deref()),
+            old_palette: None,
+            width: 0.,
+            place_timer: None,
+            shown_since: None,
+            history_popped: None,
+            gliding: Rc::default(),
+            tab_at: Spot::default(),
+            sheet_at: Spot::default(),
+            settings,
+            backend,
+        };
+        shell.fit(window);
+        shell.restyle(cx);
+        shell.listen(window, cx);
+        shell
+    }
+
+    // ---- The engine ----
+
+    /// Applies what the engine says. What has piled up is drawn once.
+    fn listen(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let updates = self.backend.updates();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(first) = updates.recv().await {
+                let heard = this.update_in(cx, |this, window, cx| {
+                    this.apply(first, window, cx);
+                    while let Ok(next) = updates.try_recv() {
+                        this.apply(next, window, cx);
+                    }
+                    cx.notify();
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply(&mut self, update: Update, window: &mut Window, cx: &mut Context<Self>) {
+        let (before, numbered) = (self.at_work() > 0, self.settings.tab == Tab::Downloads);
+        match update {
+            Update::Job(job) => {
+                let saved = |job: &Job| matches!(job.state, State::Saved(_));
+                let now = saved(&job);
+                // It is in the history from this moment, and its tab shows that.
+                if let Some(old) = self.jobs.insert(job.id, job)
+                    && now
+                    && !saved(&old)
+                {
+                    self.history_popped = Some(cx.background_executor().now());
+                }
+            }
+            Update::Order(order) => self.order = order,
+            Update::Gone(id) => {
+                self.jobs.remove(&id);
+                self.order.retain(|other| *other != id);
+            }
+            Update::History(entries) => self.history = entries,
+            Update::Tools(tools) => self.tools = tools,
+            Update::Firefox(status) => self.firefox = Some(status),
+            // The window has set all the rest itself, and may know better by now.
+            Update::Settings(settings) => {
+                self.settings.last = settings.last;
+                self.settings.firefox_told = settings.firefox_told;
+                self.settings.bad_app_version = settings.bad_app_version;
+            }
+            Update::Note(note) => self.hear(note, window, cx),
+        }
+        // The active tab gets the number or loses it.
+        if numbered && before != (self.at_work() > 0) {
+            self.glide_outline(cx);
+        }
+    }
+
+    fn hear(&mut self, note: Note, _: &mut Window, cx: &mut Context<Self>) {
+        match note {
+            Note::UsedFirefox(_) => {
+                let settings = Action::new("Settings", |this, window, cx| {
+                    this.show_tab(Tab::Settings, true, window, cx);
+                });
+                self.show_toast("Used your Firefox sign-in", Some(settings), cx);
+            }
+            Note::QueueRecovered => self.show_toast(
+                "The list was damaged. The last good copy is shown.",
+                None,
+                cx,
+            ),
+            // Nothing in the window answers these yet.
+            Note::AlreadyThere(_) | Note::NotALink | Note::AllDone(_) => {}
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        self.backend.send(command);
+    }
+
+    /// Sets something and tells the engine, which writes it down.
+    pub fn change_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let before = self.settings.clone();
+        change(&mut self.settings);
+        if self.settings != before {
+            self.send(Command::Set(self.settings.clone()));
+            cx.notify();
+        }
+    }
+
+    /// The rows of Downloads from top to bottom. A playlist is one.
+    pub fn rows(&self) -> impl Iterator<Item = &Job> {
+        let jobs = self.order.iter().filter_map(|id| self.jobs.get(id));
+        jobs.filter(|job| job.group.is_none())
+    }
+
+    /// How many rows are at work or in line for it: the number in the tab.
+    /// Those that wait for the user, or are saved, do not count.
+    fn at_work(&self) -> usize {
+        let works = |job: &&Job| match job.state {
+            State::Waiting
+            | State::Starting
+            | State::Running
+            | State::Pausing
+            | State::Live
+            | State::Finishing(_)
+            | State::Offline { .. } => true,
+            State::Reading | State::Ready | State::Paused | State::Saved(_) | State::Failed(_) => {
+                false
+            }
+        };
+        self.rows().filter(works).count()
+    }
+
+    // ---- Look and place ----
+
+    /// Applies the theme and the zoom.
+    fn restyle(&mut self, cx: &mut Context<Self>) {
+        let zoom = self.settings.zoom;
+        set_ui_scale(zoom);
+        // Not the colours on the way from one theme to another.
+        let palette = theme_named(self.settings.theme.as_deref());
+        look(&palette, zoom as f32 / 100., cx);
+        cx.notify();
+    }
+
+    pub fn set_theme(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.change_settings(|settings| settings.theme = Some(name.into()), cx);
+        self.show_theme(cx);
+    }
+
+    /// Goes to the colours of the theme in the settings.
+    fn show_theme(&mut self, cx: &mut Context<Self>) {
+        let theme = theme_named(self.settings.theme.as_deref());
+        if theme != self.palette {
+            let old = std::mem::replace(&mut self.palette, theme);
+            self.old_palette = Some((old, cx.background_executor().now()));
+        }
+        self.restyle(cx);
+    }
+
+    /// Goes from the old colours to those of the theme.
+    fn blend_colours(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((old, since)) = self.old_palette {
+            let t = motion(since, window, cx);
+            let theme = theme_named(self.settings.theme.as_deref());
+            self.palette = theme.coming_from(&old, t);
+            if t == 1. {
+                self.old_palette = None;
+            }
+        }
+    }
+
+    pub fn layout(&self) -> Layout {
+        Layout::for_width(self.width)
+    }
+
+    /// Follows the width of the window and the zoom.
+    fn fit(&mut self, window: &Window) {
+        let zoom = self.settings.zoom as f32 / 100.;
+        self.width = window.viewport_size().width.as_f32() / zoom;
+    }
+
+    fn resized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fit(window);
+        self.store_place(window, cx);
+        cx.notify();
+    }
+
+    /// Remembers the place of the window once it rests.
+    fn store_place(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let place = SavedWindow::of(window, cx).to_text();
+        self.place_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.change_settings(|settings| settings.window_place = Some(place), cx);
+            });
+        }));
+    }
+
+    /// Something was closed that had the keyboard from `back`. What lies on top
+    /// now gets it.
+    fn give_back(&self, back: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = back.unwrap_or_else(|| self.focus_handle(cx));
+        focus.focus(window, cx);
+    }
+
+    // ---- The sheet ----
+
+    fn sheet(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let t = self
+            .shown_since
+            .map_or(1., |since| motion(since, window, cx));
+        let content = match self.settings.tab {
+            Tab::Downloads => self.downloads(window, cx),
+            Tab::History => self.history(window, cx),
+            Tab::Settings => self.settings_sheet(window, cx),
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .mx(px(8.))
+            .mb(px(8.))
+            .overflow_hidden()
+            .text_color(rgb(self.palette.ink))
+            .child(spot(&self.sheet_at))
+            .child(content.size_full().flex().flex_col().opacity(t))
+    }
+}
+
+/// The theme with this name, or the first one.
+pub fn theme_named(name: Option<&str>) -> Palette {
+    let known = themes().iter().find(|theme| Some(theme.name) == name);
+    *known.unwrap_or(&themes()[0])
+}
+
+impl Focusable for Shell {
+    /// What lies on top has the keyboard.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(open) = self.question.as_ref() {
+            return open.focus.clone();
+        }
+        if let Some(open) = self.menu.as_ref() {
+            return open.focus.clone();
+        }
+        match self.settings.tab {
+            Tab::Downloads => self.link.focus_handle(cx),
+            Tab::History => self.search.focus_handle(cx),
+            Tab::Settings => self.focus.clone(),
+        }
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        frame_drawn();
+        self.menu.sweep(cx);
+        self.question.sweep(cx);
+        self.blend_colours(window, cx);
+        self.tab_at.set(None);
+        let toast = self.toast(window, cx);
+        div()
+            .id("shell")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(rgb(self.palette.shell))
+            .text_color(rgb(self.palette.shell_ink))
+            .text_size(px(14.))
+            .line_height(px(20.))
+            .font_family(FONT)
+            .key_context(keys::CONTEXT)
+            .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                if std::mem::take(&mut this.ringed) {
+                    cx.notify();
+                }
+            }))
+            .child(self.wheel(cx))
+            .when(self.question.is_none(), |d| self.keys(d, cx))
+            .child(self.ground())
+            .child(self.top_row(window, cx))
+            .child(self.sheet(window, cx))
+            .children(self.menu(window, cx))
+            .children(self.question(window, cx))
+            .children(self.zoom_note(window, cx))
+            // On top, as it can answer a button of a question.
+            .children(toast)
+    }
+}
