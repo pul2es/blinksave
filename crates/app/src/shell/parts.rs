@@ -498,7 +498,8 @@ impl Render for WholeTip {
     }
 }
 
-fn long_card(text: SharedString, p: &Palette, window: &Window) -> Div {
+/// A text of several lines that floats over the page.
+pub fn long_card(text: SharedString, p: &Palette, window: &Window) -> Div {
     floating(p)
         .max_w(px(360.).min(window.viewport_size().width - gpui::px(16.)))
         .px(px(12.))
@@ -529,7 +530,7 @@ pub fn floating(p: &Palette) -> Div {
         .occlude()
 }
 
-/// The heading of a dialog or of a part of the settings.
+/// The heading of a dialog.
 pub fn heading(text: impl Into<SharedString>) -> Div {
     div()
         .min_w_0()
