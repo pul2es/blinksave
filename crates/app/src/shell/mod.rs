@@ -259,8 +259,8 @@ impl Shell {
                 self.downloads.first_start.hear(&tools, now);
                 self.tools = tools;
             }
-            // Nothing in the window shows it yet.
-            Update::App(_) => {}
+            // The history and the settings answer these.
+            Update::App(_) | Update::SettingsRead(_) | Update::FileDeleted { .. } => {}
             Update::Firefox(status) => self.firefox = Some(status),
             // The window has set all the rest itself, and may know better by now.
             Update::Settings(settings) => {
@@ -286,6 +286,11 @@ impl Shell {
             }
             Note::QueueRecovered => self.show_toast(
                 "The list was damaged. The last good copy is shown.",
+                None,
+                cx,
+            ),
+            Note::NotWritten => self.show_toast(
+                "Couldn't save the list: the disk is full or the file is in use",
                 None,
                 cx,
             ),
