@@ -1,0 +1,73 @@
+//! Running yt-dlp: what it is told, and what its answers mean.
+
+mod args;
+mod media;
+mod output;
+mod problem;
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub use args::{DownloadSpec, download_args, is_web_address, probe_args};
+pub use media::{Entry, Media};
+pub use output::{Event, Progress, read_line};
+pub use problem::{Problem, classify, scrub};
+
+/// The programs of one job. They stay the same from its start to its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolSet {
+    pub ytdlp: PathBuf,
+    pub ffmpeg_dir: PathBuf,
+    pub deno: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    Video,
+    Audio,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Container {
+    #[default]
+    Mp4,
+    Mkv,
+    Webm,
+    M4a,
+    Mp3,
+    Opus,
+    /// Whatever the site has, not converted.
+    Original,
+}
+
+/// What the user wants from a link.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Choice {
+    pub kind: Kind,
+    /// The short side of the picture, so 1080 for both 1920x1080 and 1080x1920. None: the best.
+    pub height: Option<u32>,
+    pub container: Container,
+    pub subs: Vec<SubChoice>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubChoice {
+    pub lang: String,
+    /// Made by a machine, not by a person.
+    pub auto: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignIn {
+    #[default]
+    None,
+    Firefox {
+        /// The name of the profile folder, such as "abcd1234.default-release". Never a path and
+        /// never the display name. None: the profile used last.
+        profile: Option<String>,
+    },
+}

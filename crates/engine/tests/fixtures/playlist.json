@@ -1,0 +1,15 @@
+{
+  "_type": "playlist",
+  "id": "PLmade-up",
+  "title": "Two cats",
+  "webpage_url": "https://www.youtube.com/playlist?list=PLmade-up",
+  "original_url": "https://www.youtube.com/playlist?list=PLmade-up",
+  "webpage_url_domain": "youtube.com",
+  "cookies": "SID=SECRET-COOKIE",
+  "entries": [
+    {"_type": "url", "id": "one", "title": "First 😺", "url": "https://www.youtube.com/watch?v=one", "duration": 12, "cookies": "SID=SECRET-COOKIE",
+     "thumbnails": [{"url": "https://i.example.com/small.jpg"}, {"url": "https://i.example.com/large.jpg?signature=SECRET-PICTURE"}]},
+    null,
+    {"_type": "url", "id": "two", "title": null, "url": "https://www.youtube.com/watch?v=two", "duration": null}
+  ]
+}

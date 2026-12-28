@@ -11,6 +11,21 @@ publish.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+regex = "1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+# A program for the tests to start and stop. It is not part of the app and is never packed with it.
+[[bin]]
+name = "engine-test-child"
+path = "tests/helper/child.rs"
+test = false
+doc = false
 
 [lints]
 workspace = true

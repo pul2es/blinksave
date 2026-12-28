@@ -1,0 +1,16 @@
+NeedsSignIn|ERROR: [youtube] abc123def45: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies
+CookiesStale|WARNING: [youtube] The provided YouTube account cookies are no longer valid. They have likely been rotated in the browser as a security measure. For tips on how to effectively export YouTube cookies, refer to  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies .
+FirefoxMissing|ERROR: could not find firefox cookies database in 'C:\\Users\\someone\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles', 'C:\\Users\\someone\\AppData\\Local\\Packages\\Mozilla.Firefox_n80bbvh6b1yt2\\LocalCache\\Roaming\\Mozilla\\Firefox\\Profiles'
+FirefoxBlocked|ERROR: [Errno 13] Permission denied: 'C:\\Users\\someone\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\abcd1234.default-release\\cookies.sqlite'
+AgeCheck|WARNING: [youtube] abc123def45: This video is age-restricted and YouTube is requiring account age-verification; some (or all) formats may be missing
+Private|ERROR: [youtube] abc123def45: Private video. Sign in if you've been granted access to this video. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies
+Gone|ERROR: [youtube] abc123def45: Video unavailable. This video has been removed by the uploader
+Region|ERROR: [youtube] abc123def45: Video unavailable. The uploader has not made this video available in your country
+Unsupported|ERROR: Unsupported URL: https://example.com/page
+Drm|ERROR: [example] 42: This video is DRM protected
+RateLimited|ERROR: [youtube] abc123def45: Video unavailable. This content isn't available, try again later. The current session has been rate-limited by YouTube for up to an hour. It is recommended to use `-t sleep` to add a delay between video requests to avoid exceeding the rate limit. For more information, refer to  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#this-content-isnt-available-try-again-later
+Network|ERROR: [generic] Unable to download webpage: [Errno 11001] getaddrinfo failed (caused by TransportError('[Errno 11001] getaddrinfo failed'))
+DiskFull|ERROR: unable to write data: [Errno 28] No space left on device
+NoAccess|ERROR: unable to open for writing: [Errno 13] Permission denied: 'D:\\Videos\\media.22.mp4.part'
+SiteChanged|ERROR: [example] 42: Unable to extract player data; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U
+Stuck|ERROR: Did not get any data blocks

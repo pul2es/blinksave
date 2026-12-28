@@ -1,0 +1,226 @@
+use std::ffi::OsString;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use blinksave_engine::process::{Child, Line};
+use blinksave_engine::ytdlp::{Event, Media, Problem, Progress, SubChoice, classify, read_line};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn helper(what: &str) -> (Child, mpsc::Receiver<String>) {
+    let (send, lines) = mpsc::channel();
+    let exe = Path::new(env!("CARGO_BIN_EXE_engine-test-child"));
+    let child = Child::start(exe, &[OsString::from(what)], move |line| {
+        if let Line::Out(text) = line {
+            let _ = send.send(text);
+        }
+    });
+    (child.expect("the helper starts"), lines)
+}
+
+/// Holds the process by a handle, so that its number cannot pass to another one.
+struct Watched(OwnedHandle);
+
+impl Watched {
+    fn open(id: &str) -> Watched {
+        let id = id.parse().expect("a process id");
+        // SAFETY: the new handle has no other owner.
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, id).expect("it runs");
+            Watched(OwnedHandle::from_raw_handle(handle.0))
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        // SAFETY: the handle is open.
+        let state = unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 0) };
+        assert!(state == WAIT_OBJECT_0 || state == WAIT_TIMEOUT);
+        state == WAIT_TIMEOUT
+    }
+}
+
+#[test]
+fn stop_ends_the_program_and_its_own_child() {
+    let (child, lines) = helper("parent");
+    let next = || Watched::open(&lines.recv_timeout(LONG).expect("a process id"));
+    let (parent, grandchild) = (next(), next());
+    assert!(parent.is_alive() && grandchild.is_alive());
+    assert_eq!(child.wait(Duration::from_millis(20)), None);
+
+    child.stop();
+    assert!(!parent.is_alive());
+    assert!(!grandchild.is_alive());
+}
+
+#[test]
+fn wait_returns_after_the_last_line() {
+    // The second one leaves a child behind that would hold the pipes for a minute.
+    for what in ["lines", "orphan"] {
+        let started = Instant::now();
+        let (child, lines) = helper(what);
+        assert_eq!(child.wait(LONG), Some(7));
+        let lines: Vec<String> = lines.try_iter().collect();
+        assert_eq!(lines.len(), 10_000, "{what}");
+        assert_eq!(lines[9_999], "line 9999");
+        assert!(started.elapsed() < LONG);
+    }
+}
+
+#[test]
+fn markers_are_read_on_both_pipes() {
+    let both = |text: &str| {
+        let event = read_line(&Line::Out(text.into()));
+        assert_eq!(event, read_line(&Line::Err(text.into())), "{text}");
+        event
+    };
+    let progress = |done, total, speed, finished| {
+        Some(Event::Progress(Progress {
+            part: "media.137+140.f137.mp4".into(),
+            done,
+            total,
+            speed,
+            finished,
+        }))
+    };
+
+    assert_eq!(
+        both(
+            r#"2: @@DL {"status": "downloading", "downloaded_bytes": 1024, "total_bytes": null, "speed": null, "filename": "C:\\jobs\\7\\media.137+140.f137.mp4"}"#
+        ),
+        progress(1024, None, None, false)
+    );
+    assert_eq!(
+        both(
+            r#"@@DL {"status": "downloading", "downloaded_bytes": 10, "total_bytes_estimate": 99.7, "speed": 5.5, "filename": "media.137+140.f137.mp4"}"#
+        ),
+        progress(10, Some(99), Some(5.5), false)
+    );
+    assert_eq!(
+        both(
+            r#"@@DL {"status": "downloading", "downloaded_bytes": 10, "fragment_index": 1, "fragment_count": 4, "filename": "media.137+140.f137.mp4"}"#
+        ),
+        progress(10, Some(40), None, false)
+    );
+    assert_eq!(
+        both(
+            r#"@@DL {"status": "finished", "total_bytes": 50, "filename": "media.137+140.f137.mp4"}"#
+        ),
+        progress(50, Some(50), None, true)
+    );
+    assert_eq!(
+        both(r#"[Merger] @@PP {"status": "started", "postprocessor": "Merger"}"#),
+        Some(Event::Post {
+            name: "Merger".into(),
+            started: true
+        })
+    );
+    assert_eq!(
+        both(
+            r#"@@META [{"id": "abc", "title": "Cat \ud83d\ude3a @@DONE x", "format_id": "137+140"},[{"format_id": "137", "filesize": 20000}, {"format_id": "140"}]]"#
+        ),
+        Some(Event::Formats {
+            id: "abc".into(),
+            title: "Cat 😺 @@DONE x".into(),
+            format_id: "137+140".into(),
+            parts: vec![Some(20000), None],
+        })
+    );
+    assert_eq!(
+        both(
+            r#"@@META [{"id": "abc", "title": "Cat", "format_id": "18", "filesize_approx": 7.9},[]]"#
+        ),
+        Some(Event::Formats {
+            id: "abc".into(),
+            title: "Cat".into(),
+            format_id: "18".into(),
+            parts: vec![Some(7)],
+        })
+    );
+    assert_eq!(
+        both(r#"x @@DONE "C:\\jobs\\7\\media.18.mp4""#),
+        Some(Event::Done(PathBuf::from(r"C:\jobs\7\media.18.mp4")))
+    );
+
+    for broken in [
+        r#"@@DL {"status": "downloading", "downloaded_by"#,
+        "@@DL",
+        "@@META NA",
+        "@@DONE C:\\media.mp4",
+        "[download] 12%",
+    ] {
+        assert_eq!(both(broken), None, "{broken}");
+    }
+}
+
+#[test]
+fn every_problem_is_recognised() {
+    let mut names = Vec::new();
+    for line in include_str!("fixtures/problems.txt").lines() {
+        let (name, message) = line.split_once('|').expect("name|message");
+        let found = classify(&["[debug] something before".into(), message.into()]);
+        assert_eq!(format!("{found:?}"), name, "{message}");
+        names.push(name);
+    }
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 16, "one line for each problem but Other");
+
+    let other = classify(&[
+        r"ERROR: Postprocessing: cannot join 'C:\\Users\\Some One\\Videos\\a.mp4' (C:/Users/someone/b) from https://me:pass@localhost/v/a.mp4?sig=SECRET, /v?sig=SECRET".into(),
+        "WARNING: a later line".into(),
+    ]);
+    assert_eq!(
+        other,
+        Problem::Other(
+            r"Postprocessing: cannot join '%USERPROFILE%\\Videos\\a.mp4' (%USERPROFILE%/b) from localhost /v"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn media_keeps_no_cookies() {
+    let read = |json: &str| Media::read(json.into()).expect("a readable answer");
+    let video = read(include_str!("fixtures/media.json"));
+    let playlist = read(include_str!("fixtures/playlist.json"));
+
+    for media in [&video, &playlist] {
+        let debug = format!("{media:?}");
+        let stored = serde_json::to_string(media).expect("it can be stored");
+        assert!(!debug.contains("SECRET-COOKIE") && !debug.contains("SECRET-ADDRESS"));
+        assert!(!stored.contains("SECRET") && !stored.contains("thumbnail"));
+        // What was stored can be read again; only the pictures are gone.
+        let mut expected = media.clone();
+        expected.thumbnail = None;
+        expected.entries.iter_mut().for_each(|e| e.thumbnail = None);
+        assert_eq!(serde_json::from_str::<Media>(&stored).unwrap(), expected);
+    }
+
+    assert_eq!(video.title, "Кошка 😺 \"plays\"");
+    assert_eq!(video.site, "youtube.com");
+    assert_eq!(video.seconds, Some(62));
+    assert!(video.thumbnail.is_some());
+    assert!(video.in_playlist);
+    assert_eq!(
+        video.heights,
+        [(1080, Some(21000)), (360, Some(5000)), (240, None)]
+    );
+    let sub = |lang: &str, auto| SubChoice {
+        lang: lang.into(),
+        auto,
+    };
+    assert_eq!(video.subs, [sub("uz", false), sub("en", true)]);
+
+    assert!(!playlist.in_playlist);
+    let titles: Vec<&str> = playlist.entries.iter().map(|e| e.title.as_str()).collect();
+    assert_eq!(titles, ["First 😺", "two"]);
+    assert_eq!(
+        playlist.entries[0].page,
+        "https://www.youtube.com/watch?v=one"
+    );
+    assert!(playlist.entries[0].thumbnail.is_some());
+}

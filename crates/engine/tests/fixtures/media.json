@@ -1,0 +1,24 @@
+{
+  "id": "abc123def45",
+  "title": "Кошка 😺 \"plays\"",
+  "webpage_url": "https://www.youtube.com/watch?v=abc123def45",
+  "original_url": "https://www.youtube.com/watch?v=abc123def45&list=PLmade-up",
+  "webpage_url_domain": "youtube.com",
+  "duration": 61.6,
+  "is_live": false,
+  "thumbnail": "https://i.example.com/picture.jpg?signature=SECRET-PICTURE",
+  "cookies": "LOGIN_INFO=SECRET-COOKIE; Domain=.youtube.com",
+  "http_headers": {"Cookie": "SID=SECRET-COOKIE"},
+  "subtitles": {"uz": [{"ext": "vtt"}], "live_chat": [{"ext": "json"}]},
+  "automatic_captions": {"en": [{"ext": "vtt"}]},
+  "formats": [
+    {"format_id": "sb0", "vcodec": "none", "acodec": "none", "width": 48, "height": 27},
+    {"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 1000},
+    {"format_id": "251", "vcodec": "none", "acodec": "opus", "filesize": 1500},
+    {"format_id": "18", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "width": 360, "height": 640, "filesize": null, "filesize_approx": 5000.5},
+    {"format_id": "137", "vcodec": "avc1.640028", "acodec": "none", "width": 1080, "height": 1920, "filesize": 20000, "cookies": "SID=SECRET-COOKIE", "url": "https://r1.example.com/videoplayback?sig=SECRET-ADDRESS"},
+    {"format_id": "248", "vcodec": "vp9", "acodec": "none", "width": 1080, "height": 1920, "filesize": 15000},
+    {"format_id": "drm", "vcodec": "avc1", "acodec": "none", "width": 2160, "height": 3840, "has_drm": true},
+    {"format_id": "http", "vcodec": null, "acodec": null, "height": 240, "has_drm": "maybe"}
+  ]
+}
