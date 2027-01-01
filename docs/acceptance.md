@@ -171,7 +171,7 @@ time. From the start of the app, to about 0.3 s:
 Not tried: a quick start with the Firefox sign-in, for which nothing was changed, other lines and
 countries, and a long time without a connection.
 
-## Next version: posts with pictures
+## 0.3.0: posts with pictures
 
 The debug build on the same computer with public posts, as a guest but for one:
 
@@ -188,8 +188,8 @@ The debug build on the same computer with public posts, as a guest but for one:
   on the disk.
 - A post was deleted in the history and brought back with `Undo`, with all of its files.
 - New links come at the top of the list, and what was added first is still downloaded first.
-- A link that was copied before is shown in the field, and a right click there adds it. This was tried
-  with a clipboard of the trial, in four windows.
+- A link that was copied before is shown in the field, and a right click there adds it. It was tried in
+  the installed app too, with the clipboard of Windows.
 
-Not tried: the copied link with the clipboard of Windows itself, dragging a single picture into
-another program by hand, and many Instagram posts one after the other.
+Not tried: dragging a single picture into another program by hand, and many Instagram posts one after the
+other.
