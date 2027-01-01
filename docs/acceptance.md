@@ -1,6 +1,6 @@
 # What was tried
 
-The first parts are about 0.1.0; [the last one](#020-files-for-editing) is about what 0.2.0 adds.
+The first parts are about 0.1.0; [the later ones](#020-files-for-editing) are about what 0.2.0 and 0.2.1 add.
 
 On one computer: Windows 11 Pro 26200, 64-bit, an NVIDIA graphics card, a fast line. All media are
 open films of the Blender Foundation, and no sign-in was used. The app had its own data folder
@@ -145,3 +145,28 @@ Limits:
 One person has also used it by hand with DaVinci Resolve and was content. That was not measured.
 
 Not tried: After Effects, drags into Explorer, encoders of Intel and AMD, a real HDR film, a disk that is full.
+
+## 0.2.1: YouTube starts sooner
+
+The release build on the same computer and line, 0.2.0 and 0.2.1 side by side, guest, one film at a
+time. From the start of the app, to about 0.3 s:
+
+| Video | Download begins, 0.2.0 | 0.2.1 |
+|---|---|---|
+| Three usual ones | 7.1 to 7.4 s | 2.5 to 2.8 s |
+| With an age limit | 7.3 s | 6.2 s |
+
+- Title and picture were there after half a second.
+- A video is read once, not twice. What YouTube has told is kept in memory for the download, never
+  on the disk, and only if no account was used. If YouTube does not stand by it any more, the video
+  is read again.
+- The quick way asks YouTube as a device that needs no player script. When YouTube warns that
+  something is missing, as with an age limit or videos for children, the usual way is taken, which
+  is not quicker than before.
+- In the trials before, YouTube refused 2 of about 12 quick downloads, for no reason that was found.
+  The app then goes the usual way by itself.
+- Also tried: a playlist, a short, a video for children, a deleted one, and that a live stream is
+  seen as one.
+
+Not tried: a quick start with the Firefox sign-in, for which nothing was changed, other lines and
+countries, and a long time without a connection.

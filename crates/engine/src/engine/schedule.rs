@@ -177,7 +177,9 @@ impl Core {
     /// The title and the picture of a video of YouTube, which are there long before the rest. If
     /// they do not come, nothing is lost.
     fn fetch_preview(&self, id: JobId) {
-        let Some(job) = self.queue.get(id).filter(|job| job.early_title.is_none()) else {
+        let is_whole = self.attempts.get(&id).is_some_and(|a| a.whole);
+        let fits = |job: &&Job| job.early_title.is_none() && !is_whole;
+        let Some(job) = self.queue.get(id).filter(fits) else {
             return;
         };
         let Some(video) = quick::video_id(&job.url) else {

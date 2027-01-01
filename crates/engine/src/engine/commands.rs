@@ -152,6 +152,8 @@ impl Core {
         self.attempts.entry(id).or_default().whole = true;
         self.change(id, |job| {
             job.media = None;
+            // That of one video is not that of the playlist.
+            job.early_title = None;
             job.state = State::Reading;
         });
     }

@@ -24,7 +24,8 @@ const NO_ANSWER: Duration = Duration::from_secs(2 * 60);
 impl Core {
     pub(super) fn news(&mut self, id: JobId, news: News) {
         let has_come = match &news {
-            News::Formats { .. } | News::Live | News::Ended(End::Read(_)) => true,
+            News::Formats { is_new, .. } => *is_new,
+            News::Live | News::Ended(End::Read(_)) => true,
             News::Ended(End::Unreachable(barrier)) => {
                 matches!(barrier, Barrier::Server | Barrier::Certificate)
             }
@@ -36,7 +37,9 @@ impl Core {
             self.got_through = Some(Instant::now());
         }
         match news {
-            News::Formats { title, format_id } => {
+            News::Formats {
+                title, format_id, ..
+            } => {
                 if let Some(sign_in) = self.runs.get(&id).map(|run| run.sign_in.clone()) {
                     self.sign_in_worked(id, &sign_in);
                 }
@@ -127,8 +130,13 @@ impl Core {
         if work_dir::drop_temp(&self.work_dir(id)).is_err() {
             self.temps.insert(id);
         }
-        if !matches!(end, End::Stopped | End::Read(_)) {
-            // Saved, or it may be to blame.
+        let is_over = match end {
+            End::Saved(_) | End::Failed(_) | End::Refused(..) => true,
+            // The second time it may be a server that only this reading names.
+            End::Unreachable(_) => self.attempts.get(&id).is_some_and(|a| a.offline > 0),
+            End::Stopped | End::Read(_) | End::Cut => false,
+        };
+        if is_over {
             self.readings.remove(&id);
         }
         match end {

@@ -139,6 +139,8 @@ pub(crate) enum News {
     Formats {
         title: String,
         format_id: String,
+        /// It was asked just now. Else this comes from what was read before.
+        is_new: bool,
     },
     Progress {
         done: u64,
@@ -501,17 +503,29 @@ impl Run<'_> {
             spec.is_read = reading.is_some();
             let mut exit = self.fetch(&spec, reading.as_ref(), &mut heard)?;
             let is_vain = match exit {
-                Exit::Code(code) => code != 0 && heard.step.is_none(),
-                Exit::Silent | Exit::Live | Exit::Bad => true,
-                Exit::Stopped | Exit::Skipped | Exit::DiskFull => false,
+                Exit::Code(0) | Exit::Stopped | Exit::Skipped | Exit::DiskFull => false,
+                // Without a connection, or without the subtitles, it is as good as before.
+                Exit::Code(_) => {
+                    heard.step.is_none()
+                        && !are_subs_refused(&spec, &heard.errors)
+                        && !matches!(
+                            verdict(&heard.errors),
+                            Ok(End::Unreachable(
+                                Barrier::Line | Barrier::Host | Barrier::Short
+                            ))
+                        )
+                }
+                Exit::Silent => heard.step.is_none(),
+                Exit::Live | Exit::Bad => true,
             };
             if is_vain && reading.take().is_some() {
                 // The site may not stand by it any more. What it says now decides.
                 (self.tell)(News::Reading(None));
+                if work_dir::bytes(&dir) > 0 {
+                    // It may have more to offer now, but what is here is of this format.
+                    spec.format_id = heard.format_id.take().or(spec.format_id);
+                }
                 if matches!(exit, Exit::Code(_) | Exit::Silent) {
-                    if work_dir::bytes(&dir) > 0 {
-                        spec.format_id = heard.format_id.take().or(spec.format_id);
-                    }
                     continue;
                 }
             }
@@ -631,11 +645,7 @@ impl Run<'_> {
                     return self.save(&dir, finished, &subs, &target);
                 }
                 Exit::Code(_) => {
-                    let refused = |line: &String| {
-                        line.starts_with("ERROR:")
-                            && line.contains("Unable to download video subtitles")
-                    };
-                    if !spec.choice.subs.is_empty() && heard.errors.iter().any(refused) {
+                    if are_subs_refused(&spec, &heard.errors) {
                         spec.choice.subs.clear();
                         continue;
                     }
@@ -798,7 +808,11 @@ impl Run<'_> {
                 }
                 heard.formats = true;
                 heard.format_id = Some(format_id.clone());
-                (self.tell)(News::Formats { title, format_id });
+                (self.tell)(News::Formats {
+                    title,
+                    format_id,
+                    is_new: !spec.is_read,
+                });
             }
             // Before the formats these are subtitles, which are too small to count.
             Some(Event::Progress(progress)) if heard.formats && heard.step.is_none() => {
@@ -1214,6 +1228,14 @@ impl Drop for Temp<'_> {
             thread::sleep(TICK);
         }
     }
+}
+
+/// The site gives the video, but not the subtitles that were asked for.
+fn are_subs_refused(spec: &DownloadSpec, errors: &[String]) -> bool {
+    let refused = |line: &String| {
+        line.starts_with("ERROR:") && line.contains("Unable to download video subtitles")
+    };
+    !spec.choice.subs.is_empty() && errors.iter().any(refused)
 }
 
 /// What the error pipe says about a run that has failed.

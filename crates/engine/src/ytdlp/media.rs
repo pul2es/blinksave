@@ -58,7 +58,7 @@ pub struct Entry {
 
 impl Media {
     /// Reads the line that `-J` prints. It takes the text and drops it, because it holds cookies
-    /// and signed addresses. The reason for a None is not told for the same cause.
+    /// and signed addresses. Only `quick::Reading` keeps one, in memory. The reason for a None is not told for the same cause.
     pub fn read(json: String) -> Option<Media> {
         Media::open(json).ok()
     }

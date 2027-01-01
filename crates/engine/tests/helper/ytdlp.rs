@@ -440,7 +440,7 @@ impl Run {
                 self.write("media.91.mp4.part", "recorded");
                 self.hang();
             }
-            "subs" if self.has("--write-subs") => {
+            "subs" | "quicksubs_1" if self.has("--write-subs") => {
                 self.fail("Unable to download video subtitles for 'en': HTTP Error 429")
             }
             _ => self.two_parts(),

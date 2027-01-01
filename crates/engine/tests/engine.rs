@@ -764,6 +764,14 @@ fn refused_subtitles_do_not_cost_the_video() {
     assert!(trial.until_saved(job).without_subs);
     // Read, tried with them, done without them.
     assert_eq!(trial.runs("start", link).len(), 3);
+
+    // What was read is still good for the video.
+    let link = "https://www.youtube.com/watch?v=quicksubs_1";
+    let job = trial.add(link);
+    assert!(trial.until_saved(job).without_subs);
+    let runs = trial.runs("start", link);
+    assert_eq!(runs.len(), 3);
+    assert!(has_arg(&runs[2], "--load-info-json"));
 }
 
 #[test]
