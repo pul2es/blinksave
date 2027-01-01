@@ -3,6 +3,7 @@
 A light Windows app that saves video and sound from links. The interface is written in Rust with [GPUI](https://www.gpui.rs); there is no browser inside.
 
 - Paste a link, choose the quality, download. Playlists, subtitles and several downloads at once.
+- Copy a link and come to the window: the field shows it, and a right click there adds it. The clipboard is only looked at for links; nothing of it is kept or sent.
 - Posts with pictures from Instagram, X, Facebook, Bluesky, VK and ArtStation: choose which of the pictures and videos to save.
 - MP4, MKV or WebM for video; M4A, MP3, Opus or WAV for sound.
 - **Drag a saved file** from its card into another program, like a file from a folder.

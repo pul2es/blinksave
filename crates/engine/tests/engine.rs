@@ -742,8 +742,8 @@ fn a_shutdown_ends_everything_and_loses_nothing() {
     assert!(programs.iter().all(has_ended));
 
     let stored = trial.stored_jobs();
-    assert_eq!(stored[0]["state"], "Paused");
-    assert_eq!(stored[1]["state"], json!({"Finishing": "Joining"}));
+    assert_eq!(stored[1]["state"], "Paused");
+    assert_eq!(stored[0]["state"], json!({"Finishing": "Joining"}));
 
     // The next start makes a file of the recording.
     trial.open_again();
@@ -824,6 +824,42 @@ fn half_a_conversion_is_not_taken_for_a_whole_one() {
     assert_eq!(fs::read_to_string(file.path).unwrap(), "song");
     let runs = trial.runs("start", link);
     assert_eq!(runs[2]["files"], json!(["media.251.webm"]));
+}
+
+/// The newest is at the top, and what was added first is downloaded first.
+#[test]
+fn new_links_come_at_the_top() {
+    let settings = json!({"start_at_once": false, "at_once": 1});
+    let mut trial = Trial::new("top", false, settings);
+    let urls = ["a", "b", "c"].map(|name| format!("http://site.test/two/{name}"));
+    let jobs = urls.each_ref().map(|url| trial.add(url));
+    trial.until(|trial| trial.order == [jobs[2], jobs[1], jobs[0]]);
+    trial.until(|trial| jobs.iter().all(|id| *trial.state(*id) == State::Ready));
+    trial.send(Command::Remove(jobs[1]));
+    trial.until(|trial| !trial.jobs.contains_key(&jobs[1]));
+    let late = trial.add("http://site.test/hang/d");
+    trial.send(Command::UndoRemove(jobs[1]));
+    trial.until(|trial| trial.order == [late, jobs[2], jobs[1], jobs[0]]);
+    // This one keeps the others waiting.
+    trial.until_state(late, State::Ready);
+    trial.send(Command::Start(late));
+    trial.until_state(late, State::Running);
+    for job in [jobs[2], jobs[1], jobs[0]] {
+        trial.send(Command::Start(job));
+    }
+    trial.until(|trial| jobs.iter().all(|id| *trial.state(*id) == State::Waiting));
+    trial.send(Command::Pause(late));
+    for job in jobs {
+        trial.until_saved(job);
+    }
+    let log = trial.dir.join("local/tools/yt-dlp/1/runs.jsonl");
+    let log = fs::read_to_string(log).unwrap();
+    let runs = log.lines().map(|line| serde_json::from_str(line).unwrap());
+    let begun: Vec<String> = runs
+        .filter(|run: &Value| run["what"] == "start" && !has_arg(run, "-J"))
+        .map(|run| run["url"].as_str().unwrap().into())
+        .collect();
+    assert_eq!(begun[1..], urls);
 }
 
 #[test]

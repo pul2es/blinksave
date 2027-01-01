@@ -26,6 +26,7 @@ use super::{
     first_start::FirstStart,
     lead::Lead,
     line::{Around, line, prepares_anew, video_line},
+    link_field::Offer,
     look::{Look, TOLD_AFTER},
     parts::{Way, bar_beside},
     places::{Fold, Key, Leaving, Places, Row, Slot, part, stack},
@@ -99,6 +100,7 @@ pub struct Downloads {
     flash: Option<(Key, Instant)>,
 
     pub refused: Option<&'static str>,
+    pub offer: Offer,
     pub filled: Way,
     pub clearable: Way,
     /// Something will look otherwise then, without any news.
@@ -143,6 +145,7 @@ impl Downloads {
             wanted_at: None,
             flash: None,
             refused: None,
+            offer: Offer::default(),
             filled: Way::default(),
             clearable: Way::default(),
             wake: None,
@@ -467,8 +470,9 @@ impl Shell {
         if self.downloads.expected > 0 {
             let new = order.iter().filter(is_row);
             let new: Vec<_> = new.filter(|id| !self.order.contains(id)).collect();
-            if let Some(last) = new.last() {
-                self.downloads.wanted = Some(Key::Job(**last));
+            // The newest is at the top.
+            if let Some(top) = new.first() {
+                self.downloads.wanted = Some(Key::Job(**top));
             }
             self.downloads.expected = self.downloads.expected.saturating_sub(new.len());
         }
@@ -867,6 +871,7 @@ impl Shell {
     pub(super) fn downloads_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         self.prepare(window, cx);
         let clear = self.clear_button(window, cx);
+        self.show_offer(window, cx);
         let field = self.link_field(window, cx);
         let field = self
             .field_box(field, self.downloads.refused, clear)

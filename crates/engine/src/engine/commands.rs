@@ -135,7 +135,7 @@ impl Core {
 
     fn put_on_list(&mut self, job: Job) {
         let id = job.id;
-        self.queue.add([job]);
+        self.queue.add_first(job);
         self.touch(id);
         self.outbox.order();
     }

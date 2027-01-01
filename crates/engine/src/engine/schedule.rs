@@ -101,7 +101,10 @@ impl Core {
             .filter_map(|(id, _)| self.job(*id)?.group)
             .collect();
         let mut next = Vec::new();
-        for job in self.queue.jobs() {
+        // New rows come at the top, and what was added first goes first. The videos of a playlist go
+        // from top to bottom.
+        let rows = self.queue.jobs().chunk_by(|_, next| next.group.is_some());
+        for job in rows.rev().flatten() {
             let attempt = self.attempts.get(&job.id);
             // A stopped run that has not answered yet still uses the work folder.
             let busy = self.runs.contains_key(&job.id) || attempt.is_some_and(|a| a.held);

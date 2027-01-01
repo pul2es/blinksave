@@ -177,6 +177,9 @@ impl Shell {
             this.downloads.look_for_files();
             this.history_page.look_again();
             this.window_activated(window, cx);
+            if window.is_window_active() {
+                this.look_at_clipboard(cx);
+            }
             // The user can come back from a file of a theme.
             if window.is_window_active() && themes::reload() {
                 this.show_theme(cx);
@@ -203,7 +206,7 @@ impl Shell {
             .detach();
             input
         };
-        let (link, search) = (field("Paste a link"), field("Search history"));
+        let (link, search) = (field(link_field::EMPTY), field("Search history"));
         cx.subscribe_in(&link, window, |this, _, event, window, cx| {
             this.link_changed(event, window, cx);
         })

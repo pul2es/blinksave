@@ -3,22 +3,39 @@
 use blinksave_engine::{api::Command, settings::Tab, ytdlp::is_web_address};
 use gpui::{
     AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, Role, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Window, div, rgb, transparent_black,
+    MouseButton, MouseDownEvent, ParentElement as _, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div, rgb, transparent_black,
 };
 use gpui_component::input::{Input, InputEvent};
 
 use super::{
     Shell,
     controls::{button, ring, small_button},
+    parts::text_width,
 };
 use crate::{
     fading::Stage,
+    platform::copied_text,
     zoom::{Layout, px},
 };
 
 const NO_LINK: &str = "That is not a link. It should start with https://";
 const NOTHING: &str = "There is no link to paste";
+/// What the field says at rest.
+pub(super) const EMPTY: &str = "Paste a link";
+/// Who has copied more than this has copied no links.
+const LONGEST: usize = 20_000;
+
+/// The links that were copied in another program. The field shows them in the place of its words,
+/// and a right click adds them.
+#[derive(Default)]
+pub struct Offer {
+    links: Vec<String>,
+    /// What was copied when the clipboard was read last.
+    copied: Option<u32>,
+    /// What the field says now.
+    words: Option<SharedString>,
+}
 
 impl Shell {
     pub(super) fn link_field(
@@ -47,9 +64,88 @@ impl Shell {
             .on_click(cx.listener(|this, _, window, cx| this.add_typed(window, cx)));
         // Elsewhere its room is always kept.
         let shows = !small || stage.live || stage.shown > 0.;
+        let right_click = cx.listener(|this, e: &MouseDownEvent, window, cx| {
+            if e.button == MouseButton::Right && this.take_copied(window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        });
         let add = shows.then(|| stage.picture(add.opacity(stage.shown)));
         self.field("link", "link", text, &self.link, window, cx)
+            // Else the field opens its own menu.
+            .capture_any_mouse_down(right_click)
             .children(add)
+    }
+
+    /// The user comes from another program, and may have copied a link there.
+    pub(super) fn look_at_clipboard(&mut self, cx: &mut Context<Self>) {
+        let copied = match may_look() {
+            true if is_trial() => Some(0),
+            true => copied_text(),
+            false => None,
+        };
+        let offer = &mut self.downloads.offer;
+        if copied.is_some() && copied == offer.copied {
+            return;
+        }
+        let item = copied.and_then(|_| clipboard(cx));
+        // Another program can hold the clipboard just now. Then it is read the next time.
+        offer.copied = copied.filter(|_| item.is_some());
+        offer.links = item.and_then(short_links).unwrap_or_default();
+        cx.notify();
+    }
+
+    /// Adds the copied links, if the field is empty. Says whether it did.
+    fn take_copied(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.link.read(cx).value().is_empty() {
+            return false;
+        }
+        let item = may_look().then(|| clipboard(cx)).flatten();
+        let Some(links) = item.and_then(short_links) else {
+            return false;
+        };
+        self.add(links, cx);
+        self.give_back(None, window, cx);
+        true
+    }
+
+    /// Writes the copied link into the empty field, or its usual words. A link that is here
+    /// already is not offered once more.
+    pub(super) fn show_offer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let here = |link: &String| {
+            self.jobs.values().any(|job| job.url == *link)
+                || self.history.iter().any(|entry| entry.page == *link)
+        };
+        let links = &self.downloads.offer.links;
+        let words: SharedString = match &links[..] {
+            links if links.iter().all(here) => EMPTY.into(),
+            [link] => self.short_link(link, window).into(),
+            links => format!("{} links", links.len()).into(),
+        };
+        let shown = &mut self.downloads.offer.words;
+        if shown.as_ref() != Some(&words) {
+            *shown = Some(words.clone());
+            self.link
+                .update(cx, |link, cx| link.set_placeholder(words, window, cx));
+        }
+    }
+
+    /// As much of it as fits beside the button.
+    fn short_link(&self, link: &str, window: &Window) -> String {
+        let link = link.split_once("://").map_or(link, |(_, rest)| rest);
+        let link = link.strip_prefix("www.").unwrap_or(link);
+        let room = self.column_width() - 53. - if self.stacks() { 0. } else { 76. };
+        let fits = |text: &str| {
+            let text = text.to_owned().into();
+            text_width(&text, 15., FontWeight::NORMAL, window) <= px(room)
+        };
+        if fits(link) {
+            return link.into();
+        }
+        let ends: Vec<usize> = link.char_indices().map(|(at, _)| at).collect();
+        let cut = |count: usize| format!("{}…", &link[..ends[count]]);
+        let most = ends.partition_point(|at| fits(&format!("{}…", &link[..*at])));
+        cut(most.saturating_sub(1))
     }
 
     /// At the right end of the line below the field.
@@ -165,6 +261,9 @@ impl Shell {
 
     fn add(&mut self, links: Vec<String>, cx: &mut Context<Self>) {
         self.downloads.refused = None;
+        if self.downloads.offer.links == links {
+            self.downloads.offer.links.clear();
+        }
         self.downloads.expected += links.len();
         self.send(Command::Add(links));
         cx.notify();
@@ -197,6 +296,23 @@ pub(super) fn trial_clipboard() -> Option<ClipboardItem> {
     std::env::var("BLINKSAVE_CLIPBOARD")
         .ok()
         .map(ClipboardItem::new_string)
+}
+
+/// A trial without a clipboard of its own has none.
+fn may_look() -> bool {
+    is_trial() || std::env::var_os("BLINKSAVE_DATA").is_none()
+}
+
+fn is_trial() -> bool {
+    #[cfg(debug_assertions)]
+    return trial_clipboard().is_some();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
+fn short_links(item: ClipboardItem) -> Option<Vec<String>> {
+    let text = item.text()?;
+    (text.len() <= LONGEST).then(|| links_in(&text)).flatten()
 }
 
 fn clipboard(cx: &Context<Shell>) -> Option<ClipboardItem> {

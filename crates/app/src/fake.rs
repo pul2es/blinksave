@@ -468,6 +468,8 @@ impl World {
         let job = Job::new(id, link, choice, self.settings.folder.clone());
         self.tell(Update::Job(job.clone()));
         self.put(job, false);
+        // As with the engine, new ones come at the top.
+        self.rows.rotate_right(1);
         self.tell_order();
     }
 

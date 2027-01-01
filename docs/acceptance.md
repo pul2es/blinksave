@@ -187,6 +187,9 @@ The debug build on the same computer with public posts, as a guest but for one:
 - Closed before the choice and started again: the post was read once more, and no signed address was
   on the disk.
 - A post was deleted in the history and brought back with `Undo`, with all of its files.
+- New links come at the top of the list, and what was added first is still downloaded first.
+- A link that was copied before is shown in the field, and a right click there adds it. This was tried
+  with a clipboard of the trial, in four windows.
 
-Not tried: dragging a single picture into another program by hand, and many Instagram posts one after
-the other.
+Not tried: the copied link with the clipboard of Windows itself, dragging a single picture into
+another program by hand, and many Instagram posts one after the other.

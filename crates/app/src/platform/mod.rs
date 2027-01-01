@@ -1,5 +1,6 @@
 //! What depends on the operating system.
 
+mod clipboard;
 mod clock;
 mod dlls;
 mod drag_out;
@@ -15,6 +16,7 @@ mod single_instance;
 mod taskbar;
 mod window_fit;
 
+pub use clipboard::copied_text;
 pub use clock::{Day, Local};
 pub use dlls::from_windows_only;
 pub use drag_out::{DragOut, Ended, Home, drag_out, is_drag};

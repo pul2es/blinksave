@@ -412,6 +412,12 @@ impl Queue {
         self.changed();
     }
 
+    /// Adds a row above all others.
+    pub fn add_first(&mut self, job: Job) {
+        self.jobs.insert(0, job);
+        self.changed();
+    }
+
     /// Adds jobs right behind another one.
     pub fn insert_after(&mut self, id: JobId, jobs: impl IntoIterator<Item = Job>) {
         let at = self.jobs.iter().position(|job| job.id == id);
@@ -465,9 +471,12 @@ impl Queue {
     /// stays when its last video goes, so that each video can be put back. Then the next
     /// `clear_saved` takes the header, or `remove` does with its id.
     pub fn remove(&mut self, ids: &[JobId]) -> Vec<(usize, Job)> {
+        let count = self.jobs.len();
+        // Counted from the end, as new jobs come at the top in the meantime.
         let (gone, kept) = std::mem::take(&mut self.jobs)
             .into_iter()
             .enumerate()
+            .map(|(ix, job)| (count - 1 - ix, job))
             .partition::<Vec<_>, _>(|(_, job)| ids.contains(&job.id));
         self.jobs = kept.into_iter().map(|(_, job)| job).collect();
         if !gone.is_empty() {
@@ -501,8 +510,9 @@ impl Queue {
 
     /// A video whose header is gone by now comes back alone.
     pub fn put_back(&mut self, removed: Vec<(usize, Job)>) {
-        for (place, job) in removed {
-            self.jobs.insert(place.min(self.jobs.len()), job);
+        for (place, job) in removed.into_iter().rev() {
+            let at = self.jobs.len().saturating_sub(place);
+            self.jobs.insert(at, job);
         }
         self.settle_groups();
         self.changed();
