@@ -70,6 +70,8 @@ fn entry(title: &str) -> HistoryEntry {
         },
         when: SystemTime::now(),
         thumbnail: None,
+        files: Vec::new(),
+        post: None,
     }
 }
 

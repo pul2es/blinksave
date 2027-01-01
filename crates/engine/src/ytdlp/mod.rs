@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 pub use args::{DownloadSpec, download_args, is_web_address, probe_args};
 pub(crate) use height::usual_height;
 pub use language::language_name;
-pub use media::{Entry, Media};
+pub(crate) use media::seconds;
+pub use media::{Entry, Media, PostFile};
 pub use output::{Event, Progress, read_line};
 pub(crate) use problem::{Barrier, barrier};
 pub use problem::{Problem, classify, scrub};
@@ -24,7 +25,7 @@ pub use problem::{Problem, classify, scrub};
 /// The words of a site have no limit of their own, and a title goes with every update.
 const LONGEST_TEXT: usize = 500;
 
-fn shorten(mut text: String) -> String {
+pub(crate) fn shorten(mut text: String) -> String {
     if let Some((end, _)) = text.char_indices().nth(LONGEST_TEXT) {
         text.truncate(end);
         text.shrink_to_fit();
@@ -38,6 +39,8 @@ pub struct ToolSet {
     pub ytdlp: PathBuf,
     pub ffmpeg_dir: PathBuf,
     pub deno: PathBuf,
+    /// Reads posts with pictures. It may be missing.
+    pub gallery: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

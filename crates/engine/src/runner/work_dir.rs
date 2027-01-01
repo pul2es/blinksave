@@ -15,6 +15,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use super::whole::{Bad, Cuts, inspect};
+use crate::place::is_picture_ending;
 use crate::queue::{SavedFile, Unprepared};
 use crate::store::{HELD, clear_way, while_held, write_atomic};
 use crate::ytdlp::{Choice, Container, Kind};
@@ -113,6 +114,7 @@ impl Finished {
     pub fn is_to_prepare(&self) -> bool {
         (self.for_editing || self.is_sound_for_wav())
             && self.prepared.is_none()
+            && !is_picture_ending(Path::new(&self.file))
             && self.unprepared != Some(Unprepared::Skipped)
     }
 

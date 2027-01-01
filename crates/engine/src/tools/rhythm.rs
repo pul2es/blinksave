@@ -34,7 +34,7 @@ impl Look {
     fn left(&self, tool: Tool, now: SystemTime) -> Duration {
         match tool {
             Tool::YtDlp => left(self.checked, NORMAL, now),
-            Tool::Deno => left(self.checked, DAY, now),
+            Tool::Deno | Tool::GalleryDl => left(self.checked, DAY, now),
             Tool::Ffmpeg => left(self.made, 30 * DAY, now).max(left(self.checked, DAY, now)),
         }
     }
@@ -48,7 +48,7 @@ impl Look {
             // ffmpeg is built anew each day, which is no reason to fetch 100 MB at each click.
             Why::Asked => tool != Tool::Ffmpeg || due(),
             _ if !automatic => false,
-            Why::JobFailed => tool == Tool::YtDlp,
+            Why::JobFailed => matches!(tool, Tool::YtDlp | Tool::GalleryDl),
             Why::Start => tool == Tool::YtDlp || due(),
             Why::Timer => due(),
         }
@@ -230,18 +230,24 @@ mod tests {
             tools.retain(|tool| fresh.is_wanted(*tool, why, automatic, now));
             tools
         };
-        use Tool::{Deno, Ffmpeg, YtDlp};
+        use Tool::{Deno, Ffmpeg, GalleryDl, YtDlp};
 
         let mut failures = Failures::default();
         assert_eq!(failures.next(&looks, true, start), Some(NORMAL));
         assert_eq!(failures.next(&looks, false, start), None);
         assert_eq!(wanted(Why::Start, true, start), [YtDlp]);
         assert_eq!(wanted(Why::Timer, true, start + NORMAL), [YtDlp]);
-        assert_eq!(wanted(Why::Timer, true, start + DAY), [YtDlp, Deno]);
+        assert_eq!(
+            wanted(Why::Timer, true, start + DAY),
+            [YtDlp, Deno, GalleryDl]
+        );
         assert_eq!(wanted(Why::Timer, true, start + 30 * DAY), Tool::ALL);
-        assert_eq!(wanted(Why::JobFailed, true, start + 30 * DAY), [YtDlp]);
+        assert_eq!(
+            wanted(Why::JobFailed, true, start + 30 * DAY),
+            [YtDlp, GalleryDl]
+        );
         assert_eq!(wanted(Why::Timer, false, start + 30 * DAY), []);
-        assert_eq!(wanted(Why::Asked, false, start), [YtDlp, Deno]);
+        assert_eq!(wanted(Why::Asked, false, start), [YtDlp, Deno, GalleryDl]);
         // The clock was set back by a year.
         assert_eq!(wanted(Why::Timer, true, start - 365 * DAY), Tool::ALL);
 

@@ -53,6 +53,49 @@ pub fn is_media_ending(path: &Path) -> bool {
     ending.is_some_and(|ending| MEDIA.iter().any(|media| media.eq_ignore_ascii_case(ending)))
 }
 
+/// Pictures that programs open and that do nothing else. An SVG can hold a script.
+const PICTURES: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic"];
+
+pub(crate) fn is_picture_name(ending: &str) -> bool {
+    PICTURES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(ending))
+}
+
+/// Whether it is a picture by its name.
+pub fn is_picture_ending(path: &Path) -> bool {
+    let ending = path.extension().and_then(|ending| ending.to_str());
+    ending.is_some_and(is_picture_name)
+}
+
+/// What kind of picture begins with these bytes. None: it is no picture.
+pub(crate) fn picture_ending(head: &[u8]) -> Option<&'static str> {
+    let brand = head.get(4..12).unwrap_or_default();
+    match head {
+        [0xff, 0xd8, 0xff, ..] => Some("jpg"),
+        [0x89, b'P', b'N', b'G', ..] => Some("png"),
+        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("webp"),
+        _ if matches!(brand, b"ftypavif" | b"ftypavis") => Some("avif"),
+        _ if matches!(brand, b"ftypheic" | b"ftypheix" | b"ftypmif1") => Some("heic"),
+        _ => None,
+    }
+}
+
 /// The path for a number, counted from 1, and an ending.
 type Name<'a> = &'a dyn Fn(u32, &str) -> PathBuf;
 
@@ -61,7 +104,7 @@ pub(crate) type Before<'a> = &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>;
 
 /// Moves a video and its subtitles (language and file) to `folder`, as "title [id].mp4" and
 /// "title [id].en.srt". All get the same " (2)" if one of the names is taken. Either all are
-/// moved or none. A file that is not media is refused, see `is_media_ending`.
+/// moved or none. A file that is neither media nor a picture is refused, see `is_media_ending`.
 pub fn place(
     file: &Path,
     subs: &[(String, PathBuf)],
@@ -85,7 +128,7 @@ pub(crate) fn place_unless(
     before: Before,
 ) -> io::Result<PathBuf> {
     let mut all = subs.iter().map(|(_, path)| path.as_path()).chain([file]);
-    if !all.all(is_media_ending) {
+    if !all.all(|path| is_media_ending(path) || is_picture_ending(path)) {
         return Err(io::Error::other(NOT_MEDIA));
     }
     fs::create_dir_all(folder)?;

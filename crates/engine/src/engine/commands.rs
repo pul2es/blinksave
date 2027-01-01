@@ -410,7 +410,8 @@ impl Core {
                 let reason = match entry {
                     None => "it is not in the history any more",
                     Some(entry) => {
-                        let task = Task::Recycle(id, entry.file.path.clone());
+                        let task =
+                            Task::Recycle(id, entry.paths().into_iter().map(Into::into).collect());
                         if self.files.send(task).is_ok() {
                             return;
                         }

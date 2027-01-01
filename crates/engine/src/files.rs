@@ -39,8 +39,8 @@ pub type Recycle = Box<dyn Fn(&Path) -> Deleted + Send>;
 pub(crate) enum Task {
     /// The work folder of a job that is over.
     Discard(PathBuf),
-    /// The file of this entry of the history goes to the Recycle Bin.
-    Recycle(u64, PathBuf),
+    /// The files of this entry of the history go to the Recycle Bin.
+    Recycle(u64, Vec<PathBuf>),
 }
 
 /// Starts the thread. It ends when the sender is gone. `tell` is called after each `Recycle`.
@@ -57,12 +57,30 @@ pub(crate) fn start(
                     drop_copies(&folder);
                     let _ = while_held(HELD, || fs::remove_dir_all(&folder));
                 }
-                Task::Recycle(id, file) => tell(id, recycle(&file)),
+                Task::Recycle(id, files) => tell(id, recycle_all(&recycle, &files)),
             }
         }
     };
     thread::Builder::new().name("files".into()).spawn(work)?;
     Ok(send)
+}
+
+/// One that is gone already does not keep the others. It counts as done only if none is left.
+fn recycle_all(recycle: &Recycle, files: &[PathBuf]) -> Deleted {
+    let there: Vec<&PathBuf> = files.iter().filter(|file| file.exists()).collect();
+    let Some((first, others)) = there.split_first() else {
+        return files
+            .first()
+            .map_or_else(|| Deleted::Not(NOT_REACHED.into()), |file| recycle(file));
+    };
+    let mut outcome = recycle(first);
+    for file in others {
+        match (recycle(file), &outcome) {
+            (Deleted::InBin, _) | (_, Deleted::Not(_)) => {}
+            (worse, _) => outcome = worse,
+        }
+    }
+    outcome
 }
 
 /// The true Recycle Bin. Where there is none, as on a network drive, Windows asks the user before

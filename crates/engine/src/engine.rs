@@ -163,6 +163,8 @@ struct Run {
     tools: ToolSet,
     /// `Job::done` when it began.
     done: u64,
+    /// It asks for a whole post, and not only for a file of it.
+    reads_post: bool,
     /// Set when it was told to stop.
     after: Option<After>,
 }
@@ -249,6 +251,8 @@ struct Core {
     look_again: Option<Instant>,
     /// Such a look is under way, and these jobs have failed since it began.
     joined: Option<Vec<JobId>>,
+    /// When a site that watches the account was asked for a post last.
+    post_asked: Option<Instant>,
     /// When something came through the connection last.
     got_through: Option<Instant>,
     /// Saved, but their work folders stay until the queue on the disk says so too. Until then only
@@ -350,6 +354,7 @@ impl Core {
             no_tools: None,
             look_again: None,
             joined: None,
+            post_asked: None,
             got_through: None,
             placed: Vec::new(),
             temps: HashSet::new(),

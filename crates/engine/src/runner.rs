@@ -5,6 +5,7 @@ mod check;
 mod edit;
 mod encoder;
 mod pace;
+mod post;
 mod prepare;
 mod stream;
 mod weigh;
@@ -21,6 +22,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::net::Net;
 use crate::place::{NOT_MEDIA, Naming, is_media_ending, place_unless};
 use crate::process::{Child, Line, Priority};
 use crate::queue::{Refused, SavedFile, Step};
@@ -33,6 +35,8 @@ use crate::ytdlp::{
 };
 use check::{BREAKS_OFF, Facts, Promise, UNPLAYABLE, Verdict, judge};
 use pace::Pace;
+pub(crate) use post::FileSpec;
+use post::{Asked, clearer};
 use weigh::Weigher;
 use whole::{Bad, Cuts, Fault, inspect, inspect_unjoined};
 use work_dir::{Finished, KEPT, Placing};
@@ -79,6 +83,8 @@ pub struct Limits {
     pub waits: Vec<Duration>,
     /// Free bytes below which nothing is downloaded.
     pub least_free: u64,
+    /// Between two questions to a site that watches the account.
+    pub between_posts: Duration,
     /// The state files cannot be written, until the user is told.
     pub unwritten: Duration,
 }
@@ -92,6 +98,7 @@ impl Default for Limits {
             finishing: Duration::from_secs(600),
             waits: [10, 30, 60].map(Duration::from_secs).into(),
             least_free: 100 * 1024 * 1024,
+            between_posts: Duration::from_secs(4),
             unwritten: Duration::from_secs(10),
         }
     }
@@ -102,7 +109,15 @@ pub(crate) enum Work {
         url: String,
         sign_in: SignIn,
         playlist: bool,
+        /// There is an account to try if the site wants one.
+        has_account: bool,
         work_dir: PathBuf,
+    },
+    /// One file of a post with pictures.
+    File {
+        spec: FileSpec,
+        net: Arc<Net>,
+        target: Target,
     },
     Download {
         spec: DownloadSpec,
@@ -157,6 +172,8 @@ pub(crate) enum News {
     Live,
     /// To be kept for the next download of this video. None: what was kept is of no use.
     Reading(Option<Arc<Reading>>),
+    /// The post was read again, and its files have new addresses.
+    Post(Box<Media>),
     /// Always the last one.
     Ended(End),
 }
@@ -239,8 +256,10 @@ pub(crate) fn start(
                 url,
                 sign_in,
                 playlist,
+                has_account,
                 work_dir,
-            } => run.probe(&url, &sign_in, playlist, &work_dir),
+            } => run.probe(&url, &sign_in, playlist, has_account, &work_dir),
+            Work::File { spec, net, target } => run.take_file(spec, &net, &target),
             Work::Download {
                 spec,
                 reading,
@@ -342,6 +361,32 @@ struct Heard {
 
 impl Run<'_> {
     fn probe(
+        &self,
+        url: &str,
+        sign_in: &SignIn,
+        playlist: bool,
+        has_account: bool,
+        dir: &Path,
+    ) -> Result<End, Problem> {
+        if playlist || !crate::post::is_post(url) {
+            return self.probe_video(url, sign_in, playlist, dir);
+        }
+        match self.ask_post(url, sign_in, dir)? {
+            Asked::Post(media) => Ok(End::Read(media)),
+            Asked::NoPictures => self.probe_video(url, sign_in, false, dir),
+            Asked::Ended(end) => Ok(end),
+            // A guest gets less than is there, so the account comes first if there is one.
+            Asked::Failed(Problem::NeedsSignIn) if has_account || *sign_in != SignIn::None => {
+                Err(Problem::NeedsSignIn)
+            }
+            Asked::Failed(told) => {
+                let video = self.probe_video(url, sign_in, false, dir);
+                video.map_err(|problem| clearer(told, problem))
+            }
+        }
+    }
+
+    fn probe_video(
         &self,
         url: &str,
         sign_in: &SignIn,

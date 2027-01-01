@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use super::groups;
 use super::{Core, Msg, Run, RunKind};
+use crate::post;
 use crate::queue::{Job, JobId, State};
-use crate::runner::{self, Stop, Target, Work};
+use crate::runner::{self, FileSpec, Stop, Target, Work};
 use crate::settings::FirefoxMode;
+use crate::tools::Gallery;
 use crate::ytdlp::quick::{self, Reading, is_youtube};
 use crate::ytdlp::{DownloadSpec, Kind, Problem, SignIn};
 
@@ -35,6 +37,10 @@ impl Core {
             };
             let set = (*lease).clone();
             let done = job.done;
+            let reads_post = reads_post(job, kind);
+            if reads_post && post::is_watchful(&job.url) {
+                self.post_asked = Some(Instant::now());
+            }
             let work = self.work(job, kind, &sign_in, gentle);
             let stop = Arc::new(Stop::default());
             let inbox = self.inbox.clone();
@@ -54,6 +60,7 @@ impl Core {
                 gentle,
                 tools: set,
                 done,
+                reads_post,
                 after: None,
             };
             self.runs.insert(id, run);
@@ -76,6 +83,23 @@ impl Core {
         let mut account_busy = self.runs.values().any(|run| run.gentle);
         let at_once = self.settings.get().at_once as usize;
         let headers = groups::headers(&self.queue);
+        let gallery = self.tools.gallery();
+        // Such a site sees one question after the other, and the files of one post at a time.
+        let rests =
+            (self.post_asked).is_some_and(|asked| asked.elapsed() < self.limits.between_posts);
+        let running_jobs = || self.runs.keys().filter_map(|id| self.job(*id));
+        let mut asking = rests
+            || (self.runs.iter()).any(|(id, run)| {
+                run.reads_post && self.job(*id).is_some_and(|job| post::is_watchful(&job.url))
+            });
+        let mut one_post = running_jobs()
+            .find(|job| job.is_post() && post::is_watchful(&job.url))
+            .map(|job| job.group.unwrap_or(job.id));
+        // One file asks for the addresses of all.
+        let mut asked_for: Vec<JobId> = (self.runs.iter())
+            .filter(|(_, run)| run.reads_post && run.kind == RunKind::Download)
+            .filter_map(|(id, _)| self.job(*id)?.group)
+            .collect();
         let mut next = Vec::new();
         for job in self.queue.jobs() {
             let attempt = self.attempts.get(&job.id);
@@ -92,6 +116,25 @@ impl Core {
                 State::Waiting if downloading < at_once || urgent => RunKind::Download,
                 _ => continue,
             };
+            let whole = job.group.unwrap_or(job.id);
+            let is_watchful = post::is_watchful(&job.url);
+            let reads = reads_post(job, kind);
+            if reads
+                && (gallery == Gallery::Coming
+                    || is_watchful && asking
+                    || asked_for.contains(&whole))
+            {
+                continue;
+            }
+            let is_file = kind == RunKind::Download && job.is_post();
+            if is_file && is_watchful && one_post.is_some_and(|post| post != whole) {
+                continue;
+            }
+            asking |= reads && is_watchful;
+            if is_file {
+                one_post = one_post.or(is_watchful.then_some(whole));
+                asked_for.extend(reads.then_some(whole));
+            }
             let sign_in = match kind {
                 RunKind::Finish => SignIn::None,
                 // A recording gives ffmpeg the cookies on its command line, where every program can
@@ -138,7 +181,22 @@ impl Core {
                 url: job.url.clone(),
                 sign_in: sign_in.clone(),
                 playlist: self.attempts.get(&job.id).is_some_and(|a| a.whole),
+                has_account: self.has_account(),
                 work_dir,
+            },
+            RunKind::Download if job.is_post() => Work::File {
+                spec: FileSpec {
+                    page: job.url.clone(),
+                    item: job.item,
+                    address: media
+                        .and_then(|media| media.address_of(None))
+                        .map(Into::into),
+                    sign_in: sign_in.clone(),
+                    choice,
+                    work_dir,
+                },
+                net: self.net.clone(),
+                target,
             },
             RunKind::Download => Work::Download {
                 spec: DownloadSpec {
@@ -204,6 +262,15 @@ impl Core {
         self.jobs_dir.join(id.0.to_string())
     }
 
+    /// Whether the sign-in of Firefox may be tried, and is there.
+    fn has_account(&self) -> bool {
+        let settings = self.settings.get();
+        settings.firefox != FirefoxMode::Never
+            && self
+                .firefox
+                .has_cookies(settings.firefox_profile.as_deref())
+    }
+
     fn sign_in_for(&self, job: &Job) -> SignIn {
         let settings = self.settings.get();
         let profile = &settings.firefox_profile;
@@ -220,5 +287,17 @@ impl Core {
                 profile: profile.clone(),
             },
         }
+    }
+}
+
+/// Whether the run asks the site what is in a post with pictures.
+fn reads_post(job: &Job, kind: RunKind) -> bool {
+    match kind {
+        RunKind::Probe => post::is_post(&job.url),
+        RunKind::Download => {
+            let media = job.media.as_ref().filter(|_| job.is_post());
+            media.is_some_and(|media| media.address_of(None).is_none())
+        }
+        RunKind::Finish => false,
     }
 }

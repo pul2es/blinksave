@@ -182,6 +182,11 @@ impl Job {
         }
     }
 
+    /// Whether it is a post with pictures, or one file of such a post.
+    pub fn is_post(&self) -> bool {
+        self.media.as_ref().is_some_and(Media::is_post)
+    }
+
     pub fn is_live(&self) -> bool {
         self.media.as_ref().is_some_and(|media| media.live)
     }

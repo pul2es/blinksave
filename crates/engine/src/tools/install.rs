@@ -101,6 +101,9 @@ impl Place<'_> {
             while_held(RENAME, || fs::remove_dir_all(to))?;
         }
         fs::create_dir_all(to)?;
+        if self.tool == Tool::GalleryDl {
+            return self.take_program(archive, to);
+        }
         let unreadable = |error| match error {
             ZipError::Io(error) => Trouble::from(error),
             other => Trouble::Bad(format!("its archive cannot be read ({other})")),
@@ -136,11 +139,19 @@ impl Place<'_> {
         if !programs.all(|program| files.contains_key(*program)) {
             return Err(Trouble::Bad("its archive lacks the program".into()));
         }
-        let list = serde_json::to_vec(&files).map_err(io::Error::from)?;
-        let mut file = File::create(to.join(FILES))?;
-        file.write_all(&list)?;
-        file.sync_all()?;
-        Ok(())
+        write_list(&files, to)
+    }
+
+    /// For a tool that comes as one program without an archive around it.
+    fn take_program(&self, program: &Path, to: &Path) -> Result<(), Trouble> {
+        let mut files = Files::new();
+        for name in self.tool.programs() {
+            let target = to.join(name);
+            let size = while_held(RENAME, || fs::copy(program, &target))?;
+            File::options().write(true).open(&target)?.sync_all()?;
+            files.insert((*name).into(), size);
+        }
+        write_list(&files, to)
     }
 
     /// A version is given up for good only if it fails twice, some seconds apart, with all of its
@@ -213,6 +224,14 @@ impl Place<'_> {
     }
 }
 
+fn write_list(files: &Files, to: &Path) -> Result<(), Trouble> {
+    let list = serde_json::to_vec(files).map_err(io::Error::from)?;
+    let mut file = File::create(to.join(FILES))?;
+    file.write_all(&list)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 /// Codes with which Windows ends a program that never got to run.
 const NOT_ITS_FAULT: [NTSTATUS; 3] = [
     STATUS_ACCESS_DENIED,
@@ -280,6 +299,7 @@ impl Tool {
             Tool::YtDlp => &["--ignore-config", "--no-plugin-dirs", "--version"],
             Tool::Ffmpeg => &["-version"],
             Tool::Deno => &["--version"],
+            Tool::GalleryDl => &["--config-ignore", "--version"],
         }
     }
 

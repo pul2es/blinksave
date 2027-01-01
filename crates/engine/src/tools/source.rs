@@ -1,4 +1,4 @@
-//! Where the tools come from: the releases of their makers on GitHub.
+//! Where the tools come from: the releases of their makers on GitHub and Codeberg.
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -11,6 +11,8 @@ use crate::net::{Net, NetError};
 pub struct Sources {
     /// Without a slash at the end.
     pub github: String,
+    /// The same. Has gallery-dl.
+    pub codeberg: String,
     /// Tells titles.
     pub youtube: String,
     /// Has the pictures of YouTube.
@@ -21,6 +23,7 @@ impl Default for Sources {
     fn default() -> Sources {
         Sources {
             github: "https://github.com".into(),
+            codeberg: "https://codeberg.org".into(),
             youtube: "https://www.youtube.com".into(),
             pictures: "https://i.ytimg.com".into(),
         }
@@ -56,8 +59,14 @@ impl Release {
                 "ffmpeg-master-latest-win64-gpl-shared.zip",
             ),
             (Tool::Deno, _) => ("denoland/deno", "deno-x86_64-pc-windows-msvc.zip"),
+            // Not an archive but the program itself.
+            (Tool::GalleryDl, _) => ("mikf/gallery-dl", "gallery-dl.exe"),
         };
-        let releases = format!("{}/{repository}/releases", sources.github);
+        let server = match tool {
+            Tool::GalleryDl => &sources.codeberg,
+            Tool::YtDlp | Tool::Ffmpeg | Tool::Deno => &sources.github,
+        };
+        let releases = format!("{server}/{repository}/releases");
         // The redirect tells the tag without GitHub's API, which allows few questions an hour.
         let location = net.redirect(&format!("{releases}/latest"))?;
         let tag = location
@@ -73,6 +82,7 @@ impl Release {
         };
         match tool {
             Tool::YtDlp => {}
+            Tool::GalleryDl => release.version = tag.trim_start_matches('v').into(),
             Tool::Deno => {
                 release.version = tag.trim_start_matches('v').into();
                 if numbers(&release.version) < Some(OLDEST_DENO) {
@@ -95,6 +105,7 @@ impl Release {
             Tool::YtDlp => "SHA2-256SUMS".into(),
             Tool::Ffmpeg => "checksums.sha256".into(),
             Tool::Deno => format!("{}.sha256sum", self.archive),
+            Tool::GalleryDl => "SHA256SUMS".into(),
         };
         let text = match net.text(&format!("{}/{file}", self.files)) {
             Err(NetError::Status(404)) => None,
@@ -102,7 +113,7 @@ impl Release {
         };
         let sum = text.and_then(|text| match tool {
             Tool::Deno => only_sum(&text),
-            Tool::YtDlp | Tool::Ffmpeg => sum_of(&text, self.archive),
+            Tool::YtDlp | Tool::Ffmpeg | Tool::GalleryDl => sum_of(&text, self.archive),
         });
         let sum = sum.ok_or_else(|| Trouble::Later("its checksum is missing".into()))?;
         self.sha256 = Some(sum.clone());
@@ -148,7 +159,9 @@ fn is_sum(text: &str) -> bool {
 fn sum_of(text: &str, file: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (sum, name) = line.trim().split_once(char::is_whitespace)?;
-        (is_sum(sum) && name.trim_start() == file).then(|| sum.to_ascii_lowercase())
+        // `sha256sum` puts a star before the name of a file it has read as it is.
+        let name = name.trim_start().trim_start_matches('*');
+        (is_sum(sum) && name == file).then(|| sum.to_ascii_lowercase())
     })
 }
 

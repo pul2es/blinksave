@@ -20,6 +20,7 @@ pub(super) struct Active {
     ytdlp: Version,
     ffmpeg: Version,
     deno: Version,
+    gallery: Version,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ impl Active {
             Tool::YtDlp => &self.ytdlp,
             Tool::Ffmpeg => &self.ffmpeg,
             Tool::Deno => &self.deno,
+            Tool::GalleryDl => &self.gallery,
         }
     }
 
@@ -65,6 +67,7 @@ impl Active {
             Tool::YtDlp => &mut self.ytdlp,
             Tool::Ffmpeg => &mut self.ffmpeg,
             Tool::Deno => &mut self.deno,
+            Tool::GalleryDl => &mut self.gallery,
         }
     }
 }

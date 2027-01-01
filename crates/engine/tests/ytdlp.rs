@@ -465,6 +465,7 @@ fn tools() -> ToolSet {
     ToolSet {
         ytdlp: r"C:\tools\yt-dlp.exe".into(),
         ffmpeg_dir: r"C:\tools\ffmpeg".into(),
+        gallery: None,
         deno: r"C:\tools\deno.exe".into(),
     }
 }

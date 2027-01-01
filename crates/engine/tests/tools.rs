@@ -20,6 +20,7 @@ const YTDLP: &str = "/yt-dlp/yt-dlp/releases";
 const NIGHTLY: &str = "/yt-dlp/yt-dlp-nightly-builds/releases";
 const FFMPEG: &str = "/yt-dlp/FFmpeg-Builds/releases";
 const DENO: &str = "/denoland/deno/releases";
+const GALLERY: &str = "/mikf/gallery-dl/releases";
 
 const HELD: Duration = Duration::from_secs(1);
 
@@ -184,6 +185,9 @@ impl Site {
         let name = format!("{top}.zip");
         let files = [(&*name, archive), ("checksums.sha256", sums.into())];
         self.release(FFMPEG, "latest", files);
+        let sums = format!("{} *gallery-dl.exe\n", sum(&program()));
+        let files = [("gallery-dl.exe", program()), ("SHA256SUMS", sums.into())];
+        self.release(GALLERY, "v1.32.23", files);
     }
 
     fn times_asked(&self, ending: &str) -> usize {
@@ -217,6 +221,7 @@ impl Trial {
     fn open_and_listen(&self) -> (Arc<Tools>, Receiver<ToolEvent>) {
         let sources = Sources {
             github: self.site.address.clone(),
+            codeberg: self.site.address.clone(),
             youtube: "http://127.0.0.1:9".into(),
             pictures: "http://127.0.0.1:9".into(),
         };

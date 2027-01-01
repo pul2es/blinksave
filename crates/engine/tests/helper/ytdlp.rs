@@ -23,6 +23,9 @@ fn main() {
     if this.file_stem().is_some_and(|name| name == "ffprobe") {
         return ffprobe(&args);
     }
+    if this.file_stem().is_some_and(|name| name == "gallery-dl") {
+        return gallery(&args, &this);
+    }
     let run = Run::new(args, this.with_file_name("runs.jsonl"));
     run.log("start");
     if run.has("-J") {
@@ -31,6 +34,20 @@ fn main() {
         run.download();
     }
     run.end(0);
+}
+
+/// Answers with what the test has put beside it, for a guest and for an account.
+fn gallery(args: &[String], this: &Path) {
+    let has_account = args.iter().any(|arg| arg == "--cookies-from-browser");
+    let line = json!({"url": args[args.len() - 1], "args": args});
+    let log = this.with_file_name("runs.jsonl");
+    let mut log = OpenOptions::new().create(true).append(true).open(log);
+    let log = log.as_mut().expect("a log");
+    log.write_all(format!("{line}\n").as_bytes())
+        .expect("a line");
+    let name = if has_account { "account" } else { "guest" };
+    let answer = fs::read_to_string(this.with_file_name(name)).expect("an answer");
+    println!("{answer}");
 }
 
 /// "-nostdin -y [...] -i <from> -c copy [-vn] <to>", or what prepares a file for editing.

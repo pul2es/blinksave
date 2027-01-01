@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::queue::SavedFile;
+use crate::queue::{JobId, SavedFile};
 use crate::store::{
     Saving, Waits, beside, dated, held_by_another, make_writable, while_held, write_within,
 };
@@ -35,6 +35,24 @@ pub struct HistoryEntry {
     pub when: SystemTime,
     #[serde(default)]
     pub thumbnail: Option<PathBuf>,
+    /// All files of a post with pictures, if it has several. Then `file` has the path of the first
+    /// and the bytes of all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SavedFile>,
+    /// The job of that post, by which its next file finds this entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<JobId>,
+}
+
+impl HistoryEntry {
+    /// Everything that was saved for it.
+    pub fn paths(&self) -> Vec<&Path> {
+        if self.files.is_empty() {
+            vec![&self.file.path]
+        } else {
+            self.files.iter().map(|file| file.path.as_path()).collect()
+        }
+    }
 }
 
 /// A change holds even if it cannot be written, such as on a full disk. `problem` tells it, and
@@ -160,6 +178,20 @@ impl History {
         self.cut = written.is_err();
         self.saving.note(written);
         id
+    }
+
+    /// Adds one more file to the entry of this post. False: there is none.
+    pub fn grow(&mut self, post: JobId, file: &SavedFile) -> bool {
+        let is_its = |entry: &&mut HistoryEntry| entry.post == Some(post);
+        let Some(entry) = self.entries.iter_mut().rev().find(is_its) else {
+            return false;
+        };
+        if !entry.files.iter().any(|old| old.path == file.path) {
+            entry.file.bytes = entry.file.bytes.saturating_add(file.bytes);
+            entry.files.push(file.clone());
+            self.changed();
+        }
+        true
     }
 
     pub fn remove(&mut self, id: u64) -> Option<HistoryEntry> {

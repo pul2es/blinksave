@@ -40,6 +40,20 @@ pub struct Media {
     pub entries: Vec<Entry>,
     /// The address names a playlist too, but only its video was read.
     pub in_playlist: bool,
+    /// Who posted it, such as "@name". Only of a post with pictures.
+    pub author: Option<String>,
+    /// What a post with pictures holds, if it is one file. Several are in `entries`.
+    pub file: Option<PostFile>,
+}
+
+/// A picture or a clip of a post.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostFile {
+    pub picture: bool,
+    /// Where it lies. Written to disk only if it is surely not signed; else the post is read again.
+    #[serde(skip_serializing_if = "is_signed")]
+    pub address: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,9 +68,27 @@ pub struct Entry {
     /// Written to disk only if it is surely not signed.
     #[serde(skip_serializing_if = "is_signed")]
     pub thumbnail: Option<String>,
+    /// Set for what belongs to a post with pictures.
+    pub file: Option<PostFile>,
 }
 
 impl Media {
+    /// Whether it is a post with pictures, of one file or several.
+    pub fn is_post(&self) -> bool {
+        self.file.is_some() || self.entries.iter().any(|entry| entry.file.is_some())
+    }
+
+    /// Where a file of this post lies. `item` is as in `Entry`.
+    pub(crate) fn address_of(&self, item: Option<u32>) -> Option<&str> {
+        let file = match item {
+            None => self.file.as_ref(),
+            item => (self.entries.iter())
+                .find(|entry| entry.item == item)
+                .and_then(|entry| entry.file.as_ref()),
+        };
+        file?.address.as_deref()
+    }
+
     /// Reads the line that `-J` prints. It takes the text and drops it, because it holds cookies
     /// and signed addresses. Only `quick::Reading` keeps one, in memory. The reason for a None is not told for the same cause.
     pub fn read(json: String) -> Option<Media> {
@@ -252,6 +284,8 @@ impl From<Raw> for Media {
             in_playlist: !is_list && raw.original_url.is_some_and(|url| names_playlist(&url)),
             entries: entries(found),
             page,
+            author: None,
+            file: None,
         }
     }
 }
@@ -354,6 +388,7 @@ fn entries(found: Vec<Found>) -> Vec<Entry> {
             thumbnail: picture(raw.thumbnail, raw.thumbnails),
             page,
             item,
+            file: None,
         })
     };
     found.into_iter().filter_map(settle).collect()
@@ -365,7 +400,7 @@ fn site(host: &str) -> String {
     shorten(host.into())
 }
 
-fn seconds(duration: Option<f64>) -> Option<u64> {
+pub(crate) fn seconds(duration: Option<f64>) -> Option<u64> {
     duration
         .filter(|seconds| *seconds >= 0.0)
         .map(|seconds| seconds.round() as u64)

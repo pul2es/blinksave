@@ -42,11 +42,35 @@ pub(super) fn make_videos(queue: &mut Queue, header: &Job, list: &Media) -> Vec<
             page: entry.page.clone(),
             seconds: entry.seconds,
             thumbnail: entry.thumbnail.clone(),
+            file: entry.file.clone(),
+            // In the names of the files.
+            id: if entry.file.is_some() {
+                list.id.clone()
+            } else {
+                String::new()
+            },
             ..Media::default()
         });
         job
     };
     list.entries.iter().map(video).collect()
+}
+
+/// A post was read again: its files that are not saved yet get their new addresses.
+pub(super) fn take_addresses(queue: &mut Queue, id: JobId, post: &Media) {
+    let group = queue.get(id).and_then(|job| job.group);
+    let files: Vec<JobId> = match group {
+        Some(header) => videos(queue, header),
+        None => vec![id],
+    };
+    for id in files {
+        queue.edit(id, |job| {
+            let address = post.address_of(job.item).map(str::to_owned);
+            if let Some(file) = job.media.as_mut().and_then(|media| media.file.as_mut()) {
+                file.address = address.or(file.address.take());
+            }
+        });
+    }
 }
 
 /// Puts every video behind its header, in the order they have now.

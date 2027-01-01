@@ -12,7 +12,7 @@ use crate::queue::{Job, JobId, SavedFile, State, Step};
 use crate::runner::{End, News, work_dir};
 use crate::settings::FirefoxMode;
 use crate::tools::{Channel, CheckResult, Why};
-use crate::ytdlp::{Barrier, Media, Problem, SignIn, ToolSet};
+use crate::ytdlp::{Barrier, Choice, Media, Problem, SignIn, ToolSet};
 
 /// How often a job that got stuck is tried again.
 const STUCK: u32 = 3;
@@ -25,7 +25,7 @@ impl Core {
     pub(super) fn news(&mut self, id: JobId, news: News) {
         let has_come = match &news {
             News::Formats { is_new, .. } => *is_new,
-            News::Live | News::Ended(End::Read(_)) => true,
+            News::Live | News::Post(_) | News::Ended(End::Read(_)) => true,
             News::Ended(End::Unreachable(barrier)) => {
                 matches!(barrier, Barrier::Server | Barrier::Certificate)
             }
@@ -100,6 +100,14 @@ impl Core {
                     None => self.readings.remove(&id),
                 };
             }
+            News::Post(post) => {
+                if let Some(run) = self.runs.get_mut(&id) {
+                    run.reads_post = false;
+                    let sign_in = run.sign_in.clone();
+                    self.sign_in_worked(id, &sign_in);
+                }
+                groups::take_addresses(&mut self.queue, id, &post);
+            }
             News::Ended(end) => self.ended(id, end),
         }
     }
@@ -168,6 +176,9 @@ impl Core {
                     !job.is_live() && (run.kind == RunKind::Probe || job.format_id.is_none())
                 });
                 self.failed(id, &run, problem, is_shut);
+                if run.reads_post {
+                    self.fail_with(id);
+                }
             }
             End::Refused(problem, seen) => {
                 let earlier = self.queue.get(id).and_then(|job| job.refused);
@@ -191,10 +202,39 @@ impl Core {
         self.drop_forgotten();
     }
 
+    /// The post could not be read for one of its files. The others would ask the same again, and
+    /// get the same answer.
+    fn fail_with(&mut self, id: JobId) {
+        let Some(job) = self.queue.get(id) else {
+            return;
+        };
+        let (State::Failed(problem), Some(header)) = (&job.state, job.group) else {
+            return;
+        };
+        let problem = problem.clone();
+        for other in groups::videos(&self.queue, header) {
+            let waits = self.queue.get(other).is_some_and(|job| {
+                let media = job.media.as_ref();
+                job.state == State::Waiting
+                    && media.is_some_and(|media| media.address_of(None).is_none())
+            });
+            if waits {
+                self.change(other, |job| job.state = State::Failed(problem.clone()));
+            }
+        }
+    }
+
     fn saved(&mut self, id: JobId, file: SavedFile) {
         let Some(job) = self.job(id) else {
             return;
         };
+        let job = job.clone();
+        let post = job.group.filter(|_| job.is_post());
+        if post.is_some_and(|post| self.history.grow(post, &file)) {
+            self.outbox.history();
+            return self.put_saved(id, file, false);
+        }
+        let header = post.and_then(|post| self.job(post)).cloned();
         let media = job.media.clone().unwrap_or_default();
         let page = if media.page.is_empty() {
             job.url.clone()
@@ -211,14 +251,18 @@ impl Core {
         let entry = HistoryEntry {
             id: 0,
             page,
-            item: job.item,
-            title: media.title,
+            item: job.item.filter(|_| post.is_none()),
+            title: (header.as_ref().and_then(|header| header.media.as_ref()))
+                .map_or(media.title, |media| media.title.clone()),
             site: media.site,
             choice,
             file: file.clone(),
             when: SystemTime::now(),
             // The picture may still be on its way to this place.
-            thumbnail: (job.thumb.clone())
+            files: post.iter().map(|_| file.clone()).collect(),
+            post,
+            thumbnail: (header.as_ref().and_then(|header| header.thumb.clone()))
+                .or_else(|| job.thumb.clone())
                 .or_else(|| picture.map(|thumbs| thumbs.path(&job.url, job.item))),
         };
         // First, so that no file is saved that nobody can find again.
@@ -231,6 +275,11 @@ impl Core {
             self.history.remove(id);
         }
         self.outbox.history();
+        self.put_saved(id, file, true);
+    }
+
+    /// `counts`: it is a download of its own, and not one more file of a post.
+    fn put_saved(&mut self, id: JobId, file: SavedFile, counts: bool) {
         self.change(id, |job| {
             job.done = file.bytes;
             job.total = Some(file.bytes);
@@ -239,7 +288,7 @@ impl Core {
             job.state = State::Saved(file);
         });
         self.attempts.remove(&id);
-        self.saved += 1;
+        self.saved += usize::from(counts);
         self.placed.push(id);
     }
 
@@ -255,6 +304,10 @@ impl Core {
             // The last choice may name languages this video does not have.
             if media.entries.is_empty() {
                 job.choice.subs.retain(|sub| media.subs.contains(sub));
+            }
+            if media.is_post() {
+                // Its files are taken as they are, whatever was chosen for the last video.
+                job.choice = Choice::default();
             }
             job.media = Some(media.clone());
             job.state = state.clone();

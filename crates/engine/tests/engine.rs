@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -54,6 +56,7 @@ impl Trial {
             ("ytdlp", "yt-dlp", &["yt-dlp.exe"][..]),
             ("ffmpeg", "ffmpeg", &["ffmpeg.exe", "ffprobe.exe"]),
             ("deno", "deno", &["deno.exe"]),
+            ("gallery", "gallery-dl", &["gallery-dl.exe"]),
         ] {
             let folder = dir.join("local/tools").join(folder).join("1");
             fs::create_dir_all(&folder).unwrap();
@@ -244,6 +247,7 @@ fn start(dir: &Path, limits: &Limits) -> Engine {
         paths,
         sources: Sources {
             github: "http://127.0.0.1:9".into(),
+            codeberg: "http://127.0.0.1:9".into(),
             youtube: "http://127.0.0.1:9".into(),
             pictures: "http://127.0.0.1:9".into(),
         },
@@ -252,7 +256,7 @@ fn start(dir: &Path, limits: &Limits) -> Engine {
         updater: Some(Arc::new(updater)),
         // The true Recycle Bin belongs to the user.
         recycle: Box::new(|file| {
-            if fs::read_to_string(file).unwrap() == "recorded" {
+            if fs::read(file).unwrap() == b"recorded" {
                 return Deleted::Not("not deleted".into());
             }
             fs::remove_file(file).unwrap();
@@ -1081,6 +1085,188 @@ fn a_recording_of_sound_ends_as_the_wav_that_was_chosen() {
     let file = trial.until_saved(job);
     assert_eq!(fs::read_to_string(&file.path).unwrap(), "wav");
     assert_eq!(trial.saved_files(), ["One title [x1].wav"]);
+}
+
+/// Gives the pictures and clips of posts. What begins with "old" is no longer there.
+struct Shelf {
+    address: String,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Shelf {
+    fn open() -> Shelf {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                let first = lines.next().unwrap().unwrap();
+                while lines.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                let name = first.split(' ').nth(1).unwrap().trim_start_matches('/');
+                let name = name.split('?').next().unwrap();
+                log.lock().unwrap().push(name.to_owned());
+                let (status, body) = match name {
+                    _ if name.starts_with("old") => ("403 Forbidden", vec![]),
+                    _ if name.ends_with(".mp4") => ("200 OK", b"seconds 99.6".to_vec()),
+                    _ if name.ends_with(".html") => ("200 OK", b"<html>".to_vec()),
+                    _ => (
+                        "200 OK",
+                        [&[0xff, 0xd8, 0xff, 0xe0], name.as_bytes()].concat(),
+                    ),
+                };
+                let length = body.len();
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: {length}");
+                let _ = write!(stream, "{head}\r\nconnection: close\r\n\r\n");
+                let _ = stream.write_all(&body);
+            }
+        });
+        Shelf { address, asked }
+    }
+
+    /// What gallery-dl says of a post with these files.
+    fn post(&self, files: &[&str]) -> String {
+        let file = |name: &&str| {
+            let ending = name.rsplit('.').next().unwrap();
+            let about = json!({
+                "username": "wander", "description": "Warm week\nin the valley",
+                "post_shortcode": "B0", "extension": ending,
+            });
+            json!([3, format!("{}/{name}?sig=1", self.address), about])
+        };
+        Value::from(files.iter().map(file).collect::<Vec<_>>()).to_string()
+    }
+}
+
+impl Trial {
+    fn gallery(&self, who: &str, answer: &str) {
+        fs::write(self.dir.join("local/tools/gallery-dl/1").join(who), answer).unwrap();
+    }
+
+    /// Whether the account was shown, for each start of gallery-dl.
+    fn gallery_runs(&self) -> Vec<bool> {
+        let log = self.dir.join("local/tools/gallery-dl/1/runs.jsonl");
+        let log = fs::read_to_string(log).unwrap_or_default();
+        let run = |line: &str| with_account(&serde_json::from_str(line).unwrap());
+        log.lines().map(run).collect()
+    }
+}
+
+const SHUT: &str = r#"[[-1, {"error": "HttpError", "message": "'401 Unauthorized' for 'x'"}]]"#;
+
+fn in_a_hurry() -> Limits {
+    Limits {
+        between_posts: Duration::from_millis(50),
+        ..Limits::default()
+    }
+}
+
+#[test]
+fn a_post_is_one_row_and_one_entry() {
+    let shelf = Shelf::open();
+    let settings = json!({"start_at_once": false, "last": {"kind": "Audio", "container": "Mp3"}});
+    let mut trial = Trial::with("post", true, settings, in_a_hurry());
+    trial.gallery("guest", SHUT);
+    trial.gallery(
+        "account",
+        &shelf.post(&["1.jpg", "2.jpg", "3.mp4", "4.jpg"]),
+    );
+    let post = trial.add("https://www.instagram.com/p/B0/");
+    trial.until(|trial| trial.order.len() == 5 && *trial.state(post) == State::Ready);
+    let media = trial.jobs[&post].media.clone().unwrap();
+    assert_eq!(media.title, "Warm week");
+    assert_eq!(media.author.as_deref(), Some("@wander"));
+    let files = trial.order[1..].to_vec();
+    // No signed address is on the disk, so after a start the post has to be read again.
+    trial.shut_down();
+    assert!(
+        !trial
+            .stored_jobs()
+            .iter()
+            .any(|job| job.to_string().contains("sig=1"))
+    );
+    trial.open_again();
+    trial.until(|trial| trial.jobs.len() == 5);
+
+    trial.send(Command::Pick(post, files[..3].to_vec()));
+    trial.send(Command::Start(post));
+    trial.until(|trial| matches!(trial.state(post), State::Saved(_)));
+    assert_eq!(
+        trial.saved_files(),
+        [
+            "Warm week 1 [B0].jpg",
+            "Warm week 2 [B0].jpg",
+            "Warm week 3 [B0].mp4",
+        ]
+    );
+    // Only what was picked is fetched, and each once. The thumbnails come from there too.
+    let asked = shelf.asked.lock().unwrap().clone();
+    assert!(asked.iter().filter(|name| *name == "3.mp4").count() == 1);
+    // The guest, the account, and once more for all files together.
+    assert_eq!(trial.gallery_runs(), [false, true, true]);
+    trial.until(|trial| trial.history == 1);
+    trial.until(|trial| trial.notes.contains(&Note::AllDone(1)));
+    trial.send(Command::History(HistoryCommand::DeleteFile(1)));
+    trial.until(|trial| trial.deleted == [(1, Deleted::InBin)]);
+    assert!(trial.saved_files().is_empty());
+}
+
+#[test]
+fn an_address_that_is_out_of_date_is_asked_anew() {
+    let shelf = Shelf::open();
+    let mut trial = Trial::with("old", false, json!({"start_at_once": false}), in_a_hurry());
+    trial.gallery("guest", &shelf.post(&["old.jpg"]));
+    let job = trial.add("https://www.instagram.com/p/B1/");
+    trial.until_state(job, State::Ready);
+    trial.gallery("guest", &shelf.post(&["new.jpg"]));
+    trial.send(Command::Start(job));
+    trial.until_saved(job);
+    assert_eq!(trial.saved_files(), ["Warm week [B0].jpg"]);
+    assert_eq!(trial.gallery_runs(), [false, false]);
+
+    // What is no picture is not saved as one.
+    trial.gallery(
+        "guest",
+        &shelf
+            .post(&["a.html", "b.jpg"])
+            .replace("\"html\"", "\"jpg\""),
+    );
+    let post = trial.add("https://www.instagram.com/p/B2/");
+    trial.until_state(post, State::Ready);
+    trial.send(Command::Start(post));
+    assert!(matches!(trial.until_failed(post), Problem::Other(_)));
+    assert_eq!(trial.saved_files().len(), 2);
+}
+
+#[test]
+fn a_link_without_pictures_goes_to_yt_dlp() {
+    let mut trial = Trial::with("no-pictures", false, json!({}), in_a_hurry());
+    let clip = r#"[[3, "https://a.example/1.mp4", {"extension": "mp4"}]]"#;
+    for (number, answer) in [clip, SHUT].into_iter().enumerate() {
+        trial.gallery("guest", answer);
+        let job = trial.add(&format!("https://vk.com/wall{number}_2/two"));
+        trial.until_saved(job);
+    }
+    trial.until(|trial| trial.history == 2);
+}
+
+/// One answer holds for all files, or the site would be asked for each of them.
+#[test]
+fn a_post_that_is_gone_is_asked_for_once() {
+    let shelf = Shelf::open();
+    let mut trial = Trial::with("gone", false, json!({"start_at_once": false}), in_a_hurry());
+    trial.gallery("guest", &shelf.post(&["1.jpg", "2.jpg", "3.jpg"]));
+    let post = trial.add("https://www.instagram.com/p/B3/");
+    trial.until(|trial| trial.order.len() == 4);
+    trial.shut_down();
+    trial.open_again();
+    trial.until(|trial| trial.jobs.len() == 4);
+    let gone = r#"[[-1, {"error": "HttpError", "message": "'404 Not Found' for 'x'"}]]"#;
+    trial.gallery("guest", gone);
+    trial.send(Command::Start(post));
+    assert_eq!(trial.until_failed(post), Problem::Gone);
+    assert_eq!(trial.gallery_runs().len(), 2);
 }
 
 fn open(id: u32) -> Option<OwnedHandle> {

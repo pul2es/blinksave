@@ -1,4 +1,4 @@
-//! yt-dlp, ffmpeg and Deno: they are fetched, checked, updated and lent to the jobs.
+//! yt-dlp, ffmpeg, Deno and gallery-dl: they are fetched, checked, updated and lent to the jobs.
 //!
 //! Each version has a folder of its own, `<tool>\<version>\`, and nothing is written over it.
 //! `active.json` names the ones in use.
@@ -40,16 +40,24 @@ pub enum Tool {
     YtDlp,
     Ffmpeg,
     Deno,
+    /// Reads posts with pictures. Everything else works without it.
+    GalleryDl,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::YtDlp, Tool::Deno, Tool::Ffmpeg];
+    pub const ALL: [Tool; 4] = [Tool::YtDlp, Tool::Deno, Tool::Ffmpeg, Tool::GalleryDl];
+
+    /// Whether nothing can be downloaded without it.
+    pub fn is_needed(self) -> bool {
+        self != Tool::GalleryDl
+    }
 
     pub fn name(self) -> &'static str {
         match self {
             Tool::YtDlp => "yt-dlp",
             Tool::Ffmpeg => "ffmpeg",
             Tool::Deno => "Deno",
+            Tool::GalleryDl => "gallery-dl",
         }
     }
 
@@ -58,6 +66,7 @@ impl Tool {
             Tool::YtDlp => "yt-dlp",
             Tool::Ffmpeg => "ffmpeg",
             Tool::Deno => "deno",
+            Tool::GalleryDl => "gallery-dl",
         }
     }
 
@@ -66,6 +75,7 @@ impl Tool {
             Tool::YtDlp => &["yt-dlp.exe"],
             Tool::Ffmpeg => &["ffmpeg.exe", "ffprobe.exe"],
             Tool::Deno => &["deno.exe"],
+            Tool::GalleryDl => &["gallery-dl.exe"],
         }
     }
 }
@@ -101,7 +111,7 @@ pub enum CheckResult {
 pub enum ToolEvent {
     /// Something in it changed.
     Status(Vec<ToolStatus>),
-    /// All three are there, and the next lease gives a new set.
+    /// All that are needed are there, and the next lease gives a new set.
     NewSet,
 }
 
@@ -140,7 +150,7 @@ pub struct Lease(Arc<Lent>);
 
 struct Lent {
     set: ToolSet,
-    folders: [(Tool, String); 3],
+    folders: Vec<(Tool, String)>,
 }
 
 impl Deref for Lease {
@@ -179,6 +189,16 @@ impl Default for Limits {
     }
 }
 
+/// Whether posts with pictures can be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gallery {
+    Ready,
+    /// It is fetched, or will be in a moment.
+    Coming,
+    /// It could not be fetched, or does not start.
+    Missing,
+}
+
 /// The newest version, and for which channel it was asked.
 type Asked = (Channel, Result<Release, Trouble>);
 
@@ -203,7 +223,7 @@ struct State {
     unread: bool,
     /// What went wrong in the last check.
     unanswered: Option<String>,
-    /// What keeps all three from being looked at.
+    /// What keeps all of them from being looked at.
     problem: Option<String>,
     channel: Channel,
     automatic: bool,
@@ -244,7 +264,7 @@ impl State {
         self.now.iter_mut().find(|now| now.tool == tool)
     }
 
-    /// Looks at the files of all three. Returns whether an active version had to be given up.
+    /// Looks at the files of all. Returns whether an active version had to be given up.
     fn look_over(&mut self, dir: &Path) -> bool {
         let mut any_lost = false;
         for now in &mut self.now {
@@ -298,11 +318,14 @@ impl State {
         }
     }
 
+    /// Of those nothing works without.
     fn is_any_missing(&self) -> bool {
-        self.now.iter().any(|now| !now.whole)
+        self.now
+            .iter()
+            .any(|now| now.tool.is_needed() && !now.whole)
     }
 
-    fn folders(&self) -> [Option<String>; 3] {
+    fn folders(&self) -> [Option<String>; 4] {
         Tool::ALL.map(|tool| self.active.of(tool).active.clone())
     }
 }
@@ -414,7 +437,7 @@ impl Tools {
         self.bell.settings();
     }
 
-    /// The programs for a job, or None until all three are there.
+    /// The programs for a job, or None until all that are needed are there.
     pub fn lease(&self) -> Option<Lease> {
         let mut state = self.state();
         // Something can vanish between two checks, for example into an antivirus.
@@ -434,21 +457,37 @@ impl Tools {
         let (ytdlp, ytdlp_name) = folder(Tool::YtDlp)?;
         let (ffmpeg, ffmpeg_name) = folder(Tool::Ffmpeg)?;
         let (deno, deno_name) = folder(Tool::Deno)?;
+        let gallery = folder(Tool::GalleryDl);
         let lent = Arc::new(Lent {
             set: ToolSet {
                 ytdlp: ytdlp.join("yt-dlp.exe"),
                 ffmpeg_dir: ffmpeg,
                 deno: deno.join("deno.exe"),
+                gallery: (gallery.as_ref()).map(|(folder, _)| folder.join("gallery-dl.exe")),
             },
             folders: [
                 (Tool::YtDlp, ytdlp_name),
                 (Tool::Ffmpeg, ffmpeg_name),
                 (Tool::Deno, deno_name),
-            ],
+            ]
+            .into_iter()
+            .chain(gallery.map(|(_, name)| (Tool::GalleryDl, name)))
+            .collect(),
         });
         state.lent.retain(|lent| lent.strong_count() > 0);
         state.lent.push(Arc::downgrade(&lent));
         Some(Lease(lent))
+    }
+
+    pub(crate) fn gallery(&self) -> Gallery {
+        let state = self.state();
+        let now = state.now.iter().find(|now| now.tool == Tool::GalleryDl);
+        match now {
+            Some(now) if now.whole => Gallery::Ready,
+            Some(now) if now.busy.is_some() => Gallery::Coming,
+            Some(now) if now.problem.is_none() && state.problem.is_none() => Gallery::Coming,
+            _ => Gallery::Missing,
+        }
     }
 
     /// Looks for newer versions and installs them. It blocks, also while another check runs.
@@ -502,7 +541,7 @@ impl Tools {
         }
     }
 
-    /// Fetches all three anew, also versions that did not start before. The present ones stay in
+    /// Fetches all of them anew, also versions that did not start before. The present ones stay in
     /// use until their successors work.
     pub fn repair(&self) -> CheckResult {
         let _one = lock(&self.checking);
