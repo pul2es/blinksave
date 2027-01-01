@@ -241,7 +241,13 @@ impl Core {
         } else {
             media.page
         };
-        let picture = media.thumbnail.as_ref().and(self.thumbs.as_ref());
+        // A post has one picture there, that of its row.
+        let shown = header.as_ref().unwrap_or(&job);
+        let picture = shown
+            .media
+            .as_ref()
+            .and_then(|media| media.thumbnail.as_ref());
+        let picture = picture.and(self.thumbs.as_ref());
         let mut choice = job.choice.clone();
         if let Some(most) = choice.height {
             // A video that has less than was asked for is remembered as what it is.
@@ -261,9 +267,8 @@ impl Core {
             // The picture may still be on its way to this place.
             files: post.iter().map(|_| file.clone()).collect(),
             post,
-            thumbnail: (header.as_ref().and_then(|header| header.thumb.clone()))
-                .or_else(|| job.thumb.clone())
-                .or_else(|| picture.map(|thumbs| thumbs.path(&job.url, job.item))),
+            thumbnail: (shown.thumb.clone())
+                .or_else(|| picture.map(|thumbs| thumbs.path(&shown.url, shown.item))),
         };
         // First, so that no file is saved that nobody can find again.
         let path = entry.file.path.clone();

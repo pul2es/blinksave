@@ -8,8 +8,8 @@ use std::{
     thread,
 };
 
-/// The id of an entry of the history, and its file.
-type Wanted = Vec<(u64, PathBuf)>;
+/// The id of an entry of the history, and its files. One of them is enough.
+type Wanted = Vec<(u64, Vec<PathBuf>)>;
 
 /// Each with whether it is there, and the round in which it was asked for.
 pub(super) type Answer = (u64, bool, u32);
@@ -49,8 +49,8 @@ impl Looking {
 
     /// Asks for those of these files that nothing is known about. They are the
     /// ones in view.
-    pub fn want<'a>(&mut self, files: impl Iterator<Item = (u64, &'a Path)>) {
-        let new = |(id, _): &(u64, &Path)| {
+    pub fn want<'a>(&mut self, files: impl Iterator<Item = (u64, Vec<&'a Path>)>) {
+        let new = |(id, _): &(u64, Vec<&Path>)| {
             let known = self.known.get(id);
             known.is_none_or(|(_, round)| *round != self.round)
         };
@@ -61,7 +61,7 @@ impl Looking {
         self.asked = wanted.iter().map(|(id, _)| *id).collect();
         let wanted = wanted
             .into_iter()
-            .map(|(id, file)| (id, file.to_path_buf()))
+            .map(|(id, files)| (id, files.into_iter().map(Path::to_path_buf).collect()))
             .collect();
         let _ = self.ask.send((self.round, wanted));
     }
@@ -92,10 +92,11 @@ fn look(wanted: &Receiver<(u32, Wanted)>, tell: &async_channel::Sender<Answer>) 
                 (request, next) = (newer, 0);
             }
             let (round, files) = &request;
-            let Some((id, file)) = files.get(next) else {
+            let Some((id, files)) = files.get(next) else {
                 break;
             };
-            if tell.try_send((*id, file.is_file(), *round)).is_err() {
+            let there = files.iter().any(|file| file.is_file());
+            if tell.try_send((*id, there, *round)).is_err() {
                 return;
             }
             next += 1;

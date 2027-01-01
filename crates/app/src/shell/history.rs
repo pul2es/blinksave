@@ -1,10 +1,16 @@
 //! The history: everything that was saved, by days, with a search.
 
-use std::{cell::Cell, ops::Range, path::PathBuf, time::Duration};
+use std::{
+    cell::Cell,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use blinksave_engine::{
     api::{Command, Deleted, HistoryCommand},
     history::HistoryEntry,
+    place::is_picture_ending,
     settings::Tab,
     ytdlp::Kind,
 };
@@ -20,21 +26,23 @@ use gpui_component::input::Input;
 use super::{
     Shell,
     controls::{ring, row_button, small_button, small_menu_button},
-    drag_out::{Files, From},
-    history_lines::{DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What},
+    drag_out::{Files, From, WIDE},
+    history_lines::{
+        DAY_LINE, FARTHEST, GoneWhat, Index, Key, Line, Lines, Moving, ROW, What, what,
+    },
     lead::Lead,
     line::MISSING,
     looking::Looking,
     menu::{Entry, Menu},
     parts::{bar_beside, cut_line, cut_title, heading, tip},
-    picture::Frame,
+    picture::{Frame, slips},
     settings::change,
     toast::Action,
-    words::{DOT, size, what_file},
+    words::{DOT, size},
 };
 use crate::{
     gliding::Glide,
-    platform::{Day, Local, restore_file},
+    platform::{Day, Local, restore_files},
     zoom::{Layout, px},
 };
 
@@ -80,7 +88,7 @@ pub(super) struct HistoryPage {
 struct Deleting {
     id: u64,
     title: String,
-    file: PathBuf,
+    files: Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -247,16 +255,16 @@ impl Shell {
 
     fn do_with_entry(&mut self, id: u64, what: Do, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entry(id) else { return };
-        let file = entry.file.path.clone();
+        let files = all_files(entry);
         let tell = |this: &Self, command| this.send(Command::History(command));
         match what {
             Do::Open => {
-                self.open_file(file, cx);
+                self.open_file(files, cx);
                 // If it is not there, the row shows that from now on.
                 self.history_page.looking.look_again();
             }
             Do::ShowInFolder => {
-                self.show_in_folder(file, cx);
+                self.show_in_folder(files, cx);
                 self.history_page.looking.look_again();
             }
             Do::CopyLink => {
@@ -285,7 +293,7 @@ impl Shell {
                     self.leave_row(id, window, cx);
                     self.history_page
                         .deleting
-                        .push(Deleting { id, title, file });
+                        .push(Deleting { id, title, files });
                     tell(self, HistoryCommand::DeleteFile(id));
                 }
             }
@@ -312,13 +320,13 @@ impl Shell {
         let Some(ix) = deleting.iter().position(|other| other.id == id) else {
             return;
         };
-        let Deleting { title, file, .. } = deleting.remove(ix);
+        let Deleting { title, files, .. } = deleting.remove(ix);
         let (text, undo) = match outcome {
             Deleted::InBin => {
                 let undo = Action::undo(move |this, window, cx| {
                     this.show_tab(Tab::History, false, window, cx);
                     this.history_page.wanted = Some(id);
-                    this.undo_delete(id, file.clone(), cx);
+                    this.undo_delete(id, files.clone(), cx);
                 });
                 (format!("{title} moved to the Recycle Bin"), Some(undo))
             }
@@ -334,8 +342,9 @@ impl Shell {
         self.show_toast(text, undo, cx);
     }
 
-    fn undo_delete(&mut self, id: u64, file: PathBuf, cx: &mut Context<Self>) {
-        let back = restore_file(file.clone());
+    fn undo_delete(&mut self, id: u64, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let back = restore_files(files.clone());
+        let several = files.len() > 1;
         cx.spawn(async move |this, cx| {
             let back = back.recv().await;
             let _ = this.update(cx, |this, cx| {
@@ -344,14 +353,21 @@ impl Shell {
                 this.send(Command::History(HistoryCommand::UndoRemove(id)));
                 match back {
                     Ok(Err(reason)) => {
-                        let text = format!("Couldn't bring the file back: {reason}");
+                        let what = if several { "all files" } else { "the file" };
+                        let text = format!("Couldn't bring {what} back: {reason}");
                         this.show_toast(text, None, cx);
                     }
-                    Ok(Ok(place)) if place != file => {
+                    Ok(Ok(places)) if places != files => {
+                        let mut pairs = places.iter().zip(&files);
+                        let moved = pairs.find(|(place, file)| place != file);
+                        let place = moved.map(|(place, _)| place.clone());
                         let show = Action::new("Show in folder", move |this, _, cx| {
-                            this.show_in_folder(place.clone(), cx);
+                            this.show_in_folder(place.clone().into_iter().collect(), cx);
                         });
-                        let text = "The file is back under another name";
+                        let text = match several {
+                            true => "Some files are back under other names",
+                            false => "The file is back under another name",
+                        };
                         this.show_toast(text, Some(show), cx);
                     }
                     _ => {}
@@ -530,7 +546,7 @@ impl Shell {
             What::Day(_) => None,
         });
         page.looking
-            .want(files.map(|entry| (entry.id, entry.file.path.as_path())));
+            .want(files.map(|entry| (entry.id, entry.paths())));
     }
 
     pub(super) fn history(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -682,8 +698,7 @@ impl Shell {
         let about = if missing {
             MISSING.into()
         } else {
-            let what = what_file(entry.choice.kind, &entry.file, entry.choice.height);
-            let mut parts = vec![entry.site.clone(), what];
+            let mut parts = vec![entry.site.clone(), what(entry)];
             if !tiny {
                 parts.push(size(entry.file.bytes));
             }
@@ -698,7 +713,8 @@ impl Shell {
                 window,
                 cx,
             )
-            .children(self.held_spot(From::Entry(entry.id)));
+            .children(self.held_spot(From::Entry(entry.id)))
+            .when(entry.files.len() > 1, |d| d.children(slips(p)));
         div()
             .relative()
             .h(px(ROW))
@@ -868,20 +884,28 @@ impl Shell {
 }
 
 fn sign(entry: &HistoryEntry) -> &'static str {
+    if entry.paths().into_iter().any(is_picture_ending) {
+        return "image";
+    }
     match entry.choice.kind {
         Kind::Audio => "music-note",
         Kind::Video => "film-strip",
     }
 }
 
+fn all_files(entry: &HistoryEntry) -> Vec<PathBuf> {
+    entry.paths().into_iter().map(Path::to_path_buf).collect()
+}
+
 /// Whether it is still there is looked for when the drag begins.
 fn file_to_drag(entry: &HistoryEntry) -> Files {
     Files {
         from: From::Entry(entry.id),
-        paths: vec![entry.file.path.clone()],
+        paths: all_files(entry),
         picture: entry.thumbnail.clone(),
         sign: sign(entry),
         corner: Frame::SMALL.corner,
+        hand: WIDE,
     }
 }
 
@@ -906,6 +930,7 @@ fn history_menu(id: u64) -> Menu {
         236.,
         move |shell| {
             let missing = shell.history_page.looking.is_missing(id);
+            let several = shell.entry(id).is_some_and(|entry| entry.files.len() > 1);
             let entry = |what, label, icon| Entry::new(what, label).icon(icon).item();
             let mut items = Vec::new();
             if !missing {
@@ -916,7 +941,15 @@ fn history_menu(id: u64) -> Menu {
             items.push(entry(Do::Again, "Download again", "arrow-clockwise"));
             items.push(entry(Do::Remove, "Remove from history", "x"));
             if !missing {
-                items.push(entry(Do::Delete, "Delete file", "trash"));
+                items.push(entry(
+                    Do::Delete,
+                    if several {
+                        "Delete files"
+                    } else {
+                        "Delete file"
+                    },
+                    "trash",
+                ));
             }
             items
         },

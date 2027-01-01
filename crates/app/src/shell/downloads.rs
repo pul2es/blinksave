@@ -9,6 +9,7 @@ use std::{
 use blinksave_engine::{
     queue::{Job, JobId, State},
     settings::Tab,
+    tools::ToolStatus,
 };
 use gpui::{
     AnyElement, Bounds, Context, Div, ElementId, FocusHandle, InteractiveElement as _,
@@ -69,6 +70,8 @@ pub struct Downloads {
     /// The rows of the last frame.
     rows: Vec<Row>,
     height: f32,
+    /// How wide they are.
+    column: f32,
     /// Jobs that are gone and may still fade.
     gone: HashMap<JobId, Job>,
     /// The engine has told the list.
@@ -124,6 +127,7 @@ impl Downloads {
             places: Places::default(),
             rows: Vec::new(),
             height: 0.,
+            column: 0.,
             gone: HashMap::new(),
             known: false,
             drawn: None,
@@ -190,29 +194,42 @@ impl Downloads {
         Some(self.places.top(&row.slot))
     }
 
-    /// Where a line is at rest, also one in a playlist, and its height.
-    fn line_at(&self, key: Key) -> Option<(f32, f32)> {
+    /// Where a line is at rest, also one in a playlist.
+    fn line_at(&self, key: Key) -> Option<Slot> {
         self.rows.iter().find_map(|row| {
             if row.slot.key == key {
-                return Some((row.slot.top, row.slot.height));
+                return Some(row.slot);
             }
             let video = row.videos.iter().find(|video| video.key == key)?;
-            Some((row.slot.top + row.slot.height + video.top, video.height))
+            Some(Slot {
+                top: row.slot.top + row.slot.height + video.top,
+                ..*video
+            })
         })
     }
 
     pub fn bounds_of(&self, key: Key) -> Option<Bounds<Pixels>> {
-        let (top, height) = self.line_at(key)?;
+        let slot = self.line_at(key)?;
         let view = self.scroll.bounds();
+        let (left, width) = match slot.width {
+            Some(width) => (px(self.column_left() + slot.left), px(width)),
+            None => (gpui::px(0.), view.size.width),
+        };
         Some(Bounds::new(
-            view.origin + self.scroll.offset() + point(gpui::px(0.), px(top)),
-            size(view.size.width, px(height)),
+            view.origin + self.scroll.offset() + point(left, px(slot.top)),
+            size(width, px(slot.height)),
         ))
+    }
+
+    /// Where the column of the rows begins in the list.
+    fn column_left(&self) -> f32 {
+        let list = self.scroll.bounds().size.width.as_f32() / ui_scale();
+        (list - self.column) / 2.
     }
 
     /// Scrolls so far that the line can be seen.
     pub fn reveal(&self, key: Key) {
-        let Some((top, height)) = self.line_at(key) else {
+        let Some(Slot { top, height, .. }) = self.line_at(key) else {
             return;
         };
         let (from, view) = (self.scrolled(), self.view());
@@ -238,7 +255,8 @@ impl Downloads {
     }
 
     fn line_under(&self, at: Point<Pixels>) -> Option<Key> {
-        let y = self.in_list(at).y;
+        let Point { x, y } = self.in_list(at);
+        let x = x - self.column_left();
         self.rows.iter().find_map(|row| {
             let y = y - self.places.top(&row.slot);
             if (0. ..row.slot.height).contains(&y) {
@@ -248,9 +266,32 @@ impl Downloads {
             if !(0. ..row.opened()).contains(&y) {
                 return None;
             }
-            let on = |video: &&Slot| (video.top..video.top + video.height).contains(&y);
+            let on = |video: &&Slot| {
+                let beside = video
+                    .width
+                    .is_some_and(|width| !(video.left..video.left + width).contains(&x));
+                (video.top..video.top + video.height).contains(&y) && !beside
+            };
             row.videos.iter().find(on).map(|video| video.key)
         })
+    }
+
+    /// The row after the post that has this picture. None: it is no picture.
+    pub fn after_tiles(&self, key: Key) -> Option<Option<Key>> {
+        let has = |row: &Row| {
+            row.tiles.is_some()
+                && row
+                    .videos
+                    .iter()
+                    .any(|slot| slot.key == key && key.job().is_some())
+        };
+        let ix = self.rows.iter().position(has)?;
+        Some(self.rows.get(ix + 1).map(|row| row.slot.key))
+    }
+
+    /// As `Row::beside`.
+    pub fn beside(&self, key: Key, way: &str) -> Option<Key> {
+        self.rows.iter().find_map(|row| row.beside(key, way))
     }
 
     /// From where to where rows are drawn.
@@ -298,9 +339,13 @@ impl Downloads {
         let fading: HashSet<_> = leaving
             .filter_map(|leaving| leaving.row.slot.key.job())
             .collect();
+        // The files of a post that are not wanted go away with the others.
+        let closing = self.rows.iter().filter(|row| row.tiles.is_some());
+        let closing = closing.flat_map(|row| &row.videos);
+        let closing: HashSet<_> = closing.filter_map(|slot| slot.key.job()).collect();
         for (id, job) in std::mem::take(&mut self.gone) {
             let of_fading = job.group.is_some_and(|group| fading.contains(&group));
-            if fading.contains(&id) || of_fading {
+            if fading.contains(&id) || of_fading || closing.contains(&id) {
                 self.gone.insert(id, job);
             } else {
                 self.looks.remove(&id);
@@ -341,7 +386,7 @@ impl Downloads {
         if self.at.is_none() && focused {
             let seen = |key: &&Key| {
                 let line = self.line_at(**key);
-                line.is_some_and(|(top, _)| top >= self.scrolled() - 0.5)
+                line.is_some_and(|line| line.top >= self.scrolled() - 0.5)
             };
             self.at = lines.iter().find(seen).or(lines.first()).copied();
         }
@@ -516,7 +561,27 @@ impl Shell {
     // ---- A frame ----
 
     pub(super) fn no_tools(&self) -> bool {
-        self.tools.iter().any(|tool| tool.version.is_none())
+        let missing = |tool: &ToolStatus| tool.tool.is_needed() && tool.version.is_none();
+        self.tools.iter().any(missing)
+    }
+
+    /// The tool for posts with pictures is on its way.
+    fn gallery_comes(&self) -> bool {
+        let comes = |tool: &ToolStatus| tool.version.is_none() && tool.busy.is_some();
+        let mut tools = self.tools.iter().filter(|tool| !tool.tool.is_needed());
+        tools.any(comes)
+    }
+
+    /// Whether another post of its site has to be done before it.
+    fn waits_for_another(&self, job: &Job) -> bool {
+        let works = |other: &Job| {
+            use State::{Finishing, Pausing, Running, Starting};
+            other.id != job.id
+                && matches!(other.state, Starting | Running | Pausing | Finishing(_))
+                && other.is_post()
+                && other.goes_alone()
+        };
+        job.is_post() && job.goes_alone() && self.rows().any(works)
     }
 
     fn lay_out(&mut self, now: Instant) -> Vec<Row> {
@@ -534,6 +599,21 @@ impl Shell {
             let mut row = Row::new(Key::Job(job.id), height);
             if let Some(fold) = self.downloads.folds.get(&job.id) {
                 row.open = fold.open(now);
+                if job.is_post() {
+                    let before = self.downloads.rows.iter();
+                    let mut before = before.filter(|old| old.slot.key == row.slot.key);
+                    match before.next().filter(|_| !fold.on && fold.moves(now)) {
+                        // They stand still while they go, also those that are not wanted.
+                        Some(old) => {
+                            row.videos.clone_from(&old.videos);
+                            (row.tiles, row.choosing) = (old.tiles, old.choosing);
+                            row.below = old.below;
+                        }
+                        None => self.lay_tiles(&mut row, job.id, ready),
+                    }
+                    rows.push(row);
+                    continue;
+                }
                 let all = Key::All(job.id);
                 let before = || self.downloads.rows.iter().flat_map(|row| &row.videos);
                 // It stays while the videos go away after the choice.
@@ -558,8 +638,9 @@ impl Shell {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         let still = cx.reduce_motion();
-        let (scale, tiny) = (ui_scale(), self.tiny());
+        let (scale, tiny, column) = (ui_scale(), self.tiny(), self.column_width());
         let list = &mut self.downloads;
+        list.column = column;
         let before = list.drawn.replace((scale, tiny));
         if before.is_none_or(|(_, was_tiny)| was_tiny != tiny) {
             list.places = Places::default();
@@ -647,6 +728,7 @@ impl Shell {
         let calm = self.downloads.calm.clone();
         let seen = self.downloads.in_sight();
         let (no_tools, editing) = (self.no_tools(), self.editing());
+        let gallery_comes = self.gallery_comes();
         let mut looks = std::mem::take(&mut self.downloads.looks);
         let mut wake: Option<Duration> = None;
         let mut sooner = |after: Duration| {
@@ -681,7 +763,9 @@ impl Shell {
                 slow: look.slow(now),
                 settled: look.settled(now),
                 missing,
-                no_tools,
+                no_tools: no_tools
+                    || gallery_comes && job.state == State::Reading && job.may_be_post(),
+                one_by_one: job.state == State::Waiting && self.waits_for_another(job),
                 editing,
                 // Also without the setting: it holds as it was when the
                 // download was complete.
@@ -901,6 +985,8 @@ impl Shell {
             Shown {
                 top: list.places.top(slot) + above,
                 height: slot.height,
+                left: slot.left,
+                width: slot.width,
                 opacity,
                 lit: picked == Some(slot.key),
                 ringed: ringed && picked == Some(slot.key),
@@ -972,6 +1058,8 @@ impl Shell {
         let shown = Shown {
             top: slot.top + above,
             height: slot.height,
+            left: slot.left,
+            width: slot.width,
             opacity,
             lit: false,
             ringed: false,
@@ -1001,6 +1089,10 @@ impl Shell {
                 let row = self.tools_row(shown, window, cx);
                 return Some(row.into_any_element());
             }
+            Key::All(header) if slot.width.is_some() => {
+                let all = self.all_files(header, Some(shown), cx);
+                return Some(all.into_any_element());
+            }
             Key::All(header) => {
                 let row = self.all_row(header, shown, cx);
                 return Some(row.into_any_element());
@@ -1009,6 +1101,10 @@ impl Shell {
         };
         let job = self.jobs.get(&id).or_else(|| list.gone.get(&id))?;
         let look = list.looks.get(&id)?;
+        if job.group.is_some() && slot.width.is_some() {
+            let tile = self.tile(job, look, row.choosing, shown, window, cx);
+            return Some(tile.into_any_element());
+        }
         if job.group.is_some() {
             let first = row.videos.first();
             let choosing = first.is_some_and(|first| first.key.job().is_none());

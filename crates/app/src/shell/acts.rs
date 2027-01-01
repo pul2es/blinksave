@@ -13,6 +13,7 @@ use super::{
     Shell,
     line::{Together, title, weight},
     row::Act,
+    tile::is_picture,
     toast::Action,
     words::format_of,
 };
@@ -82,10 +83,20 @@ impl Shell {
                 let State::Saved(file) = &job.state else {
                     return;
                 };
-                if self.is_playlist(id) {
-                    self.open_folder(file.path.clone(), cx);
+                let file = file.path.clone();
+                if self.is_playlist(id) && job.is_post() {
+                    let saved = self
+                        .videos_of(id)
+                        .into_iter()
+                        .filter_map(|job| match &job.state {
+                            State::Saved(file) => Some(file.path.clone()),
+                            _ => None,
+                        });
+                    self.show_in_folder(saved.collect(), cx);
+                } else if self.is_playlist(id) {
+                    self.open_folder(file, cx);
                 } else {
-                    self.show_in_folder(file.path.clone(), cx);
+                    self.show_in_folder(vec![file], cx);
                 }
             }
         }
@@ -106,7 +117,7 @@ impl Shell {
         let entry = self
             .history
             .iter()
-            .rfind(|entry| entry.file.path == file.path);
+            .rfind(|entry| entry.paths().contains(&file.path.as_path()));
         // First, or the link would be on the list already.
         self.send(Command::Forget(job.id));
         self.send(match entry {
@@ -174,6 +185,14 @@ impl Shell {
         let (mut preparing, mut coming, mut waiting) = (false, false, false);
         let mut endings = HashSet::new();
         for job in &videos {
+            match is_picture(job) {
+                true => sum.pictures += 1,
+                false => sum.clips += 1,
+            }
+            sum.bytes += match &job.state {
+                State::Saved(file) => file.bytes,
+                _ => job.done,
+            };
             match &job.state {
                 State::Finishing(Step::Preparing) => preparing = true,
                 State::Saved(file) => {

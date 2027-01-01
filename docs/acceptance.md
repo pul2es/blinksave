@@ -170,3 +170,22 @@ time. From the start of the app, to about 0.3 s:
 
 Not tried: a quick start with the Firefox sign-in, for which nothing was changed, other lines and
 countries, and a long time without a connection.
+
+## Next version: posts with pictures
+
+The debug build on the same computer, as a guest, with public posts:
+
+| Site | Tried | Outcome |
+|---|---|---|
+| X | Four pictures; one picture and a clip; a single one | All saved |
+| VK, ArtStation | Six and four pictures | All saved |
+| Facebook, Bluesky | A single picture each | Saved |
+| Instagram | A post with two videos | Saved, by yt-dlp |
+
+- gallery-dl came by itself beside the other tools, and was checked before its first use.
+- Closed before the choice and started again: the post was read once more, and no signed address was
+  on the disk.
+- A post was deleted in the history and brought back with `Undo`, with all of its files.
+
+Not tried: Instagram posts with pictures in the app itself (gallery-dl alone read one with a
+sign-in), and dragging a single picture into another program by hand.

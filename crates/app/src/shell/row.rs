@@ -20,15 +20,16 @@ use super::{
     calm::SOON,
     carry::OPEN_HAND,
     controls::{Ticked, checkbox, none_button, ring, row_button, small_button},
-    drag_out::{Files, From},
+    drag_out::{Files, From, TALL, WIDE},
     line::{Line, begun, title},
     look::LEARNS,
     look::Look,
     parts::{cut_line, cut_title, icon, small_line, tabular, text_width, tip},
     pickers::in_row,
-    picture::{Frame, length_label},
+    picture::{Frame, length_label, slips},
     places::{Fold, Key, part},
     row_menu::ROW_MENU,
+    tile::is_picture,
     words::length,
 };
 use crate::{
@@ -55,6 +56,9 @@ const STACKED: f32 = 280.;
 pub struct Shown {
     pub top: f32,
     pub height: f32,
+    pub left: f32,
+    /// None: as wide as the column.
+    pub width: Option<f32>,
     pub opacity: f32,
     /// The mouse or the keyboard is on it.
     pub lit: bool,
@@ -267,7 +271,7 @@ impl Shell {
         let preparing = job.state == State::Finishing(Step::Preparing);
         // Its words need the room, and the sign for the mouse leaves some.
         let after = if preparing && tiny { 3. } else { after };
-        let words = if ready && !tiny {
+        let words = if ready && !tiny && !job.is_post() {
             div()
                 .mt(px(6.))
                 .h(px(30.))
@@ -334,7 +338,7 @@ impl Shell {
         let mut low = None;
         if two_lines {
             let picks = self.picks(job, window, cx);
-            let alone = picks.is_empty();
+            let alone = picks.is_empty() && !job.is_post();
             low = Some(
                 div()
                     .mt(px(10.))
@@ -391,7 +395,7 @@ impl Shell {
             .children(low)
     }
 
-    fn press_files(
+    pub(super) fn press_files(
         id: JobId,
     ) -> impl Fn(&mut Self, &MouseDownEvent, &mut Window, &mut Context<Self>) {
         move |this, e, _, cx| {
@@ -417,15 +421,20 @@ impl Shell {
         });
         let paths: Vec<_> = there.collect();
         let (sign, frame) = match job.group {
-            Some(_) => ("film-strip", self.video_frame()),
+            Some(_) => (sign(job), self.video_frame()),
             None => (sign(job), self.row_frame()),
+        };
+        let (corner, hand) = match job.group.is_some() && job.is_post() {
+            true => (Frame::LARGE.corner, TALL),
+            false => (frame.corner, WIDE),
         };
         (!paths.is_empty()).then(|| Files {
             from: From::Job(id),
             paths,
             picture: job.thumb.clone(),
             sign,
-            corner: frame.corner,
+            corner,
+            hand,
         })
     }
 
@@ -483,7 +492,10 @@ impl Shell {
             let caret = div()
                 .id(in_row("fold", id))
                 .role(Role::Button)
-                .aria_label("Show the videos")
+                .aria_label(match job.is_post() {
+                    true => "Show the files",
+                    false => "Show the videos",
+                })
                 .aria_expanded(fold.on)
                 .tab_index(0)
                 .tab_stop(shown.current)
@@ -567,23 +579,10 @@ impl Shell {
         );
         let seconds = job.media.as_ref().and_then(|media| media.seconds);
         let label = seconds.filter(|_| !playlist);
-        // Two more pictures look out from behind that of a playlist.
-        let slip = |side: f32, up: f32, shade: f32| {
-            div()
-                .absolute()
-                .left(px(side))
-                .right(px(side))
-                .top(px(-up))
-                .h(px(3.))
-                .rounded_t(px(6.))
-                .bg(rgb(p.on_page(shade)))
-        };
         picture
             .children(label.map(|seconds| length_label(length(seconds), tiny)))
             .children(self.held_spot(From::Job(job.id)))
-            .when(playlist, |d| {
-                d.child(slip(6., 4., 0.24)).child(slip(12., 8., 0.14))
-            })
+            .when(playlist, |d| d.children(slips(p)))
     }
 
     /// The main button, and whether it is only a sign.
@@ -846,13 +845,7 @@ impl Shell {
         shown: Shown,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let picked = self.picked(header).len();
-        let all = self.videos_of(header).len();
-        let (ticked, toggled) = match picked {
-            0 => (Ticked::None, Toggled::False),
-            some if some == all => (Ticked::All, Toggled::True),
-            _ => (Ticked::Some, Toggled::Mixed),
-        };
+        let (ticked, toggled, picked, all) = self.ticked(header);
         let words: SharedString = format!("{picked} of {all} videos").into();
         self.line_box(in_row("all", header), Key::All(header), shown)
             .role(Role::CheckBox)
@@ -868,6 +861,18 @@ impl Shell {
                     .child(words),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.tick_all(header, cx)))
+    }
+
+    /// How many are wanted, of how many.
+    pub(super) fn ticked(&self, header: JobId) -> (Ticked, Toggled, usize, usize) {
+        let picked = self.picked(header).len();
+        let all = self.videos_of(header).len();
+        let (ticked, toggled) = match picked {
+            0 => (Ticked::None, Toggled::False),
+            some if some == all => (Ticked::All, Toggled::True),
+            _ => (Ticked::Some, Toggled::Mixed),
+        };
+        (ticked, toggled, picked, all)
     }
 
     fn box_at_left(&self, ticked: Ticked, height: f32) -> Div {
@@ -953,7 +958,12 @@ fn skip_width(window: &Window) -> f32 {
 }
 
 /// Stands in for a picture that is not there.
-fn sign(job: &Job) -> &'static str {
+pub(super) fn sign(job: &Job) -> &'static str {
+    let entries = job.media.iter().flat_map(|media| &media.entries);
+    let mut files = entries.filter_map(|entry| entry.file.as_ref());
+    if is_picture(job) || files.any(|file| file.picture) {
+        return "image";
+    }
     match job.choice.kind {
         Kind::Audio => "music-note",
         Kind::Video => "film-strip",

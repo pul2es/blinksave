@@ -36,27 +36,34 @@ const DATE_DELETED: PROPERTYKEY = PROPERTYKEY {
     pid: 3,
 };
 
+/// Brings all of them back, as `restore`. Tells the first thing that went wrong, but tries the
+/// others too.
+pub fn restore_files(paths: Vec<PathBuf>) -> Outcome<Vec<PathBuf>> {
+    with_shell("restore files", move || {
+        let back: Vec<_> = paths.into_iter().map(restore).collect();
+        back.into_iter().collect()
+    })
+}
+
 /// Puts the file that was deleted last from `path` back there. It never
 /// replaces a file that has come there in the meantime: then the old one stays
-/// beside it under another name. Gives the place where it is now.
-pub fn restore_file(path: PathBuf) -> Outcome<PathBuf> {
-    with_shell("restore file", move || {
-        if path.exists() {
-            return Err("another file has its name now".into());
-        }
-        // SAFETY: COM is running on this thread.
-        let deleted = unsafe { find(&path) }.map_err(reason)?;
-        let deleted = deleted.ok_or("it is not in the Recycle Bin")?;
-        let parked = parked_name(&path);
-        // SAFETY: as above.
-        unsafe { move_out(&deleted, &parked) }.map_err(reason)?;
-        if !parked.exists() {
-            return Err("Windows did not put it back".into());
-        }
-        Ok(match rename_held(&parked, &path) {
-            Ok(()) => path,
-            Err(_) => parked,
-        })
+/// beside it under another name. Gives the place where it is now. COM must be running.
+fn restore(path: PathBuf) -> Result<PathBuf, String> {
+    if path.exists() {
+        return Err("another file has its name now".into());
+    }
+    // SAFETY: COM is running on this thread.
+    let deleted = unsafe { find(&path) }.map_err(reason)?;
+    let deleted = deleted.ok_or("it is not in the Recycle Bin")?;
+    let parked = parked_name(&path);
+    // SAFETY: as above.
+    unsafe { move_out(&deleted, &parked) }.map_err(reason)?;
+    if !parked.exists() {
+        return Err("Windows did not put it back".into());
+    }
+    Ok(match rename_held(&parked, &path) {
+        Ok(()) => path,
+        Err(_) => parked,
     })
 }
 

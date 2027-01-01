@@ -39,7 +39,8 @@ enum Stage {
 
 impl FirstStart {
     pub fn hear(&mut self, tools: &[ToolStatus], now: Instant) {
-        let missing = |tool: &&ToolStatus| tool.version.is_none();
+        // Videos do not wait for the others.
+        let missing = |tool: &&ToolStatus| tool.tool.is_needed() && tool.version.is_none();
         if tools.is_empty() {
             return;
         }
@@ -50,7 +51,9 @@ impl FirstStart {
             }
             return;
         }
-        let busy = tools.iter().any(|tool| tool.busy.is_some());
+        let busy = tools
+            .iter()
+            .any(|tool| tool.tool.is_needed() && tool.busy.is_some());
         // What came before a failure may have to come again.
         if self.stage == Stage::Over || self.failed() && busy {
             *self = Self::default();

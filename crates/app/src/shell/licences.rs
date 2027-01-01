@@ -19,7 +19,7 @@ use super::{
 use crate::{theme::Palette, zoom::px};
 
 /// Programs that the app fetches and starts, but does not contain.
-const TOOLS: [(&str, &str, &[&str]); 3] = [
+const TOOLS: [(&str, &str, &[&str]); 4] = [
     (
         "yt-dlp",
         "The Unlicense. The Windows program holds parts under other licences, and is as a whole \
@@ -35,6 +35,11 @@ const TOOLS: [(&str, &str, &[&str]); 3] = [
         ],
     ),
     ("Deno", "MIT License", &["https://github.com/denoland/deno"]),
+    (
+        "gallery-dl",
+        "GNU General Public License 2",
+        &["https://codeberg.org/mikf/gallery-dl"],
+    ),
 ];
 
 /// Made by scripts/licences.ps1 from the parts that are really in the program.

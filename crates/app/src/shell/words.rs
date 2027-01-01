@@ -13,12 +13,12 @@ const GB: f64 = 1e9;
 /// From here on it would read 1000 MB.
 const LARGE: f64 = 999.5 * MB;
 
-/// "298 MB", "1.5 GB".
+/// "9.4 MB", "298 MB", "1.5 GB".
 pub fn size(bytes: u64) -> String {
     let bytes = bytes as f64;
     if bytes >= LARGE {
         format!("{:.1} GB", bytes / GB)
-    } else if bytes > 0. && bytes < 0.95 * MB {
+    } else if bytes > 0. && bytes < 9.95 * MB {
         // Never "0.0 MB", as something is there.
         format!("{:.1} MB", (bytes / MB).max(0.1))
     } else {

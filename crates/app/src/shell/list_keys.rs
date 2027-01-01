@@ -56,6 +56,23 @@ impl Shell {
                     self.go_to(at, cx);
                 }
             }
+            way @ ("up" | "down" | "left" | "right")
+                if bare
+                    && (on_row || way == "up" || way == "down")
+                    && self.downloads.beside(at, way).is_some() =>
+            {
+                if let Some(next) = self.downloads.beside(at, way) {
+                    self.downloads.focus.focus(window, cx);
+                    self.go_to(next, cx);
+                }
+            }
+            // From any picture in the last line to the row below the post.
+            "down" if bare && self.downloads.after_tiles(at).is_some() => {
+                if let Some(next) = self.downloads.after_tiles(at).flatten() {
+                    self.downloads.focus.focus(window, cx);
+                    self.go_to(next, cx);
+                }
+            }
             "up" if bare && ix == 0 => self.give_back(None, window, cx),
             way @ ("up" | "down") if bare => {
                 let next = if way == "up" { ix - 1 } else { ix + 1 };

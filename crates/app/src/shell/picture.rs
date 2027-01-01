@@ -10,8 +10,9 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Div, Entity, ObjectFit, ParentElement as _, RenderImage, RetainAllImageCache,
-    Styled as _, StyledImage as _, Window, black, div, img, prelude::FluentBuilder as _, white,
+    App, Bounds, Context, Corners, Div, Entity, IntoElement as _, ObjectFit, ParentElement as _,
+    Pixels, RenderImage, RetainAllImageCache, Styled as _, StyledImage as _, Window, black, canvas,
+    div, img, prelude::FluentBuilder as _, rgb, white,
 };
 
 use super::{
@@ -157,6 +158,11 @@ impl Pictures {
                     .child(icon(sign, p.on_page(0.6)).opacity(1. - shown))
             })
             .children(picture.map(|(image, t)| {
+                let size = image.size(0);
+                // What counts in a tall picture is mostly in its upper part.
+                if frame.width > frame.height && size.width < size.height {
+                    return upper_part(image, corner).opacity(t).into_any_element();
+                }
                 // Without an id it shows the first frame of a moving one.
                 img(image)
                     .absolute()
@@ -165,8 +171,40 @@ impl Pictures {
                     .rounded(corner)
                     .object_fit(ObjectFit::Cover)
                     .opacity(t)
+                    .into_any_element()
             }))
     }
+}
+
+/// How much of what does not fit is cut off above.
+const ABOVE: f32 = 0.09;
+
+fn upper_part(image: Arc<RenderImage>, corner: Pixels) -> Div {
+    let paint = move |bounds: Bounds<Pixels>, (), window: &mut Window, _: &mut App| {
+        let of = image.size(0);
+        let height = bounds.size.width * (of.height.0 as f32 / of.width.0.max(1) as f32);
+        let mut whole = bounds;
+        whole.size.height = height;
+        whole.origin.y -= (height - bounds.size.height) * ABOVE;
+        // It fails only if the card has no room for it.
+        let _ = window.paint_image(bounds, whole, Corners::all(corner), image, 0, false);
+    };
+    let picture = canvas(|_, _, _| (), paint).size_full();
+    div().absolute().inset_0().child(picture)
+}
+
+/// Two more pictures look out from behind that of a playlist or a post.
+pub fn slips(p: &Palette) -> [Div; 2] {
+    [(6., 4., 0.24), (12., 8., 0.14)].map(|(side, up, shade)| {
+        div()
+            .absolute()
+            .left(px(side))
+            .right(px(side))
+            .top(px(-up))
+            .h(px(3.))
+            .rounded_t(px(6.))
+            .bg(rgb(p.on_page(shade)))
+    })
 }
 
 /// How long the video is, at the lower right corner of its picture.

@@ -12,7 +12,7 @@ use std::{
 use blinksave_engine::history::HistoryEntry;
 use gpui::{App, Window, ease_out_quint};
 
-use super::{days, words::what_file};
+use super::{days, tile::counted_files, words::what_file};
 use crate::platform::{Day, Local};
 
 /// A row, and what is free below it.
@@ -54,6 +54,14 @@ impl Line {
     }
 }
 
+/// "1080p MP4", or "4 pictures, 1 video" of a post.
+pub(super) fn what(entry: &HistoryEntry) -> String {
+    match entry.files.len() {
+        0 | 1 => what_file(entry.choice.kind, &entry.file, entry.choice.height),
+        _ => counted_files(entry.paths().into_iter()),
+    }
+}
+
 /// What the search and the headings need of each entry.
 #[derive(Default)]
 pub(super) struct Index {
@@ -67,7 +75,7 @@ pub(super) struct Index {
 impl Index {
     pub fn of(history: &[HistoryEntry]) -> Self {
         let entries = history.iter().map(|entry| {
-            let what = what_file(entry.choice.kind, &entry.file, entry.choice.height);
+            let what = what(entry);
             let text = format!("{} {} {what}", entry.title, entry.site);
             (Local::of(entry.when).day, text.to_lowercase())
         });

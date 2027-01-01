@@ -80,6 +80,31 @@ fn titles(history: &History) -> Vec<&str> {
     entries.map(|entry| entry.title.as_str()).collect()
 }
 
+/// The files of a post are saved in any order.
+#[test]
+fn a_post_grows_in_the_order_of_its_files() {
+    let dir = Folder::new("post");
+    let mut history = History::open(&dir.0);
+    let file = |number: u32, ending: &str| SavedFile {
+        path: format!("C:\\Videos\\week {number} [a].{ending}").into(),
+        ..entry("").file
+    };
+    let first = file(10, "jpg");
+    history.add(HistoryEntry {
+        files: vec![first.clone()],
+        file: first,
+        post: Some(JobId(5)),
+        ..entry("week")
+    });
+    assert!(history.grow(JobId(5), &file(2, "webp")));
+    assert!(history.grow(JobId(5), &file(1, "mp4")));
+    assert!(!history.grow(JobId(6), &file(1, "mp4")));
+    let post = &history.entries()[0];
+    let wanted = [file(1, "mp4"), file(2, "webp"), file(10, "jpg")];
+    assert_eq!(post.files, wanted);
+    assert_eq!((&post.file.path, post.file.bytes), (&wanted[0].path, 21));
+}
+
 const SHORT: Waits = Waits {
     held: Duration::from_millis(20),
     again: Duration::from_millis(60),

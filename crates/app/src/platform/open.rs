@@ -9,7 +9,7 @@ use std::{
 };
 
 use async_channel::Receiver;
-use blinksave_engine::place::is_media_ending;
+use blinksave_engine::place::{is_media_ending, is_picture_ending};
 use windows::{
     Win32::{
         System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -27,12 +27,15 @@ use windows::{
 /// Tells once how it went, or why it did not: "it was moved or deleted".
 pub type Outcome<T = ()> = Receiver<Result<T, String>>;
 
-/// Opens the file in the program that Windows has for it. The list may name a file that is no
-/// video, such as a program, which must not start: it is only shown in its folder.
-pub fn open_file(path: PathBuf) -> Outcome {
-    with_shell("open file", move || match is_media_ending(&path) {
-        true => open(&path),
-        false => select(&path),
+/// Opens the file in the program that Windows has for it. The list may name a file that is neither
+/// video nor picture, such as a program, which must not start: it is only shown in its folder.
+pub fn open_file(paths: Vec<PathBuf>) -> Outcome {
+    with_shell("open file", move || {
+        let path = first(&paths)?;
+        match is_media_ending(path) || is_picture_ending(path) {
+            true => open(path),
+            false => select(path),
+        }
     })
 }
 
@@ -44,8 +47,15 @@ pub fn open_folder(path: PathBuf) -> Outcome {
 }
 
 /// Opens the folder of the file, with the file selected.
-pub fn show_in_folder(path: PathBuf) -> Outcome {
-    with_shell("show in folder", move || select(&path))
+pub fn show_in_folder(paths: Vec<PathBuf>) -> Outcome {
+    with_shell("show in folder", move || select(first(&paths)?))
+}
+
+/// The first that is there, or the first of all, to say what is wrong with it.
+fn first(paths: &[PathBuf]) -> Result<&Path, String> {
+    let there = paths.iter().find(|path| path.is_file());
+    let path = there.or(paths.first()).ok_or("nothing was saved")?;
+    Ok(path)
 }
 
 /// Runs `work` on a new thread, on which COM is running.

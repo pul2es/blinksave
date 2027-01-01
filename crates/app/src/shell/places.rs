@@ -50,6 +50,10 @@ pub struct Slot {
     pub key: Key,
     pub top: f32,
     pub height: f32,
+    /// From the left edge of the column.
+    pub left: f32,
+    /// None: as wide as the column.
+    pub width: Option<f32>,
 }
 
 /// A row and, if it is a playlist, what it opens to.
@@ -60,6 +64,12 @@ pub struct Row {
     pub videos: Vec<Slot>,
     /// How much of the videos shows, from 0 to 1.
     pub open: f32,
+    /// How many pictures stand side by side, if it is a post with pictures.
+    pub tiles: Option<usize>,
+    /// The files of this post are still to be chosen.
+    pub choosing: bool,
+    /// What is free below the last of them.
+    pub below: f32,
 }
 
 impl Row {
@@ -68,24 +78,65 @@ impl Row {
             key,
             top: 0.,
             height,
+            left: 0.,
+            width: None,
         };
         Self {
             slot,
             videos: Vec::new(),
             open: 0.,
+            tiles: None,
+            choosing: false,
+            below: 0.,
         }
     }
 
     /// Adds a line to its videos.
     pub fn push(&mut self, key: Key, height: f32) {
         let top = self.videos.last().map_or(0., |last| last.top + last.height);
-        self.videos.push(Slot { key, top, height });
+        self.videos.push(Slot {
+            key,
+            top,
+            height,
+            left: 0.,
+            width: None,
+        });
     }
 
     /// How high the part with the videos is now.
     pub fn opened(&self) -> f32 {
         let whole = self.videos.last().map_or(0., |last| last.top + last.height);
-        whole * self.open
+        (whole + self.below) * self.open
+    }
+
+    /// Where the keyboard goes from a picture with an arrow: beside it, or above or below it.
+    /// Out of them it goes on as in every list.
+    pub fn beside(&self, key: Key, way: &str) -> Option<Key> {
+        let columns = self.tiles?;
+        let first = self
+            .videos
+            .iter()
+            .position(|slot| slot.key.job().is_some())?;
+        let tiles = &self.videos[first..];
+        let ix = tiles.iter().position(|slot| slot.key == key)?;
+        let all = self
+            .videos
+            .first()
+            .filter(|_| first > 0)
+            .map(|slot| slot.key);
+        let last_line = (tiles.len() - 1) / columns;
+        let next = match way {
+            "left" => ix.checked_sub(1),
+            "right" => Some(ix + 1),
+            "up" => match ix.checked_sub(columns) {
+                None => return all.or(Some(self.slot.key)),
+                above => above,
+            },
+            // In a line that is not full there may be none right below.
+            "down" if ix / columns < last_line => Some((ix + columns).min(tiles.len() - 1)),
+            _ => None,
+        };
+        tiles.get(next?).map(|slot| slot.key)
     }
 
     pub fn whole(&self) -> f32 {

@@ -295,10 +295,22 @@ fn title(site: Site, about: &Value) -> Option<String> {
     };
     names.iter().find_map(|name| {
         let text = about.get(name)?.as_str()?;
-        let mut lines = text.lines().map(str::trim);
+        let mut lines = text.lines().map(|line| without_link(site, line));
         let line = lines.find(|line| line.chars().any(char::is_alphanumeric))?;
         Some(cut(line, LONGEST_TITLE))
     })
+}
+
+/// X ends a text with the address of its own pictures.
+fn without_link(site: Site, line: &str) -> &str {
+    let mut line = line.trim();
+    while let Some((rest, last)) = line.rsplit_once(' ').or(Some(("", line)))
+        && site == Site::X
+        && (last.starts_with("https://t.co/") || last.starts_with("http://t.co/"))
+    {
+        line = rest.trim_end();
+    }
+    line
 }
 
 fn author(site: Site, about: &Value) -> Option<String> {
@@ -416,7 +428,7 @@ mod tests {
     fn a_post_holds_its_files_in_order() {
         let about = |more: Value| {
             let mut about = json!({
-                "content": "\n🌸\nFirst warm week\nin the valley", "tweet_id": 12,
+                "content": "\n🌸\nFirst warm week https://t.co/a https://t.co/b\nin the valley", "tweet_id": 12,
                 "author": {"name": "wander"}, "extension": "jpg",
             });
             let more = more.as_object().unwrap().clone();

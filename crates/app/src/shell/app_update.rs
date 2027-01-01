@@ -31,7 +31,7 @@ const SOON: Duration = Duration::from_millis(300);
 const LONG: Duration = Duration::from_secs(20);
 
 /// The order in which they are named.
-const NAMED: [Tool; 3] = [Tool::YtDlp, Tool::Ffmpeg, Tool::Deno];
+const NAMED: [Tool; 4] = [Tool::YtDlp, Tool::Ffmpeg, Tool::Deno, Tool::GalleryDl];
 
 /// `Check for updates` was pressed.
 pub(super) struct Asked {

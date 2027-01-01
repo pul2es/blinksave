@@ -187,6 +187,16 @@ impl Job {
         self.media.as_ref().is_some_and(Media::is_post)
     }
 
+    /// Whether its link is asked about as a post with pictures first.
+    pub fn may_be_post(&self) -> bool {
+        crate::post::is_post(&self.url)
+    }
+
+    /// Whether it is from a site whose posts are fetched one after the other.
+    pub fn goes_alone(&self) -> bool {
+        self.may_be_post() && crate::post::is_watchful(&self.url)
+    }
+
     pub fn is_live(&self) -> bool {
         self.media.as_ref().is_some_and(|media| media.live)
     }

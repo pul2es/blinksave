@@ -23,9 +23,9 @@ use crate::{
     zoom::px,
 };
 
-/// The picture in the hand.
-const WIDTH: f32 = 96.;
-const HEIGHT: f32 = 54.;
+/// The picture in the hand: of a row, and of a picture in a post.
+pub const WIDE: (f32, f32) = (96., 54.);
+pub const TALL: (f32, f32) = (96., 116.);
 const CORNER: f32 = 7.;
 
 /// The row that has the files.
@@ -47,6 +47,8 @@ pub struct Files {
     pub sign: &'static str,
     /// Of the picture in the row.
     pub corner: f32,
+    /// `WIDE` or `TALL`.
+    pub hand: (f32, f32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,6 +91,12 @@ impl Shell {
     pub(super) fn files_are_out(&self) -> bool {
         let out = |held: &Held| held.stage.get() != Stage::Pressed;
         self.held.as_ref().is_some_and(out)
+    }
+
+    /// Whether this row is the one whose files have left.
+    pub(super) fn is_in_hand(&self, row: From) -> bool {
+        let held = self.held.as_ref().filter(|held| held.files.from == row);
+        held.is_some_and(|held| held.stage.get() != Stage::Pressed)
     }
 
     /// Whether this click is none, as the pointer went far enough for a drag,
@@ -165,11 +173,10 @@ impl Shell {
         }
         let Some(held) = &self.held else { return };
         let (files, stage, at) = (held.files.clone(), held.stage.clone(), held.at);
-        let picture = files
-            .picture
-            .as_deref()
-            .and_then(|file| self.pictures.image(file))
-            .or_else(|| self.stand_in(files.sign, cx));
+        let own = files.picture.as_deref();
+        let own = own.and_then(|file| self.pictures.image(file));
+        let (width, height) = if own.is_some() { files.hand } else { WIDE };
+        let picture = own.or_else(|| self.stand_in(files.sign, cx));
         let (Some(handle), Some(picture)) = (handle_of(window), picture) else {
             return;
         };
@@ -181,7 +188,7 @@ impl Shell {
             files: files.paths,
             picture,
             pressed: at,
-            size: size(px(WIDTH), px(HEIGHT)),
+            size: size(px(width), px(height)),
             corner: px(CORNER),
             still: cx.reduce_motion(),
             begins: Box::new(move || {

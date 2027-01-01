@@ -51,7 +51,11 @@ impl FakeBackend {
             .name("fake engine".into())
             .spawn(move || {
                 // Enough to fill the picture memory more than once.
-                let count = if scene.ends_with("-500") { 240 } else { 6 };
+                let count = match &*scene {
+                    scene if scene.ends_with("-500") => 240,
+                    scene if scene.starts_with("post") => 12,
+                    _ => 6,
+                };
                 let folder = Paths::from_env().local.join("thumbnails");
                 let pictures = pictures::draw(&folder, count);
                 let mut world = World::new(tell, settings);
@@ -294,6 +298,8 @@ impl World {
                 file: file.clone(),
                 when: SystemTime::now(),
                 thumbnail: job.thumb.clone(),
+                files: Vec::new(),
+                post: None,
             });
             self.tell(Update::History(self.history.clone()));
         }

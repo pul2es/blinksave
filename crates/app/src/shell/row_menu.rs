@@ -32,7 +32,7 @@ enum Do {
 }
 
 fn is_ready(job: &Job) -> bool {
-    job.state == State::Ready && job.group.is_none()
+    job.state == State::Ready && job.group.is_none() && !job.is_post()
 }
 
 fn items(shell: &Shell, id: JobId) -> Vec<Item<Do>> {

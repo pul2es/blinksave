@@ -132,6 +132,9 @@ impl Shell {
 
     /// What no button says, for the words of the row.
     pub(super) fn hidden_choices(&self, job: &Job, window: &Window) -> Option<String> {
+        if job.is_post() {
+            return None;
+        }
         let room = self.room(job, window);
         if job.state != State::Ready || room == Room::All {
             return None;
@@ -149,6 +152,11 @@ impl Shell {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        // A post comes as it is. Only which of its files is the question.
+        if job.is_post() {
+            let many = self.is_playlist(job.id);
+            return Vec::from_iter(many.then(|| self.all_files_in_row(job.id, cx)));
+        }
         let (id, choice, room) = (job.id, &job.choice, self.room(job, window));
         if room == Room::Nothing {
             return Vec::new();

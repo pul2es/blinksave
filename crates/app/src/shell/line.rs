@@ -7,6 +7,7 @@ use blinksave_engine::{
     ytdlp::{Container, Kind, Problem},
 };
 
+use super::tile::{counted, is_picture};
 use super::words::{
     DOT, container, format_of, host, quality, size, size_of, speed, time_left, what_file,
 };
@@ -77,6 +78,10 @@ pub struct Together {
     pub only_prepares: bool,
     /// The format that all saved files have.
     pub format: Option<String>,
+    /// Of a post: how many are pictures, how many clips, and how much of them is here.
+    pub pictures: usize,
+    pub clips: usize,
+    pub bytes: u64,
     /// How many bytes are still to come, as far as one can guess.
     pub left: Option<f64>,
 }
@@ -105,6 +110,8 @@ pub struct Around {
     pub missing: bool,
     /// Nothing can begin before the tools are there.
     pub no_tools: bool,
+    /// Another post of its site comes before it.
+    pub one_by_one: bool,
     /// Files are prepared for editing.
     pub editing: bool,
     /// It is paused, and only its preparing is left.
@@ -116,6 +123,8 @@ fn joined<const N: usize>(parts: [Option<String>; N]) -> String {
     parts.join(DOT)
 }
 
+/// Only Instagram is as strict.
+const ONE_BY_ONE: &str = "Instagram posts go one by one";
 const AGAIN: &str = "Trying again";
 const PREPARING: &str = "Preparing for editing";
 /// Where there is little room.
@@ -148,7 +157,19 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
         State::Ready if around.slim && around.hidden.is_some() => {
             Line::plain(around.hidden.clone().unwrap_or_default())
         }
+        State::Ready if job.is_post() => {
+            let author = job.media.as_ref().and_then(|media| media.author.clone());
+            Line::plain(joined([
+                author.and_then(wide),
+                Some(files(job, around.videos.as_ref())),
+            ]))
+        }
         State::Ready => Line::plain(joined([Some(site(job)), around.hidden.clone()])),
+        State::Waiting if job.is_post() => Line::plain(joined([
+            Some("Waiting".into()),
+            Some(files(job, around.videos.as_ref())),
+            (around.one_by_one && !around.narrow).then(|| ONE_BY_ONE.into()),
+        ])),
         State::Waiting => {
             let size = wanted(job, around.editing).filter(|_| around.videos.is_none());
             let size = size.map(self::size).and_then(wide);
@@ -162,6 +183,10 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             ]))
         }
         State::Running => Line::figures(match (&around.videos, job.total) {
+            (Some(videos), _) if job.is_post() => joined([
+                Some(format!("{} of {}", videos.saved, videos.all)),
+                (videos.bytes > 0).then(|| size(videos.bytes)),
+            ]),
             (Some(videos), _) => joined([
                 Some(format!("{} of {}", videos.saved, videos.all)),
                 wide(what()),
@@ -236,6 +261,10 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
         State::Saved(_) if around.missing => Line::plain(MISSING),
         State::Saved(file) => {
             let what = match &around.videos {
+                Some(videos) if job.is_post() => match videos.saved {
+                    1 => "1 file".into(),
+                    many => format!("{many} files"),
+                },
                 // It names the folder of its videos.
                 Some(videos) => match &videos.format {
                     Some(format) => what_of(job, format),
@@ -279,6 +308,15 @@ pub fn line(job: &Job, around: &Around) -> Option<Line> {
             }
         },
     })
+}
+
+/// "6 pictures, 1 video".
+fn files(job: &Job, videos: Option<&Together>) -> String {
+    match videos {
+        Some(videos) => counted(videos.pictures, videos.clips),
+        None if is_picture(job) => counted(1, 0),
+        None => counted(0, 1),
+    }
 }
 
 /// The word at the right end of a video of a playlist.
@@ -577,6 +615,16 @@ fn reason(job: &Job, problem: &Problem) -> (String, String) {
             };
         }
     };
+    if job.may_be_post() {
+        let of_post = |text: &str| text.replace("his video", "his post");
+        return match problem {
+            Problem::NoVideo => (
+                "there are no pictures and no video at this link".into(),
+                "Nothing at this link".into(),
+            ),
+            _ => (of_post(long), of_post(short)),
+        };
+    }
     (long.into(), short.into())
 }
 

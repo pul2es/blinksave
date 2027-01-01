@@ -23,7 +23,7 @@ pub use installed::tell_version;
 pub use language::language;
 pub use motion::animations_enabled;
 pub use open::{Outcome, open_file, open_folder, show_in_folder};
-pub use recycle_bin::restore_file;
+pub use recycle_bin::restore_files;
 pub use rest::{frame_drawn, gesture_goes_on, rest_when_idle};
 pub use single_instance::{Instance, InstanceGuard, claim_instance, leaving, say_already_running};
 pub use taskbar::{Progress, Taskbar};

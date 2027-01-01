@@ -15,7 +15,7 @@ use blinksave_engine::{
     queue::{Job, JobId, Refused, SavedFile, State, Step, Unprepared},
     settings::Settings,
     tools::{Busy, Tool, ToolStatus},
-    ytdlp::{Choice, Container, Entry, Kind, Media, Problem, SignIn, SubChoice},
+    ytdlp::{Choice, Container, Entry, Kind, Media, PostFile, Problem, SignIn, SubChoice},
 };
 
 use super::{World, files};
@@ -33,6 +33,9 @@ pub const SCENES: &[(&str, &str)] = &[
     ("playlist", "one to choose from and one that runs"),
     ("playlist-failed", "one of which some videos failed"),
     ("playlist-500", "one with 500 videos"),
+    ("post", "a post with pictures to choose from"),
+    ("post-busy", "posts that are fetched one by one"),
+    ("post-saved", "posts that are saved, one not wholly"),
     ("prepare", "each state of preparing for editing"),
     ("prepare-moves", "some that are prepared, also a recording"),
     (
@@ -52,6 +55,7 @@ pub const SCENES: &[(&str, &str)] = &[
 ];
 
 const MB: u64 = 1_000_000;
+const WARM: &str = "First warm week in the valley";
 
 /// Title, picture, seconds, and MB at 1080p. All are open movies.
 const FILMS: [(&str, usize, u64, u64); 12] = [
@@ -154,6 +158,40 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
         "playlist-500" => {
             playlist(world, "Every open movie there is", 500, |_| State::Ready);
         }
+        "post" => {
+            let id = post(world, WARM, 0, false, &vec![State::Ready; 7]);
+            // The sixth is the clip.
+            let clip = world
+                .rows
+                .iter_mut()
+                .filter(|row| row.job.group == Some(id));
+            if let Some(media) = clip.skip(5).find_map(|row| row.job.media.as_mut()) {
+                media.seconds = Some(14);
+                media.file = Some(PostFile::default());
+            }
+        }
+        "post-busy" => {
+            let mut states = vec![State::Waiting; 8];
+            states[..3].fill(State::Saved(file(WARM, 1)));
+            states[3] = State::Running;
+            post(world, "Above the clouds before sunrise", 6, false, &states);
+            post(
+                world,
+                "A walk nobody else took",
+                7,
+                false,
+                &vec![State::Waiting; 4],
+            );
+            post(world, WARM, 0, true, &vec![State::Saved(file(WARM, 1)); 5]);
+        }
+        "post-saved" => {
+            let saved = State::Saved(file(WARM, 1));
+            post(world, WARM, 0, true, &vec![saved.clone(); 5]);
+            let mut states = vec![saved; 4];
+            states[1] = State::Failed(Problem::Network);
+            post(world, "A walk nobody else took", 5, false, &states);
+            self::saved(world, 4, false);
+        }
         "prepare" => prepare(world),
         "prepare-moves" => {
             for (ix, state, done) in [
@@ -197,6 +235,13 @@ pub fn set_up(world: &mut World, scene: &str, pictures: &[PathBuf]) {
     }
     world.tools_held = scene == "first" || scene == "tools-failed";
     history(world, if scene == "history-500" { 500 } else { 8 });
+    if scene.starts_with("post-") {
+        let headers = world.rows.iter().filter(|row| row.job.group.is_none());
+        let headers: Vec<_> = headers.map(|row| row.job.id).collect();
+        for id in headers {
+            remember_post(world, id);
+        }
+    }
     if scene == "saved"
         && let Some(State::Saved(file)) = world.rows.get(4).map(|row| &row.job.state)
     {
@@ -589,7 +634,101 @@ pub fn entry_of(video: &Job) -> Entry {
         title: media.title,
         seconds: media.seconds,
         thumbnail: None,
+        file: media.file,
     }
+}
+
+// ---- Posts with pictures ----
+
+/// `states` has one for each file. `clip`: the last one is a video.
+fn post(world: &mut World, title: &str, from: usize, clip: bool, states: &[State]) -> JobId {
+    let header = world.new_id();
+    let url = format!("https://www.instagram.com/p/{}/", header.0);
+    let count = states.len();
+    let (mut files, mut entries) = (Vec::new(), Vec::new());
+    for (ix, state) in states.iter().enumerate() {
+        let is_clip = clip && ix + 1 == count;
+        let bytes = 1_400_000 + 130_000 * ix as u64;
+        let id = world.new_id();
+        let mut job = film_job(world, id, 0, state.clone(), 0);
+        job.media = Some(Media {
+            id: header.0.to_string(),
+            title: format!("{title} {}", ix + 1),
+            site: "instagram.com".into(),
+            page: url.clone(),
+            seconds: is_clip.then_some(14),
+            file: Some(PostFile {
+                picture: !is_clip,
+                address: None,
+            }),
+            ..Media::default()
+        });
+        (job.url, job.item, job.group) = (url.clone(), Some(ix as u32 + 1), Some(header));
+        (job.thumb, job.total, job.speed) = (picture(from + ix), None, None);
+        if let State::Saved(file) = &mut job.state {
+            let kind = if is_clip { "mp4" } else { "jpg" };
+            let name = format!("{title} {} [{}].{kind}", ix + 1, header.0);
+            file.path = files::make(&name).unwrap_or(made_folder().join(name));
+            (file.bytes, job.done, job.total) = (bytes, bytes, Some(bytes));
+        }
+        entries.push(entry_of(&job));
+        files.push(job);
+    }
+    let mut job = film_job(world, header, 0, states[0].clone(), 0);
+    job.media = Some(Media {
+        title: title.into(),
+        site: "instagram.com".into(),
+        page: url.clone(),
+        author: Some("@wander.frames".into()),
+        entries,
+        ..Media::default()
+    });
+    job.sign_in = SignIn::Firefox { profile: None };
+    (job.url, job.thumb) = (url, picture(from));
+    world.put(job, true);
+    for job in files {
+        world.put(job, true);
+    }
+    header
+}
+
+/// What the history has of a post that is saved.
+fn remember_post(world: &mut World, header: JobId) {
+    let rows = world
+        .rows
+        .iter()
+        .filter(|row| row.job.group == Some(header));
+    let files: Vec<_> = rows
+        .filter_map(|row| match &row.job.state {
+            State::Saved(file) => Some(file.clone()),
+            _ => None,
+        })
+        .collect();
+    let Some(row) = world.rows.iter().find(|row| row.job.id == header) else {
+        return;
+    };
+    let (media, thumbnail) = (
+        row.job.media.clone().unwrap_or_default(),
+        row.job.thumb.clone(),
+    );
+    let Some(mut file) = files.first().cloned() else {
+        return;
+    };
+    file.bytes = files.iter().map(|file| file.bytes).sum();
+    let entry = HistoryEntry {
+        id: world.new_id().0,
+        page: media.page,
+        item: None,
+        title: media.title,
+        site: media.site,
+        choice: usual_choice(&world.settings),
+        file,
+        when: SystemTime::now(),
+        thumbnail,
+        files,
+        post: Some(header),
+    };
+    world.history.push(entry);
 }
 
 fn playlist(world: &mut World, title: &str, count: usize, state: impl Fn(usize) -> State) -> JobId {
@@ -659,6 +798,8 @@ fn history(world: &mut World, count: usize) {
                 file,
                 when: now - Duration::from_secs(days * DAY + n as u64 * 60),
                 thumbnail: picture(look),
+                files: Vec::new(),
+                post: None,
             }
         })
         .collect();
@@ -691,6 +832,7 @@ pub fn version(tool: Tool) -> &'static str {
         Tool::YtDlp => "2026.12.20",
         Tool::Ffmpeg => "8.0.1",
         Tool::Deno => "2.6.3",
+        Tool::GalleryDl => "1.32.23",
     }
 }
 
@@ -709,9 +851,9 @@ pub fn tools_ready() -> Vec<ToolStatus> {
     Tool::ALL.map(tool).into()
 }
 
-/// `mb` of 112 have come.
+/// `mb` of 124 have come.
 pub fn tools_arriving(mb: u64) -> Vec<ToolStatus> {
-    let sizes = [18, 40, 54];
+    let sizes = [18, 40, 54, 12];
     let mut left = mb;
     let arriving = Tool::ALL.into_iter().zip(sizes).map(|(kind, size)| {
         let done = left.min(size);

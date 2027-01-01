@@ -189,6 +189,12 @@ impl History {
         if !entry.files.iter().any(|old| old.path == file.path) {
             entry.file.bytes = entry.file.bytes.saturating_add(file.bytes);
             entry.files.push(file.clone());
+            // They end in any order. Their names have their numbers, "title 2 [id]".
+            entry.files.sort_by_key(|file| {
+                let name = file.path.file_stem().unwrap_or_default().to_os_string();
+                (name.len(), name)
+            });
+            entry.file.path.clone_from(&entry.files[0].path);
             self.changed();
         }
         true

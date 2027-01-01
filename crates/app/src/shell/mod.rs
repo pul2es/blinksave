@@ -37,6 +37,7 @@ mod settings;
 mod tabs;
 mod telling;
 mod theme_tiles;
+mod tile;
 pub mod toast;
 pub mod words;
 
