@@ -26,6 +26,7 @@ use crate::process::{Child, Line, Priority};
 use crate::queue::{Refused, SavedFile, Step};
 use crate::store::{is_held, while_held};
 use crate::tools::Lease;
+use crate::ytdlp::quick::{self, Reading};
 use crate::ytdlp::{
     Barrier, Choice, DownloadSpec, Event, Kind, Media, Problem, SignIn, SubChoice, barrier,
     classify, download_args, probe_args, read_line,
@@ -68,6 +69,8 @@ const HELD: Duration = Duration::from_millis(500);
 pub struct Limits {
     /// To read what a link holds.
     pub reading: Duration,
+    /// The same for the quick way. After that the usual one is tried.
+    pub quickly: Duration,
     /// Without any output or growth while downloading.
     pub silence: Duration,
     /// The same while joining or converting.
@@ -84,6 +87,7 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             reading: Duration::from_secs(180),
+            quickly: Duration::from_secs(20),
             silence: Duration::from_secs(90),
             finishing: Duration::from_secs(600),
             waits: [10, 30, 60].map(Duration::from_secs).into(),
@@ -102,6 +106,8 @@ pub(crate) enum Work {
     },
     Download {
         spec: DownloadSpec,
+        /// What the site told a guest when the link was read, if that still holds.
+        reading: Option<Arc<Reading>>,
         target: Target,
         /// What an earlier run came to.
         done: u64,
@@ -147,6 +153,8 @@ pub(crate) enum News {
     },
     /// It turned out to be on air, so it is begun anew as a recording, without the sign-in.
     Live,
+    /// To be kept for the next download of this video. None: what was kept is of no use.
+    Reading(Option<Arc<Reading>>),
     /// Always the last one.
     Ended(End),
 }
@@ -233,10 +241,11 @@ pub(crate) fn start(
             } => run.probe(&url, &sign_in, playlist, &work_dir),
             Work::Download {
                 spec,
+                reading,
                 target,
                 done,
                 total,
-            } => run.download(spec, target, Weigher::new(done, total)),
+            } => run.download(spec, reading, target, Weigher::new(done, total)),
             Work::Finish {
                 work_dir,
                 choice,
@@ -286,6 +295,14 @@ enum Exit {
     Bad,
 }
 
+/// What came of the quick way to read a video.
+enum Quick {
+    Read(Box<Media>, Arc<Reading>),
+    Ended(End),
+    /// It has to be read the usual way.
+    No,
+}
+
 /// What came of a look at a finished file.
 enum Checked {
     /// With the height of its picture.
@@ -301,6 +318,7 @@ struct Heard {
     title: String,
     id: String,
     formats: bool,
+    format_id: Option<String>,
     progress: bool,
     step: Option<Step>,
     told: Option<Instant>,
@@ -328,7 +346,18 @@ impl Run<'_> {
         playlist: bool,
         dir: &Path,
     ) -> Result<End, Problem> {
-        let args = probe_args(&self.lease, url, sign_in, playlist);
+        let is_known = *sign_in == SignIn::None && !playlist && quick::video_id(url).is_some();
+        if is_known {
+            match self.read_quickly(url, dir)? {
+                Quick::Read(media, reading) => {
+                    (self.tell)(News::Reading(Some(reading)));
+                    return Ok(End::Read(media));
+                }
+                Quick::Ended(end) => return Ok(end),
+                Quick::No => {}
+            }
+        }
+        let args = probe_args(&self.lease, url, sign_in, playlist, false);
         let mut answer = String::new();
         let mut errors = Vec::new();
         let started = Instant::now();
@@ -341,7 +370,14 @@ impl Run<'_> {
             (started.elapsed() > self.limits.reading).then_some(Exit::Silent)
         })?;
         match exit {
-            Exit::Code(0) => Media::open(answer).map(|media| End::Read(Box::new(media))),
+            Exit::Code(0) => {
+                let reading = is_known.then(|| Arc::new(Reading::new(&answer)));
+                let media = Media::open(answer)?;
+                if quick::is_enough(&media) {
+                    (self.tell)(News::Reading(reading));
+                }
+                Ok(End::Read(Box::new(media)))
+            }
             Exit::Code(_) => verdict(&errors),
             Exit::Stopped => Ok(End::Stopped),
             Exit::Silent | Exit::Skipped | Exit::Live | Exit::Bad => Err(Problem::Stuck),
@@ -349,9 +385,50 @@ impl Run<'_> {
         }
     }
 
+    /// Reads a video of YouTube the quick way, as a guest. What it gives is less than usual now and
+    /// then, and it may stop working any day. So in all doubt the answer is `No`, and the usual way
+    /// decides.
+    fn read_quickly(&self, url: &str, dir: &Path) -> Result<Quick, Problem> {
+        let args = probe_args(&self.lease, url, &SignIn::None, false, true);
+        let mut answer = String::new();
+        let mut errors = Vec::new();
+        let started = Instant::now();
+        let exit = self.watch(&self.lease.ytdlp, &args, dir, |line| {
+            match line {
+                Some(Line::Out(text)) => answer.push_str(&text),
+                // It is not worth to wait for the rest.
+                Some(Line::Err(text)) if quick::is_doubt(&text) => return Some(Exit::Bad),
+                Some(Line::Err(text)) => keep(&mut errors, text),
+                None => {}
+            }
+            (started.elapsed() > self.limits.quickly).then_some(Exit::Silent)
+        })?;
+        Ok(match exit {
+            Exit::Stopped => Quick::Ended(End::Stopped),
+            Exit::Code(0) => {
+                let reading = Reading::new(&answer);
+                match Media::open(answer) {
+                    Ok(media) if quick::is_enough(&media) => {
+                        Quick::Read(Box::new(media), Arc::new(reading))
+                    }
+                    _ => Quick::No,
+                }
+            }
+            // Without a connection the usual way would not get through either.
+            Exit::Code(_) => match verdict(&errors) {
+                Ok(End::Unreachable(barrier @ (Barrier::Line | Barrier::Host))) => {
+                    Quick::Ended(End::Unreachable(barrier))
+                }
+                _ => Quick::No,
+            },
+            _ => Quick::No,
+        })
+    }
+
     fn download(
         &self,
         mut spec: DownloadSpec,
+        mut reading: Option<Arc<Reading>>,
         target: Target,
         weigher: Weigher,
     ) -> Result<End, Problem> {
@@ -384,6 +461,7 @@ impl Run<'_> {
             title: target.title.clone(),
             id: target.id.clone(),
             formats: false,
+            format_id: None,
             progress: false,
             step: None,
             told: None,
@@ -401,6 +479,18 @@ impl Run<'_> {
         let mut began_anew = false;
         // Each with the file it was in.
         let mut faults: Vec<(String, Fault)> = Vec::new();
+        let is_known = spec.sign_in == SignIn::None && spec.item.is_none() && !spec.live;
+        if fresh && reading.is_none() && is_known && quick::video_id(&spec.url).is_some() {
+            // A video of a playlist, or one that was read long ago.
+            match self.read_quickly(&spec.url, &dir)? {
+                Quick::Read(_, found) => {
+                    (self.tell)(News::Reading(Some(found.clone())));
+                    reading = Some(found);
+                }
+                Quick::Ended(end) => return Ok(end),
+                Quick::No => {}
+            }
+        }
         loop {
             if choice.kind == Kind::Audio && !spec.live {
                 work_dir::drop_half_converted(&dir, choice.container).map_err(problem)?;
@@ -408,7 +498,23 @@ impl Run<'_> {
             work_dir::drop_joined(&dir, &mut heard.cuts).map_err(problem)?;
             heard.file = None;
             heard.errors.clear();
-            let mut exit = self.fetch(&spec, &mut heard)?;
+            spec.is_read = reading.is_some();
+            let mut exit = self.fetch(&spec, reading.as_ref(), &mut heard)?;
+            let is_vain = match exit {
+                Exit::Code(code) => code != 0 && heard.step.is_none(),
+                Exit::Silent | Exit::Live | Exit::Bad => true,
+                Exit::Stopped | Exit::Skipped | Exit::DiskFull => false,
+            };
+            if is_vain && reading.take().is_some() {
+                // The site may not stand by it any more. What it says now decides.
+                (self.tell)(News::Reading(None));
+                if matches!(exit, Exit::Code(_) | Exit::Silent) {
+                    if work_dir::bytes(&dir) > 0 {
+                        spec.format_id = heard.format_id.take().or(spec.format_id);
+                    }
+                    continue;
+                }
+            }
             let says = |errors: &[String], what: &str| {
                 let mut errors = errors.iter().filter(|line| line.starts_with("ERROR:"));
                 errors.any(|line| line.contains(what))
@@ -599,13 +705,21 @@ impl Run<'_> {
     }
 
     /// One start of yt-dlp that saves a file into the work folder.
-    fn fetch(&self, spec: &DownloadSpec, heard: &mut Heard) -> Result<Exit, Problem> {
+    /// `reading`: it is given this, if the spec says so.
+    fn fetch(
+        &self,
+        spec: &DownloadSpec,
+        reading: Option<&Arc<Reading>>,
+        heard: &mut Heard,
+    ) -> Result<Exit, Problem> {
         let dir = &spec.work_dir;
         let args = download_args(&self.lease, spec);
+        let input = reading.map(|reading| reading.json.clone());
         let mut last_sign = Instant::now();
         let mut looked = Instant::now();
         let mut bytes = work_dir::bytes(dir);
-        self.watch(&self.lease.ytdlp, &args, dir, |line| {
+        let ytdlp = &self.lease.ytdlp;
+        self.watch_at(Priority::Normal, ytdlp, &args, dir, input, |line| {
             if let Some(line) = line {
                 last_sign = Instant::now();
                 self.hear(line, spec, heard);
@@ -683,6 +797,7 @@ impl Run<'_> {
                     heard.id = id;
                 }
                 heard.formats = true;
+                heard.format_id = Some(format_id.clone());
                 (self.tell)(News::Formats { title, format_id });
             }
             // Before the formats these are subtitles, which are too small to count.
@@ -1021,7 +1136,7 @@ impl Run<'_> {
         dir: &Path,
         step: impl FnMut(Option<Line>) -> Option<Exit>,
     ) -> Result<Exit, Problem> {
-        self.watch_at(Priority::Normal, exe, args, dir, step)
+        self.watch_at(Priority::Normal, exe, args, dir, None, step)
     }
 
     fn watch_at(
@@ -1030,6 +1145,7 @@ impl Run<'_> {
         exe: &Path,
         args: &[OsString],
         dir: &Path,
+        input: Option<Arc<str>>,
         mut step: impl FnMut(Option<Line>) -> Option<Exit>,
     ) -> Result<Exit, Problem> {
         let (send, lines) = mpsc::channel();
@@ -1040,7 +1156,7 @@ impl Run<'_> {
             .map(|name| (name, temp.as_os_str()))
             .to_vec();
         env.push(("DENO_DIR", self.deno_dir.as_os_str()));
-        let child = Child::start_at(priority, exe, args, &env, move |line| {
+        let child = Child::start_at(priority, exe, args, &env, input, move |line| {
             // Fails only when the run is over.
             let _ = send.send(line);
         });

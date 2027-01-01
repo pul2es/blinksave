@@ -28,6 +28,7 @@ impl Core {
             News::Ended(End::Unreachable(barrier)) => {
                 matches!(barrier, Barrier::Server | Barrier::Certificate)
             }
+            News::Reading(reading) => reading.is_some(),
             News::Progress { done, .. } => self.queue.get(id).is_some_and(|job| job.done < *done),
             News::Step(_) | News::Prepared { .. } | News::Ended(_) => false,
         };
@@ -90,6 +91,12 @@ impl Core {
                     (job.done, job.total, job.speed) = (0, None, None);
                 });
             }
+            News::Reading(reading) => {
+                match reading {
+                    Some(reading) => self.readings.insert(id, reading),
+                    None => self.readings.remove(&id),
+                };
+            }
             News::Ended(end) => self.ended(id, end),
         }
     }
@@ -119,6 +126,10 @@ impl Core {
         };
         if work_dir::drop_temp(&self.work_dir(id)).is_err() {
             self.temps.insert(id);
+        }
+        if !matches!(end, End::Stopped | End::Read(_)) {
+            // Saved, or it may be to blame.
+            self.readings.remove(&id);
         }
         match end {
             End::Stopped => self.change(id, |job| match run.after {

@@ -481,5 +481,6 @@ fn spec(item: Option<u32>) -> DownloadSpec {
         fits_mp4: false,
         gentle: false,
         for_editing: false,
+        is_read: false,
     }
 }

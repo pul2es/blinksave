@@ -227,7 +227,7 @@ impl Run<'_> {
         mut step: impl FnMut(Option<Line>) -> Option<Exit>,
     ) -> Result<Exit, Problem> {
         let ffmpeg = self.lease.ffmpeg_dir.join("ffmpeg.exe");
-        self.watch_at(Priority::Low, &ffmpeg, args, dir, |line| {
+        self.watch_at(Priority::Low, &ffmpeg, args, dir, None, |line| {
             if self.stop.is_skipped() {
                 return Some(Exit::Skipped);
             }

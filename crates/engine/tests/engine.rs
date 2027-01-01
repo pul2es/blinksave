@@ -244,6 +244,8 @@ fn start(dir: &Path, limits: &Limits) -> Engine {
         paths,
         sources: Sources {
             github: "http://127.0.0.1:9".into(),
+            youtube: "http://127.0.0.1:9".into(),
+            pictures: "http://127.0.0.1:9".into(),
         },
         firefox: vec![dir.join("firefox")],
         limits: limits.clone(),
@@ -307,6 +309,45 @@ fn sign_in_is_tried_once_with_firefox() {
     let job = trial.add(closed);
     assert_eq!(trial.until_failed(job), Problem::NeedsSignIn);
     assert_eq!(accounts(&trial, closed), [false]);
+}
+
+#[test]
+fn a_video_of_youtube_is_read_once_and_the_quick_way() {
+    // Of each start: whether it reads, goes the quick way, and uses what was read.
+    let starts = |trial: &Trial, link: &str| -> Vec<[bool; 3]> {
+        let what = ["-J", "--extractor-args", "--load-info-json"];
+        let runs = trial.runs("start", link);
+        runs.iter()
+            .map(|run| what.map(|arg| has_arg(run, arg)))
+            .collect()
+    };
+    let (quick, full) = ([true, true, false], [true, false, false]);
+    let (reuse, anew) = ([false, false, true], [false; 3]);
+    let link = |script: &str| format!("https://www.youtube.com/watch?v={script}");
+
+    let mut trial = Trial::new("quick", true, json!({}));
+    for (script, expected) in [
+        ("quickvideo1", vec![quick, reuse]),
+        // It had less to offer that way.
+        ("quickwarns1", vec![quick, full, reuse]),
+        ("quickstale1", vec![quick, reuse, anew]),
+    ] {
+        let link = link(script);
+        let job = trial.add(&link);
+        trial.until_saved(job);
+        assert_eq!(starts(&trial, &link), expected, "{script}");
+    }
+    // The second half is added to the first one.
+    let last = trial.runs("start", &link("quickstale1")).pop().unwrap();
+    assert!(after_arg(&last, "-f").starts_with("22/"));
+
+    // What an account is shown is never kept.
+    let mut trial = Trial::new("quick-account", true, json!({"firefox": "Always"}));
+    let job = trial.add(&link("quickvideo1"));
+    trial.until_saved(job);
+    let runs = trial.runs("start", &link("quickvideo1"));
+    assert!(runs.iter().all(with_account));
+    assert_eq!(starts(&trial, &link("quickvideo1")), [full, anew]);
 }
 
 #[test]

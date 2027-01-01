@@ -4,7 +4,7 @@
 mod spawn;
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -63,14 +63,16 @@ impl Child {
         env: &[(&str, &OsStr)],
         lines: impl Fn(Line) + Send + Sync + 'static,
     ) -> io::Result<Child> {
-        Child::start_at(Priority::Normal, exe, args, env, lines)
+        Child::start_at(Priority::Normal, exe, args, env, None, lines)
     }
 
+    /// `input` is what the program can read. Without one it finds nothing there.
     pub fn start_at(
         priority: Priority,
         exe: &Path,
         args: &[OsString],
         env: &[(&str, &OsStr)],
+        input: Option<Arc<str>>,
         lines: impl Fn(Line) + Send + Sync + 'static,
     ) -> io::Result<Child> {
         if !exe.is_absolute() {
@@ -86,9 +88,29 @@ impl Child {
         // find a program that lies there by chance or by intent.
         let mut env = env.to_vec();
         env.push(("PATH", system.as_os_str()));
-        let Spawned { process, out, err } = spawn(exe, args, &env, &system, raw(&job.0), priority)?;
+        let Spawned {
+            process,
+            input: to,
+            out,
+            err,
+        } = spawn(
+            exe,
+            args,
+            &env,
+            &system,
+            raw(&job.0),
+            priority,
+            input.is_some(),
+        )?;
 
         // From here on an early return drops the job, which ends the process.
+        if let Some((mut to, text)) = to.zip(input) {
+            // Fails when the program ends before it has read all, which is its own matter.
+            let write = move || drop(to.write_all(text.as_bytes()));
+            thread::Builder::new()
+                .name("child-in".into())
+                .spawn(write)?;
+        }
         let pipes = Arc::new(Pipes::default());
         let lines = Arc::new(lines);
         let out_lines = lines.clone();

@@ -89,6 +89,9 @@ pub struct Job {
     /// Which video of the page, as in `Entry::item`.
     #[serde(default)]
     pub item: Option<u32>,
+    /// The title, while `media` is not there yet.
+    #[serde(skip)]
+    pub early_title: Option<String>,
     /// None until the link is read.
     #[serde(default)]
     pub media: Option<Media>,
@@ -145,6 +148,7 @@ impl Job {
             id,
             url,
             item: None,
+            early_title: None,
             media: None,
             choice,
             sign_in: SignIn::None,

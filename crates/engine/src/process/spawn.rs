@@ -3,7 +3,7 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
-use std::io::{self, PipeReader};
+use std::io::{self, PipeReader, PipeWriter};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -22,11 +22,14 @@ use super::Priority;
 
 pub(super) struct Spawned {
     pub(super) process: OwnedHandle,
+    /// Only if it was asked for.
+    pub(super) input: Option<PipeWriter>,
     pub(super) out: PipeReader,
     pub(super) err: PipeReader,
 }
 
-/// `env` is set on top of the app's own variables. The program has no window and no input.
+/// `env` is set on top of the app's own variables. The program has no window.
+/// `with_input`: it can be given something to read.
 pub(super) fn spawn(
     exe: &Path,
     args: &[OsString],
@@ -34,17 +37,23 @@ pub(super) fn spawn(
     dir: &Path,
     job: HANDLE,
     priority: Priority,
+    with_input: bool,
 ) -> io::Result<Spawned> {
     let program = wide(exe.as_os_str())?;
     let mut line = command_line(exe, args)?;
     let variables = environment(env)?;
     let dir = wide(dir.as_os_str())?;
 
-    let input = File::open("NUL")?;
+    let (in_end, input) = if with_input {
+        let (end, input) = io::pipe()?;
+        (OwnedHandle::from(end), Some(input))
+    } else {
+        (File::open("NUL")?.into(), None)
+    };
     let (out, out_end) = io::pipe()?;
     let (err, err_end) = io::pipe()?;
     let ends = [
-        HANDLE(input.as_raw_handle()),
+        HANDLE(in_end.as_raw_handle()),
         HANDLE(out_end.as_raw_handle()),
         HANDLE(err_end.as_raw_handle()),
     ];
@@ -99,7 +108,12 @@ pub(super) fn spawn(
         drop(OwnedHandle::from_raw_handle(started.hThread.0));
         OwnedHandle::from_raw_handle(started.hProcess.0)
     };
-    Ok(Spawned { process, out, err })
+    Ok(Spawned {
+        process,
+        input,
+        out,
+        err,
+    })
 }
 
 /// Room for a list of settings that only the extended start takes.

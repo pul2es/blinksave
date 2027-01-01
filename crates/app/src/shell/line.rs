@@ -377,7 +377,9 @@ pub fn site(job: &Job) -> String {
 
 pub fn title(job: &Job) -> String {
     let title = job.media.as_ref().map(|media| media.title.clone());
+    let early = || job.early_title.clone();
     title
+        .or_else(early)
         .filter(|title| !title.is_empty())
         .unwrap_or_else(|| host(&job.url).into())
 }

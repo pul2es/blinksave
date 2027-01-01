@@ -217,6 +217,8 @@ impl Trial {
     fn open_and_listen(&self) -> (Arc<Tools>, Receiver<ToolEvent>) {
         let sources = Sources {
             github: self.site.address.clone(),
+            youtube: "http://127.0.0.1:9".into(),
+            pictures: "http://127.0.0.1:9".into(),
         };
         let limits = Limits {
             held: HELD,

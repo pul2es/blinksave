@@ -11,12 +11,18 @@ use crate::net::{Net, NetError};
 pub struct Sources {
     /// Without a slash at the end.
     pub github: String,
+    /// Tells titles.
+    pub youtube: String,
+    /// Has the pictures of YouTube.
+    pub pictures: String,
 }
 
 impl Default for Sources {
     fn default() -> Sources {
         Sources {
             github: "https://github.com".into(),
+            youtube: "https://www.youtube.com".into(),
+            pictures: "https://i.ytimg.com".into(),
         }
     }
 }

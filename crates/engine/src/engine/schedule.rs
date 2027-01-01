@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::groups;
@@ -9,6 +10,7 @@ use super::{Core, Msg, Run, RunKind};
 use crate::queue::{Job, JobId, State};
 use crate::runner::{self, Stop, Target, Work};
 use crate::settings::FirefoxMode;
+use crate::ytdlp::quick::{self, Reading, is_youtube};
 use crate::ytdlp::{DownloadSpec, Kind, Problem, SignIn};
 
 /// Links that are read at the same time.
@@ -55,8 +57,10 @@ impl Core {
                 after: None,
             };
             self.runs.insert(id, run);
-            if kind == RunKind::Download {
-                self.change(id, |job| job.state = State::Starting);
+            match kind {
+                RunKind::Probe => self.fetch_preview(id),
+                RunKind::Download => self.change(id, |job| job.state = State::Starting),
+                RunKind::Finish => {}
             }
         }
     }
@@ -148,7 +152,9 @@ impl Core {
                     fits_mp4: media.is_some_and(|media| media.fits_mp4(job.choice.height)),
                     gentle,
                     for_editing,
+                    is_read: false,
                 },
+                reading: self.reading_for(job, sign_in),
                 target,
                 done: job.done,
                 total: job.total,
@@ -159,6 +165,37 @@ impl Core {
                 target,
             },
         }
+    }
+
+    /// What the site has told about it, if it can be used for a download.
+    fn reading_for(&self, job: &Job, sign_in: &SignIn) -> Option<Arc<Reading>> {
+        let is_usable = *sign_in == SignIn::None && !job.is_live();
+        let reading = self.readings.get(&job.id).filter(|_| is_usable)?;
+        reading.is_fresh().then(|| reading.clone())
+    }
+
+    /// The title and the picture of a video of YouTube, which are there long before the rest. If
+    /// they do not come, nothing is lost.
+    fn fetch_preview(&self, id: JobId) {
+        let Some(job) = self.queue.get(id).filter(|job| job.early_title.is_none()) else {
+            return;
+        };
+        let Some(video) = quick::video_id(&job.url) else {
+            return;
+        };
+        if let Some(thumbs) = self.thumbs.as_ref().filter(|_| job.thumb.is_none()) {
+            let url = quick::picture_address(&self.pictures, video);
+            thumbs.fetch(id, url, thumbs.path(&job.url, job.item));
+        }
+        let url = quick::title_address(&self.youtube, video);
+        let (net, inbox) = (self.net.clone(), self.inbox.clone());
+        let ask = move || {
+            let title = net.text(&url).ok().and_then(|text| quick::title(&text));
+            if let Some(title) = title {
+                let _ = inbox.send(Msg::Title(id, title));
+            }
+        };
+        let _ = thread::Builder::new().name("title".into()).spawn(ask);
     }
 
     pub(super) fn work_dir(&self, id: JobId) -> PathBuf {
@@ -182,18 +219,4 @@ impl Core {
             },
         }
     }
-}
-
-fn is_youtube(url: &str) -> bool {
-    let rest = url.split_once("://").map_or("", |(_, rest)| rest);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-    let host = host.split(':').next().unwrap_or_default();
-    let host = host.to_ascii_lowercase();
-    ["youtube.com", "youtu.be", "youtube-nocookie.com"]
-        .iter()
-        .any(|site| {
-            host.strip_suffix(site)
-                .is_some_and(|before| before.is_empty() || before.ends_with('.'))
-        })
 }

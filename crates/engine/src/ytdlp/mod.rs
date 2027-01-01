@@ -7,6 +7,7 @@ mod media;
 mod offer;
 mod output;
 mod problem;
+pub(crate) mod quick;
 
 use std::path::PathBuf;
 

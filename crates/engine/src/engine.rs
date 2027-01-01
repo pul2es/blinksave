@@ -31,6 +31,7 @@ use crate::settings::SettingsFile;
 use crate::store::{HELD, Patience, Recovered, clear_way};
 use crate::thumbs::{Thumbs, is_picture};
 use crate::tools::{CheckResult, Sources, Tool, ToolEvent, Tools};
+use crate::ytdlp::quick::Reading;
 use crate::ytdlp::{Problem, SignIn, ToolSet};
 use outbox::Outbox;
 
@@ -39,6 +40,8 @@ pub use crate::runner::Limits;
 
 /// Between two writes of the queue, so that many changes in a row become one.
 const SAVE: Duration = Duration::from_millis(300);
+/// Each takes about half a megabyte of memory.
+const READINGS: usize = 20;
 /// How often things without a time of their own are looked at.
 const TICK: Duration = Duration::from_secs(1);
 /// `Shutdown` has to answer within 2 s. After the first time the programs are ended by force.
@@ -138,6 +141,8 @@ enum Msg {
         check: Option<CheckResult>,
     },
     Thumb(JobId, PathBuf),
+    /// Before the link is read.
+    Title(JobId, String),
     /// What became of the file of this entry of the history.
     Deleted(u64, Deleted),
 }
@@ -219,9 +224,15 @@ struct Core {
     tools: Arc<Tools>,
     updater: Option<Arc<AppUpdater>>,
     thumbs: Option<Thumbs>,
+    net: Arc<Net>,
+    /// See `Sources`.
+    youtube: String,
+    pictures: String,
     files: mpsc::Sender<Task>,
     runs: HashMap<JobId, Run>,
     attempts: HashMap<JobId, Attempt>,
+    /// Large, so only the last few are kept.
+    readings: HashMap<JobId, Arc<Reading>>,
     /// Jobs that can still be put back, by the id they were removed with.
     removed: HashMap<JobId, Vec<(usize, Job)>>,
     /// Removed for good, but a run has not ended yet.
@@ -283,6 +294,7 @@ impl Core {
 
         let net = Arc::new(Net::new());
         let (events, tool_events) = async_channel::unbounded();
+        let (youtube, pictures) = (sources.youtube.clone(), sources.pictures.clone());
         let tools = Tools::open_quickly(tools_dir, net.clone(), sources, events, patience.left());
         let to = inbox.clone();
         let pass_on = move || {
@@ -299,7 +311,7 @@ impl Core {
 
         let to = inbox.clone();
         let found = move |id, path| drop(to.send(Msg::Thumb(id, path)));
-        let thumbs = Thumbs::open(paths.local.join("thumbs"), net, found).ok();
+        let thumbs = Thumbs::open(paths.local.join("thumbs"), net.clone(), found).ok();
         let to = inbox.clone();
         let files = files::start(recycle, move |id, outcome| {
             drop(to.send(Msg::Deleted(id, outcome)))
@@ -321,9 +333,13 @@ impl Core {
             tools,
             updater,
             thumbs,
+            net,
+            youtube,
+            pictures,
             files,
             runs: HashMap::new(),
             attempts: HashMap::new(),
+            readings: HashMap::new(),
             removed: HashMap::new(),
             forgotten: HashSet::new(),
             removed_history: HashMap::new(),
@@ -452,6 +468,7 @@ impl Core {
             Msg::Tools(ToolEvent::NewSet) => self.no_tools = None,
             Msg::Looked { jobs, newer, check } => self.looked(jobs, newer, check),
             Msg::Thumb(id, path) => self.change(id, |job| job.thumb = Some(path)),
+            Msg::Title(id, title) => self.change(id, |job| job.early_title = Some(title)),
             Msg::Deleted(id, outcome) => self.deleted(id, outcome),
         }
     }
@@ -486,6 +503,20 @@ impl Core {
         self.temps = temps;
     }
 
+    fn drop_old_readings(&mut self) {
+        (self.readings).retain(|id, reading| reading.is_fresh() && self.queue.get(*id).is_some());
+        while self.readings.len() > READINGS {
+            let oldest = self
+                .readings
+                .iter()
+                .max_by_key(|(_, reading)| reading.age());
+            let Some(id) = oldest.map(|(id, _)| *id) else {
+                return;
+            };
+            self.readings.remove(&id);
+        }
+    }
+
     fn discard_placed(&mut self) {
         if !self.unsaved && self.queue.is_written() {
             for id in std::mem::take(&mut self.placed) {
@@ -515,6 +546,7 @@ impl Core {
     /// Writes progress and what could not be written, and reads files that were held.
     fn tick(&mut self) {
         self.drop_temps();
+        self.drop_old_readings();
         self.queue.save_if_due();
         self.history.save_if_due();
         self.settings.save_if_due();

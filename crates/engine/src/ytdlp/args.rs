@@ -27,6 +27,8 @@ pub struct DownloadSpec {
     /// Asks for what programs for cutting video open, or what is easily made into it. `choice` stays
     /// what the user chose.
     pub for_editing: bool,
+    /// What the site holds was read before, and comes through the input of yt-dlp.
+    pub is_read: bool,
 }
 
 /// Only these addresses may be given to yt-dlp.
@@ -39,9 +41,23 @@ pub fn is_web_address(url: &str) -> bool {
     starts_with("https://") || starts_with("http://")
 }
 
+/// A way into YouTube that needs neither its player script nor Deno, which take more than half of
+/// the time. The lists of pieces that are left out hold the same pictures again.
+const QUICK: &str = "youtube:player_client=visionos;skip=hls";
+
 /// Asks what is behind an address. The answer is one line of JSON for `Media::read`.
-pub fn probe_args(tools: &ToolSet, url: &str, sign_in: &SignIn, playlist: bool) -> Vec<OsString> {
+/// `quick`: for a video of YouTube, see `quick`.
+pub fn probe_args(
+    tools: &ToolSet,
+    url: &str,
+    sign_in: &SignIn,
+    playlist: bool,
+    quick: bool,
+) -> Vec<OsString> {
     let mut args = base(tools);
+    if quick {
+        args.add(["--extractor-args", QUICK]);
+    }
     args.add(["-J", "--flat-playlist"]);
     args.add([if playlist {
         "--yes-playlist"
@@ -97,6 +113,10 @@ pub fn download_args(tools: &ToolSet, job: &DownloadSpec) -> Vec<OsString> {
         // Without the first one, a piece that cannot be fetched is left out, and the file counts as
         // whole. The second one lets a new run put the file together anew, see `drop_joined`.
         args.add(["--abort-on-unavailable-fragments", "--keep-fragments"]);
+    }
+    if job.is_read {
+        args.add(["--load-info-json", "-"]);
+        return args.0;
     }
     args.finish(&job.url)
 }

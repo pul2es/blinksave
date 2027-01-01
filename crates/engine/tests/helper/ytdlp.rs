@@ -166,7 +166,11 @@ struct Run {
 
 impl Run {
     fn new(args: Vec<String>, log: PathBuf) -> Run {
-        let url = args.last().expect("an address").clone();
+        let mut url = args.last().expect("an address").clone();
+        if args.ends_with(&["--load-info-json".into(), "-".into()]) {
+            let reading: Value = serde_json::from_reader(std::io::stdin()).expect("a reading");
+            url = reading["webpage_url"].as_str().expect("a page").to_owned();
+        }
         let script = match url.split_once("watch?v=") {
             Some((_, script)) => script.to_owned(),
             None => url.split('/').nth(3).unwrap_or_default().to_owned(),
@@ -261,6 +265,18 @@ impl Run {
             answer["_type"] = "playlist".into();
             answer["entries"] = (1..=count).map(video).collect::<Vec<Value>>().into();
         }
+        if self.script.starts_with("quick") {
+            let is_quick = self.has("--extractor-args");
+            if is_quick && self.script == "quickwarns1" {
+                eprintln!("WARNING: [youtube] x1: some (or all) formats may be missing");
+                self.hang();
+            }
+            let height = if is_quick { 1080 } else { 2160 };
+            answer["formats"] = json!([{
+                "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "protocol": "https",
+                "width": height * 16 / 9, "height": height,
+            }]);
+        }
         println!("{answer}");
     }
 
@@ -319,6 +335,12 @@ impl Run {
                 self.write("media.22.mp4.part", "half");
                 self.progress("media.22.mp4", 500, 1000);
                 self.hang();
+            }
+            // The addresses of the reading do not hold any more.
+            "quickstale1" if self.has("--load-info-json") => {
+                self.formats("22", &[1000]);
+                self.write("media.22.mp4.part", "half");
+                self.fail("unable to download video data: HTTP Error 403: Forbidden")
             }
             "network" => self.fail("Unable to download webpage: getaddrinfo failed"),
             "nofile" => {}
